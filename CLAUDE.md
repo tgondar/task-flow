@@ -59,6 +59,7 @@ node tests/check-version.test.js
 node tests/send-to-paperclip.test.js
 node tests/shim.test.js
 node tests/skill-rules.docs.test.js
+node tests/subagent-stop.e2e.security.test.js
 node tests/viewer.smoke.js     # headless Edge/Chrome over CDP; skipped without one
 claude plugin validate .
 ```
