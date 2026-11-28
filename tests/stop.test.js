@@ -879,6 +879,36 @@ const rawPayload = (root, backgroundTasksJson) =>
     runStop(blocked, payloadFor(blocked, { backgroundTasks: [bgTask('a1b2c3d4')] })));
 }
 
+// --- T81-T83: gaps found by the tests phase ----------------------------------
+{
+  // the agent-id shape at its inside edges: the 65-character id is refused in
+  // T78, so the 64-character and 1-character ids must still count
+  const root = makeProject([{ status: 'running', phase: 'build' }]);
+  check('T81 a running id of exactly 64 characters counts: silent', ALLOW,
+    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('a'.repeat(64))] })), silent);
+  check('T81 a running id of 1 character counts: silent', ALLOW,
+    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('Z')] })), silent);
+}
+{
+  // decided (plan log, «Qualquer tarefa em background conta»): the type is never
+  // read, so a task of another type, or with no type at all, still counts
+  const root = makeProject([{ status: 'running', phase: 'build' }]);
+  check('T82 a running task of another type counts: silent', ALLOW,
+    runStop(root, payloadFor(root, { backgroundTasks: [{ ...bgTask('a1b2c3d4'), type: 'shell' }] })), silent);
+  check('T82 a running task with only id and status counts: silent', ALLOW,
+    runStop(root, payloadFor(root, { backgroundTasks: [{ id: 'a1b2c3d4', status: 'running' }] })), silent);
+}
+{
+  // the loop left out of the ask spends neither guard: after the silent wait the
+  // loops guard and the stop guard are both still absent
+  const root = withLoops([startLine('a1b2c3d4')]);
+  const sessionId = newSessionId();
+  runStop(root, payloadFor(root, { sessionId, backgroundTasks: [bgTask('a1b2c3d4')] }));
+  const loopsGuard = path.join(guardsDir, `loops-${sessionId.replace(/[^A-Za-z0-9_-]/g, '')}.json`);
+  check('T83 a running loop left out of the ask writes no loops guard and no stop guard', ALLOW,
+    { code: fs.existsSync(loopsGuard) || fs.existsSync(stopGuard(sessionId)) ? 1 : 0 });
+}
+
 // --- report ---------------------------------------------------------------
 const total = passed + failures.length;
 console.log(`\n${passed}/${total} passed`);
