@@ -341,6 +341,33 @@ check('section 7 item 2: each class written into bumpPolicy is logged as ⚠️�
 // is item 2, not "§7.3"). Any "§7.<n>" label coming back is that drift again.
 check('SKILL.md has no "§7.<n>" label left (the stops are "§7 item <n>")', !/§7\.\d/.test(skill));
 
+// Task #7 (2026-11-28, run ruido-stop-hook-espera-subagente): the Stop hook no
+// longer pushes an orchestrator that is only waiting on a background subagent.
+// The code is in stop.js (it reads the Stop payload's `background_tasks`); what
+// stays prose is the other half - the orchestrator, with nothing else to do,
+// ends its turn with no text and waits for the completion notice - and the
+// reason, measured by a probe. Drop the instruction and the orchestrator fills
+// the wait with status lines again; drop the HISTORY.md section and the next
+// edit adds a SubagentStop hook, which the probe measured never fires for a
+// subagent that fails, is stopped or dies with its session.
+check('section 5: stop.js lets the turn end in silence while background_tasks lists a running task',
+  /`background_tasks`[^.]*still\s+running,\s+`stop\.js`\s+lets\s+the\s+turn\s+end\s+in\s+silence/.test(s5));
+check('section 5: with a subagent in the background and nothing else to do, end the turn with no text and wait for the notice',
+  /with\s+a\s+subagent\s+working\s+in\s+the\s+background\s+and\s+nothing\s+else\s+to\s+do,\s+end\s+the\s+turn\s+with\s+no\s+text\*\*[^.]*wait\s+for\s+its\s+completion\s+notice/.test(s5));
+check('SKILL.md does not name the removed approval gate', !/approval gate/i.test(skill));
+check('CLAUDE.md: the stop.js entry names background_tasks and the silent exit',
+  /`plugin\/hooks\/stop\.js`[^\n]*`background_tasks`[^\n]*silen/.test(claudeMd));
+const historyWait = section(history, '##', 'The Stop hook stays silent while a background task runs (2026-11-28)');
+check('HISTORY.md has the dated background-task section', historyWait.length > 0);
+check('HISTORY.md: the probe\'s facts are recorded with the Claude Code version',
+  /Claude Code 2\.1\.332/.test(historyWait) && /tests\/subagent-stop\.e2e\.sh/.test(historyWait));
+check('HISTORY.md: no SubagentStop hook, because it fires only when a subagent ends well',
+  /SubagentStop[^.]*only\s+when\s+a\s+subagent\s+ends\s+well/.test(historyWait));
+check('HISTORY.md: the 2026-11-27 "no SubagentStop hook" sentence still stands',
+  /A SubagentStop hook was not added/.test(section(history, '##', 'Each loop is measured')));
+check('HISTORY.md: any running background task counts, the read is capped at 64 and fails open',
+  /any\s+background\s+task/i.test(historyWait) && /64/.test(historyWait) && /fail/i.test(historyWait));
+
 console.log(`\n${passed}/${passed + failures.length} passed`);
 if (failures.length) {
   console.log(`${failures.length} failing:`);

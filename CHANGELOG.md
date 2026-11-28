@@ -5,6 +5,21 @@ Every change to `plugin/` raises the `version` in
 (`scripts/check-version.js` checks both in CI). Compare the version `/plugin`
 shows with the top entry to know whether your install is current.
 
+## 2.4.2 — 2026-11-28
+
+- **The Stop hook waits in silence while a background task is running**: when
+  the Stop payload's `background_tasks` lists a task with status `running`, the
+  turn ends with no push (no hook block, no status line) and no count towards
+  giving up — the task's end wakes the session. The loop-result ask also leaves
+  out any loop still running in the background.
+- **The Stop hook's final push no longer names the removed approval gate**: the
+  only stops it names are a red test run, a genuine block and pending decisions.
+- **New e2e probe `tests/subagent-stop.e2e.sh`**: by default it measures what
+  Claude Code tells hooks about a background subagent; `--product` measures the
+  real Stop hook. Measured on Claude Code 2.1.332: `SubagentStop` fires only when
+  a subagent ends well (not on an error, a `TaskStop` or a killed session), so it
+  is not used.
+
 ## 2.4.1 — 2026-11-28
 
 - **`standing-answers.js promote` no longer writes the same entry twice**: every

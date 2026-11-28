@@ -622,7 +622,9 @@ gate: a refusal is one fixed `metrics: <code> loop-result` line, which you say i
 one line and move on from — never work around it, never edit `loop-events.jsonl`
 by hand. When the run moves on and a loop still has no result, the Stop hook asks
 for it (at most twice per set of ids): record each id it lists, the ones you do not
-recognise with `--outcome unknown`. `TASK_FLOW_METRICS=off` turns all of it off.
+recognise with `--outcome unknown`. A loop still running in the background is not
+asked for: its result is due when it ends (§5). `TASK_FLOW_METRICS=off` turns all
+of it off.
 
 **You stay small.** Between phases you hold state, paths and the question budget —
 not the text of the artifacts. That is what makes the next spawn genuinely fresh
@@ -1351,9 +1353,17 @@ with its `agentId`, its agent type and the phase and task `state.json` gives at 
 moment — only when exactly one run is `running`, and silently, so the subagent gets
 the same thing either way. That line is what §1b's `loop-result` completes, and what
 `stop.js` asks you about when the run has moved on from a loop with no result.
+While the Stop payload's `background_tasks` lists a task of the session as still
+running, `stop.js` lets the turn end in silence — the end of that task wakes the
+session by itself, so there is nothing to push you to do — and it leaves the ids it
+lists as running out of the `loop-result` ask, because their results are not due
+yet. So **with a subagent working in the background and nothing else to do, end
+the turn with no text** — no status line, no "still waiting" — and wait for its
+completion notice; that notice starts your next turn.
 `TASK_FLOW_GATE=off` disables both hooks, start events included.
 `TASK_FLOW_METRICS=off` leaves them on but records nothing: no start event, no
-`loop-result`, and the Stop hook does not ask for results.
+`loop-result`, and the Stop hook does not ask for results. The silent wait does not
+depend on it: `background_tasks` comes from Claude Code, not from the measurement.
 
 ## 6. Conventions this command owns
 
@@ -1530,7 +1540,8 @@ render, and **carry on in the same turn**.
 
 Each of these takes `status` out of `"running"` **before** you finish — that is
 what lets the turn end: the Stop hook refuses to end a turn while a run is still
-`"running"`, and gives up after three pushes that changed nothing.
+`"running"` (unless a background task is still running, whose end wakes the session,
+§5), and gives up after three pushes that changed nothing.
 
 ### An answer that is a rule of the project becomes a standing answer
 

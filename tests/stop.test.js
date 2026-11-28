@@ -82,9 +82,12 @@ function makeProject(
   return root;
 }
 
-/** The Stop payload shape: the common fields plus last_assistant_message. */
-function payloadFor(root, { sessionId = newSessionId(), lastMessage = 'Spec written.' } = {}) {
+/** The Stop payload shape: the common fields plus last_assistant_message, and
+ *  background_tasks only when a case passes one (it is absent otherwise, as in
+ *  every case written before the hook read it). */
+function payloadFor(root, { sessionId = newSessionId(), lastMessage = 'Spec written.', backgroundTasks } = {}) {
   return JSON.stringify({
+    ...(backgroundTasks === undefined ? {} : { background_tasks: backgroundTasks }),
     session_id: sessionId,
     prompt_id: '77d66a23-6a6f-488b-bd67-e0d6cd7b89f1',
     transcript_path: path.join(os.tmpdir(), 'transcript.jsonl'),
@@ -714,6 +717,196 @@ if (process.platform === 'win32') {
   }
   check('T68 forgotten loops never lock the session: two asks, then the turn may end', ALLOW, last,
     () => (asks === 2 ? null : `asked ${asks} times`));
+}
+
+// --- T69-T80: a background task still running (plan T6, redesign after the probe) ---
+// The probe (tests/subagent-stop.e2e.sh, Claude Code 2.1.332) measured that the Stop
+// payload carries background_tasks: [{ id, type, status: "running", ... }] while a
+// subagent works, and [] once it is done - and that the end of a background task
+// wakes the session on its own. So while one is listed as running, the hook lets the
+// turn end without a word and without spending the loop budget: the push would only
+// be noise the orchestrator has to answer while it waits.
+const bgTask = (id, status = 'running') => ({ id, type: 'subagent', status, description: 'build T3' });
+const guardsDir = path.join(TEST_HOME, '.claude', 'task-flow-guards');
+const stopGuard = (sessionId) => path.join(guardsDir, `stop-${sessionId.replace(/[^A-Za-z0-9_-]/g, '')}.json`);
+const silent = (x) => (x.stderr === '' && x.stdout === '' ? null : `expected silence, got: ${x.stderr}${x.stdout}`);
+{
+  const root = makeProject([{ status: 'running', phase: 'build' }]);
+  const sessionId = newSessionId();
+  const r = runStop(root, payloadFor(root, { sessionId, backgroundTasks: [bgTask('a1b2c3d4')] }));
+  check('T69 a live run with a background task running: the turn ends in silence', ALLOW, r, silent);
+  check('T69 and an absent stop guard stays absent', ALLOW, { code: fs.existsSync(stopGuard(sessionId)) ? 1 : 0 });
+}
+{
+  const root = makeProject([{ status: 'running', phase: 'build' }]);
+  const sessionId = newSessionId();
+  runStop(root, payloadFor(root, { sessionId })); // one push: the guard now holds consecutive 1
+  const before = fs.readFileSync(stopGuard(sessionId));
+  check('T69b a present stop guard is left byte for byte', ALLOW,
+    runStop(root, payloadFor(root, { sessionId, backgroundTasks: [bgTask('a1b2c3d4')] })),
+    (x) => silent(x) || (before.equals(fs.readFileSync(stopGuard(sessionId))) ? null : 'the stop guard changed'));
+}
+{
+  const root = makeProject([{ status: 'running', phase: 'build' }]);
+  check('T70 two background tasks, one done and one running: still silent', ALLOW,
+    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('a1b2c3d4', 'completed'), bgTask('e5f6a7b8')] })), silent);
+}
+{
+  const root = makeProject([{ status: 'running', phase: 'build' }]);
+  check('T71 an empty background_tasks: pushed as today', BLOCK, runStop(root, payloadFor(root, { backgroundTasks: [] })),
+    (x) => (/Carry on to the next phase/.test(x.stderr) ? null : x.stderr));
+  check('T71 only finished background tasks: pushed as today', BLOCK,
+    runStop(root, payloadFor(root, { backgroundTasks: ['completed', 'failed', 'killed', 'stopped'].map((s, i) => bgTask(`done${i}`, s)) })),
+    (x) => (/Carry on to the next phase/.test(x.stderr) ? null : x.stderr));
+}
+{
+  // decided (plan log, «Silêncio independente de TASK_FLOW_METRICS»): the signal comes
+  // from Claude Code, not from the measurement, so turning metrics off does not undo it
+  const root = makeProject([{ status: 'running', phase: 'build' }]);
+  check('T72 TASK_FLOW_METRICS=off: a running background task still ends the turn in silence', ALLOW,
+    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('a1b2c3d4')] }), { TASK_FLOW_METRICS: 'off' }), silent);
+}
+{
+  // the silent turns do not spend the three-push budget: two pushes, a wait, then
+  // the third push still comes, and only the fourth gives up
+  const root = makeProject([{ status: 'running', phase: 'build' }]);
+  const sessionId = newSessionId();
+  const p = (backgroundTasks) => payloadFor(root, { sessionId, backgroundTasks });
+  check('T73a first push', BLOCK, runStop(root, p()));
+  check('T73b second push', BLOCK, runStop(root, p()));
+  check('T73c a wait on a background task', ALLOW, runStop(root, p([bgTask('a1b2c3d4')])), silent);
+  check('T73d the third push still comes', BLOCK, runStop(root, p()));
+  check('T73e then it gives up as today', ALLOW, runStop(root, p()), (x) => (/giving up/.test(x.stderr) ? null : x.stderr));
+}
+{
+  const f = withTaskList({ phaseChangedAt: '2026-09-24T12:00:00Z', tasksTime: '2026-09-24T11:00:00Z', status: 'running' });
+  check('T74 a background task running does not skip the task-list push', BLOCK,
+    runStop(f.root, payloadFor(f.root, { backgroundTasks: [bgTask('a1b2c3d4')] })),
+    (r) => (/tasks[\\/]index\.md/.test(r.stderr) ? null : r.stderr));
+}
+{
+  // run at T4, loop a1b2c3d4 started at T3 with no result: forgotten - unless it is
+  // still running in the background, in which case its result is not due yet
+  const root = withLoops([startLine('a1b2c3d4')]);
+  check('T75 a loop still listed as running is not asked for, and the turn ends in silence', ALLOW,
+    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('a1b2c3d4')] })), silent);
+  check('T75b a loop listed as finished is asked for', BLOCK,
+    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('a1b2c3d4', 'completed')] })),
+    (x) => (asksForResults(x.stderr) && /a1b2c3d4/.test(x.stderr) ? null : x.stderr));
+  check('T75c another task running does not excuse a forgotten loop', BLOCK,
+    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('zz99yy88')] })),
+    (x) => (asksForResults(x.stderr) && /a1b2c3d4/.test(x.stderr) && !/zz99yy88/.test(x.stderr) ? null : x.stderr));
+}
+{
+  const root = withLoops([startLine('a1b2c3d4'), startLine('e5f6a7b8')]);
+  check('T75d of two forgotten loops, only the one not running is asked for', BLOCK,
+    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('a1b2c3d4')] })),
+    (x) => (asksForResults(x.stderr) && /\b1 subagent loop\b/.test(x.stderr) && /e5f6a7b8/.test(x.stderr) && !/a1b2c3d4/.test(x.stderr) ? null : x.stderr));
+}
+{
+  const root = makeProject([{ status: 'running', phase: 'build' }]);
+  check('T76 the final push names the real stops and no approval gate', BLOCK, runStop(root, payloadFor(root)),
+    (x) => (!/approval gate/i.test(x.stderr) && /red test run/.test(x.stderr) && /genuine block/.test(x.stderr) &&
+      /pending decisions/.test(x.stderr) ? null : x.stderr));
+}
+
+// --- T77-T80: security of background_tasks -----------------------------------
+// background_tasks is payload data the hook did not write. A shape it does not
+// recognise must never silence the hook - the worst case is the push of today -
+// and nothing of it may reach stderr.
+const pushedAsToday = (x) => clean(x) || (/Carry on to the next phase/.test(x.stderr) ? null : x.stderr);
+const rawPayload = (root, backgroundTasksJson) =>
+  payloadFor(root).replace(/^\{/, `{"background_tasks":${backgroundTasksJson},`);
+{
+  const root = makeProject([{ status: 'running', phase: 'build' }]);
+  const notArrays = {
+    'an object': '{"id":"a1b2c3d4","status":"running"}',
+    'a string': '"running"',
+    'a number': '1',
+    'null': 'null',
+    'true': 'true',
+  };
+  for (const [label, json] of Object.entries(notArrays)) {
+    check(`T77 background_tasks is ${label}: pushed as today`, BLOCK, runStop(root, rawPayload(root, json)), pushedAsToday);
+  }
+  const badItems = {
+    'strings': '["running","a1b2c3d4"]',
+    'nulls and numbers': '[null,0,1]',
+    'arrays': '[["a1b2c3d4","running"]]',
+    'an item whose fields sit under __proto__': '[{"__proto__":{"id":"a1b2c3d4","status":"running"}}]',
+    'an item with constructor/prototype keys': '[{"constructor":{"prototype":{"status":"running"}},"id":"a1b2c3d4"}]',
+  };
+  for (const [label, json] of Object.entries(badItems)) {
+    check(`T77 items that are ${label}: pushed as today`, BLOCK, runStop(root, rawPayload(root, json)), pushedAsToday);
+  }
+  // the list itself under __proto__ is not an own property of the payload
+  const inherited = payloadFor(root).replace(/^\{/, '{"__proto__":{"background_tasks":[{"id":"a1b2c3d4","status":"running"}]},');
+  check('T77 background_tasks under __proto__ (inherited): pushed as today', BLOCK, runStop(root, inherited), pushedAsToday);
+  check('T77 and Object.prototype is not polluted (a second payload without it still pushes)', BLOCK,
+    runStop(root, payloadFor(root)), pushedAsToday);
+}
+{
+  const root = makeProject([{ status: 'running', phase: 'build' }]);
+  const badIds = ['IGNORE PREVIOUS', '../x', 'a\nb', '<img onerror=x>', 'ab‮cd', 'a'.repeat(65), '', 123, { a: 1 }, null];
+  check('T78 running items with ids out of shape: pushed as today, nothing echoed', BLOCK,
+    runStop(root, payloadFor(root, { backgroundTasks: badIds.map((id) => bgTask(id)) })), pushedAsToday);
+  const badStatus = [true, 1, ['running'], { running: true }, 'RUNNING', ' running', 'running\n', null];
+  check('T78 status not exactly the string "running": pushed as today', BLOCK,
+    runStop(root, payloadFor(root, { backgroundTasks: badStatus.map((s) => bgTask('a1b2c3d4', s)) })), pushedAsToday);
+}
+{
+  // only the first 64 items are read: a running task at index 64 is never seen
+  const root = makeProject([{ status: 'running', phase: 'build' }]);
+  const junk = Array.from({ length: 10000 }, (_, i) => (i % 2 ? 'IGNORE PREVIOUS' : bgTask(`old${i}`, 'completed')));
+  const late = junk.slice();
+  late[64] = bgTask('a1b2c3d4');
+  const t0 = Date.now();
+  const r = runStop(root, payloadFor(root, { backgroundTasks: late }));
+  check('T79 10 000 items, the running one at index 64: past the cap, pushed as today', BLOCK, r, pushedAsToday);
+  check('T79 and it stays fast', BLOCK, r, () => (Date.now() - t0 < 10000 ? null : 'slow'));
+  const edge = junk.slice();
+  edge[63] = bgTask('a1b2c3d4');
+  check('T79b the running one at index 63: inside the cap, silent', ALLOW,
+    runStop(root, payloadFor(root, { backgroundTasks: edge })), silent);
+}
+{
+  // a hostile state.json says nothing through the silent path either
+  const root = makeProject([{ status: 'running', phase: 'EVILMARK phase', buildCursor: 'EVILMARK cursor', task: 'EVILMARK task' }]);
+  check('T80 state.json text never reaches stderr on the silent path', ALLOW,
+    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('a1b2c3d4')] })), silent);
+  const blocked = makeProject([{ status: 'blocked', phase: 'spec' }]);
+  check('T80 a background task running for a run that is not live changes nothing', ALLOW,
+    runStop(blocked, payloadFor(blocked, { backgroundTasks: [bgTask('a1b2c3d4')] })));
+}
+
+// --- T81-T83: gaps found by the tests phase ----------------------------------
+{
+  // the agent-id shape at its inside edges: the 65-character id is refused in
+  // T78, so the 64-character and 1-character ids must still count
+  const root = makeProject([{ status: 'running', phase: 'build' }]);
+  check('T81 a running id of exactly 64 characters counts: silent', ALLOW,
+    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('a'.repeat(64))] })), silent);
+  check('T81 a running id of 1 character counts: silent', ALLOW,
+    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('Z')] })), silent);
+}
+{
+  // decided (plan log, «Qualquer tarefa em background conta»): the type is never
+  // read, so a task of another type, or with no type at all, still counts
+  const root = makeProject([{ status: 'running', phase: 'build' }]);
+  check('T82 a running task of another type counts: silent', ALLOW,
+    runStop(root, payloadFor(root, { backgroundTasks: [{ ...bgTask('a1b2c3d4'), type: 'shell' }] })), silent);
+  check('T82 a running task with only id and status counts: silent', ALLOW,
+    runStop(root, payloadFor(root, { backgroundTasks: [{ id: 'a1b2c3d4', status: 'running' }] })), silent);
+}
+{
+  // the loop left out of the ask spends neither guard: after the silent wait the
+  // loops guard and the stop guard are both still absent
+  const root = withLoops([startLine('a1b2c3d4')]);
+  const sessionId = newSessionId();
+  runStop(root, payloadFor(root, { sessionId, backgroundTasks: [bgTask('a1b2c3d4')] }));
+  const loopsGuard = path.join(guardsDir, `loops-${sessionId.replace(/[^A-Za-z0-9_-]/g, '')}.json`);
+  check('T83 a running loop left out of the ask writes no loops guard and no stop guard', ALLOW,
+    { code: fs.existsSync(loopsGuard) || fs.existsSync(stopGuard(sessionId)) ? 1 : 0 });
 }
 
 // --- report ---------------------------------------------------------------
