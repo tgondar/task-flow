@@ -313,6 +313,24 @@ test('unguard: hostile session ids (traversal, separators, long, non-string) del
   assert.ok(outside);
 });
 
+test('unguard: a link in place of the guard file is not followed or deleted', () => {
+  // unguard() writes regular files only, so this fixture is built by hand.
+  let linked = false;
+  const s = fs.mkdtempSync(path.join(tmp, 'ugl-'));
+  const home = fs.mkdtempSync(path.join(tmp, 'uglhome-'));
+  const guards = path.join(home, '.claude', 'task-flow-guards');
+  fs.mkdirSync(guards, { recursive: true });
+  const target = path.join(home, 'victim.json');
+  fs.writeFileSync(target, '{}');
+  try { fs.symlinkSync(target, path.join(guards, 'stop-lnk.json'), 'file'); linked = true; } catch { /* no symlink privilege */ }
+  fs.writeFileSync(path.join(s, 'session-S1.json'), JSON.stringify({ session_id: 'lnk' }));
+  fs.writeFileSync(path.join(s, 'unguard.js'), UNGUARD);
+  const r2 = spawnSync(process.execPath, [path.join(s, 'unguard.js'), s], { encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home } });
+  assert.strictEqual(r2.status, 0);
+  assert.ok(fs.existsSync(target), 'link target deleted');
+  if (linked) assert.ok(fs.lstatSync(path.join(guards, 'stop-lnk.json')).isSymbolicLink(), 'link removed');
+});
+
 test('unguard: no session output and no events is a no-op', () => {
   const { r, left } = unguard(() => {});
   assert.strictEqual(r.status, 0);
