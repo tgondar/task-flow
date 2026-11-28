@@ -164,7 +164,7 @@ try {
 // on until it is. Only the file's mtime is read - never its content, which belongs
 // to the user - and a run without the field is not checked.
 //
-// It runs for any run, not only a "running" one: the approval gate and a block are
+// It runs for any run, not only a "running" one: pending decisions and a block are
 // phase changes the owner reads about too. It gives up after two pushes on the same
 // phase change, because a task list another session keeps rewriting, or a clock
 // that disagrees, must never trap the session. It cannot see WHICH row changed:
@@ -217,11 +217,56 @@ try {
 }
 
 // A run is live when the skill said so. "running" is written when a run starts
-// and cleared at each of its legitimate stops - the approval gate, a red test
-// run, a genuine block - so the hook never has to guess.
+// and cleared at each of its legitimate stops - a red test run, a genuine block,
+// pending decisions (SKILL.md §7) - so the hook never has to guess.
 const live = runs.find(
   (run) => String(run.status || '').toLowerCase() === 'running' && String(run.phase || '') !== 'done'
 );
+
+/** The closed shape of an agent id: the only id text this hook ever prints. */
+const AGENT_ID = /^[A-Za-z0-9]{1,64}$/;
+
+// --- background tasks still running -----------------------------------------
+// The orchestrator launches subagents in the background and then has nothing to
+// do but wait. Ending its turn is the right move then, and pushing it is noise:
+// it would answer the push with filler, the push would spend the three-push
+// budget below, and three of them would make the hook give up on a run that was
+// never stuck. Measured with Claude Code 2.1.332 (tests/subagent-stop.e2e.sh,
+// recorded in the plan log of run ruido-stop-hook-espera-subagente): the Stop
+// payload carries `background_tasks`, which lists each background task with
+// status "running" while it works and is empty once it is done, and the end of a
+// background task wakes the session by itself. So a listed running task means
+// somebody will wake this run up, and the turn may end.
+//
+// Why this signal and not a SubagentStop hook writing an end event: the probe
+// measured that SubagentStop fires only when a subagent ends well - not on an
+// error, a TaskStop or a killed session - so an end event would leave those
+// loops "in flight" for ever. background_tasks is Claude Code's own view and
+// covers every way a task ends. Any task type counts, not only subagents: the
+// end of any of them wakes the session, and the type field was never measured.
+//
+// The payload is data this hook did not write. Only an own `background_tasks`
+// array is read, only its first 64 items, and an item counts only when it is a
+// plain object with an own `status` that is exactly "running" and an own `id` in
+// the agent-id shape. Anything else is ignored, never echoed, and an error here
+// leaves the set empty - the hook then pushes exactly as it did before it read
+// the list. It does not depend on TASK_FLOW_METRICS: the signal comes from Claude
+// Code, not from the measurement.
+const BACKGROUND_READ_MAX = 64;
+const runningBackground = new Set();
+try {
+  const own = (object, key) => (Object.prototype.hasOwnProperty.call(object, key) ? object[key] : undefined);
+  const tasks = payload && typeof payload === 'object' ? own(payload, 'background_tasks') : undefined;
+  if (Array.isArray(tasks)) {
+    for (const task of tasks.slice(0, BACKGROUND_READ_MAX)) {
+      if (!task || typeof task !== 'object' || Array.isArray(task)) continue;
+      const id = own(task, 'id');
+      if (own(task, 'status') === 'running' && typeof id === 'string' && AGENT_ID.test(id)) runningBackground.add(id);
+    }
+  }
+} catch (error) {
+  runningBackground.clear(); // fail into today's behaviour: nothing is running
+}
 
 // --- every loop the orchestrator launched gets its result -----------------
 // Each subagent of a live run leaves a start event (the SubagentStart hook), and
@@ -244,6 +289,10 @@ const live = runs.find(
 // message - stderr is read by the model whenever this turn is pushed, and an error
 // message can carry a path or a quoted value.
 //
+// A loop that background_tasks still lists as running is left out: its result is
+// not due until it ends, and asking for it now would make the orchestrator guess
+// an outcome for work that is still going on.
+//
 // Off with TASK_FLOW_METRICS=off: loop-result then records nothing, so asking for
 // it would be two pushes that cannot succeed.
 const LOOPS_MAX_PUSHES = 2;
@@ -253,7 +302,9 @@ if (live && String(process.env.TASK_FLOW_METRICS || '').toLowerCase() !== 'off')
     const metricsPath = path.join(__dirname, '..', 'scripts', 'metrics.js');
     const owed = require(metricsPath).loopsWithoutResult(projectDir, stateDir, live.$dir, live);
     // the reader only hands back agent ids; checked again here, where the text leaves
-    const ids = Array.isArray(owed) ? owed.filter((id) => typeof id === 'string' && /^[A-Za-z0-9]{1,64}$/.test(id)) : [];
+    const ids = Array.isArray(owed)
+      ? owed.filter((id) => typeof id === 'string' && AGENT_ID.test(id) && !runningBackground.has(id))
+      : [];
     if (ids.length > 0) {
       const sessionKey = String(payload.session_id || 'nosession').replace(/[^A-Za-z0-9_-]/g, '');
       const guardPath = guardFile('loops', sessionKey);
@@ -290,6 +341,12 @@ if (live && String(process.env.TASK_FLOW_METRICS || '').toLowerCase() !== 'off')
 
 if (!live) letItStop();
 
+// A background task is still running (see above): its end will wake this run, so
+// the turn ends now, in silence - nothing on stderr, because there is nothing for
+// the model to act on - and without reading or writing the stop guard, because a
+// wait is not a push that made no progress and must not count towards giving up.
+if (runningBackground.size > 0) process.exit(LET_IT_STOP);
+
 // --- loop protection -------------------------------------------------------
 // The signature is what a phase of real work necessarily changes. If it has not
 // moved, the push did nothing, and pushing again will do nothing either.
@@ -324,6 +381,6 @@ try {
 
 keepGoing(
   `run "${live.$dir}" is still ${shownPhase(live.phase)} and its status is "running".`,
-  'Carry on to the next phase. Do not hand the turn back: the only stops are the approval gate, ' +
-    'a red test run, and a genuine block - and each of those takes status out of "running" first.'
+  'Carry on to the next phase. Do not hand the turn back: the only stops are a red test run, ' +
+    'a genuine block and pending decisions (SKILL.md §7) - and each of those takes status out of "running" first.'
 );
