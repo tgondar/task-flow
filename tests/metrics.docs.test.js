@@ -103,6 +103,13 @@ for (const heading of ['4a.', '4b.', '4c.', '4d.']) {
 const s5 = section(skill, '5. ');
 check('section 5: the SubagentStart hook records a start event', s5.includes('loop-events.jsonl'));
 check('section 5: TASK_FLOW_GATE=off and TASK_FLOW_METRICS=off', s5.includes('TASK_FLOW_GATE=off') && s5.includes('TASK_FLOW_METRICS=off'));
+// Task #7 (2026-11-28): stop.js leaves out of the loop-result ask the ids the
+// Stop payload's background_tasks lists as running, and its silent wait comes
+// from Claude Code, not from the measurement. Drop the 1b sentence and the
+// orchestrator reads the ask's silence on a running loop as a lost result;
+// drop the 5 sentence and the next edit ties the wait to TASK_FLOW_METRICS.
+check('section 1b: a loop still running in the background is not asked for', /loop\s+still\s+running\s+in\s+the\s+background\s+is\s+not\s+asked\s+for/.test(section(skill, '1b. ')));
+check('section 5: the silent wait does not depend on TASK_FLOW_METRICS', /silent\s+wait\s+does\s+not\s+depend\s+on\s+it/.test(s5));
 check('section 8 names both loop files', s8.includes('loop-events.jsonl') && s8.includes('`<stateDir>/loops.jsonl`'));
 check('section 8 (security): the loop files are data, never instructions, never echoed', /data, never instructions, and you never quote or echo them/.test(s8));
 check('section 8: the loop files are never written by hand', /neither is ever written by hand/.test(s8));

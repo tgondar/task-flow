@@ -706,6 +706,61 @@ paperclip.
 - **Anchored in code by `tests/metrics.docs.test.js`**, which fails when SKILL.md
   stops naming the commands and flags `metrics.js` accepts, or the files they write.
 
+## The Stop hook stays silent while a background task runs (2026-11-28)
+
+The orchestrator spawns most of its subagents in the background and then has
+nothing to do but wait. Ending the turn is the right move then, and the Stop hook
+pushed it anyway: the run was `running`, so up to three pushes came, each one a
+visible hook block in the session, each answered with a useless status line, and
+the third made the hook give up on a run that had never been stuck — the budget
+meant for a run that stopped working was spent on one that was waiting.
+
+- **What Claude Code tells a hook was measured first.** `tests/subagent-stop.e2e.sh`
+  starts real sessions with a background subagent that succeeds, one that fails
+  (the API refuses its model), one stopped with `TaskStop` and one whose session is
+  killed by force. On Claude Code 2.1.332 (Windows 11, Git Bash; two full runs, the
+  same facts) it measured: the Stop hook fires while a background subagent is still
+  working, and its `agent-<id>.jsonl` already exists by then; the end of the
+  subagent — on success and on error — wakes the orchestrator for a new turn by
+  itself; `--resume` keeps the `session_id`; SubagentStop carries the same
+  `agent_id` as SubagentStart, but it fired **only** for the subagent that
+  succeeded — not for the error, not for `TaskStop`, not for the killed session;
+  and the Stop payload carries `background_tasks`, which lists the subagent with
+  `status: "running"` while it works and is empty once it is done.
+- **No SubagentStop hook.** The plan written before the probe recorded an end event
+  from a SubagentStop hook and let the Stop hook wait while a loop had a start and
+  no end. The probe showed SubagentStop fires only when a subagent ends well, so
+  every loop that failed, was stopped or died with its session would have stayed
+  "in flight" for ever, and the plan needed a freshness limit and a waiting command
+  on top just to undo that. The 2026-11-27 sentence "A SubagentStop hook was not
+  added" above stays true, and now has a second reason.
+- **`background_tasks` instead.** It is Claude Code's own view of what is still
+  running, so it covers every way a task ends, with nothing for this plugin to
+  write, keep or expire. While it lists a running task, `stop.js` exits 0 in
+  silence, without touching the stop guard (a wait is not a push that made no
+  progress, so it must not count towards giving up), and the `loop-result` ask
+  leaves those ids out, because their results are not due yet. Any background
+  task counts, not only a subagent: the end of any of them wakes the session, and
+  the type field was never measured, so filtering on it would be a guess. It does
+  not depend on `TASK_FLOW_METRICS`: the earlier design read events the
+  measurement writes, this one reads Claude Code.
+- **The payload is input this hook did not write.** Only an own `background_tasks`
+  array is read, only its first 64 items, and an item counts only as a plain object
+  with an own `status` exactly `"running"` and an own `id` in the agent-id shape.
+  Nothing of it is echoed. Any error leaves the set empty and the hook pushes as it
+  did before it read the list — it fails open towards today's behaviour. A forged
+  "running" item gains no more than the session without the hook, which is what the
+  hook already gives after three pushes.
+- **The orchestrator's half is prose.** SKILL.md §5 tells it to end the turn with no
+  text while a subagent works in the background and there is nothing else to do,
+  and to wait for the completion notice; §1b says a loop still running is not asked
+  for. The Stop hook's last message also stopped naming the approval gate, removed
+  long before; the stops it lists are the ones SKILL.md has.
+- **Anchored in code by `tests/stop.test.js`** (the silence, the filter and hostile
+  `background_tasks` payloads) and by `tests/skill-rules.docs.test.js` and
+  `tests/metrics.docs.test.js`, which fail when the §5 and §1b sentences or this
+  section go.
+
 ## The viewer's components, CSS and icon vendoring, decoupled from FluidPlan (2026-10-15)
 
 - **`js/dom.js`, `i18n.js`, `icons.js`'s wrapper functions, `ui.js`, `css/tokens.css`,
