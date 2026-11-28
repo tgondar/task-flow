@@ -85,7 +85,8 @@ case "${1:-}" in
 esac
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-SCRATCH="${TMPDIR:-/tmp}/taskflow-subagent-stop-e2e-$$"
+# mktemp -d, not a $$ name: on a shared /tmp another user could own a guessable folder.
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/taskflow-subagent-stop-e2e-XXXXXX")" || exit 1
 BGPID=""
 
 # The one process tree this script starts in the background (S4). Windows: the

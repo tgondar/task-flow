@@ -158,8 +158,17 @@ test('script: no permission bypass flags, narrow tools and allowlist', () => {
 test('script: cleanup trap kills the background tree and removes the scratch', () => {
   assert.ok(/trap cleanup EXIT/.test(SRC));
   assert.ok(/cleanup\(\) \{[\s\S]*?kill_tree "\$BGPID"[\s\S]*?rm -rf "\$SCRATCH"/.test(SRC));
-  assert.ok(/SCRATCH="\$\{TMPDIR:-\/tmp\}\/taskflow-subagent-stop-e2e-\$\$"/.test(SRC));
   assert.ok(SRC.indexOf('trap cleanup EXIT') < SRC.indexOf('mkdir -p "$P/.claude"'));
+});
+
+// A shared /tmp (Linux, macOS) lets another user pre-create a folder named after a
+// guessable pid and own it: the probe's `mkdir -p` would then write its settings.json
+// - the hook commands the claude session runs - into a folder that user can rewrite.
+// mktemp -d creates a new folder, owned by this user, with a random name, or fails.
+test('script: the scratch is a fresh mktemp -d folder, never a guessable $$ name', () => {
+  assert.ok(!/SCRATCH="[^"\n]*\$\$/.test(SRC), 'scratch named after the pid');
+  assert.ok(/SCRATCH="\$\(mktemp -d "\$\{TMPDIR:-\/tmp\}\/taskflow-subagent-stop-e2e-XXXXXX"\)" \|\| exit 1/.test(SRC));
+  assert.ok(SRC.indexOf('|| exit 1') < SRC.indexOf('trap cleanup EXIT'), 'no trap before the scratch exists');
 });
 
 test('script: ~/.claude guard refuses backslash and mixed-case scratch paths (run in bash)', () => {
