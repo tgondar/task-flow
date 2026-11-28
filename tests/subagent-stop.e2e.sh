@@ -45,6 +45,26 @@
 # Run: bash tests/subagent-stop.e2e.sh
 # Slow and paid (five Claude sessions with subagents), so it is not part of any CI.
 #
+# --product (plan T9, SC-002/SC-003): only S1, with the PRODUCT's Stop hook. The
+# scratch project gets plugin/hooks/*.js and plugin/scripts/*.js in the plugin's
+# layout (as tests/loops.e2e.sh lays it out), a .claude/task-flow.json and one run
+# with status "running". The Stop hook is the real stop.js behind a measuring shim
+# (stop-shim.js): it runs stop.js with the payload, passes its stdout, stderr and
+# exit code through untouched, and records the exit code and the shape-checked
+# running ids of background_tasks in events.jsonl. The probe never reads or prints
+# stop.js's stderr - only exit codes. SubagentStart/SubagentStop stay the probe's
+# own measurement hooks. Measured:
+#   SC-002 - Stops with exit 2 while background_tasks listed a running task
+#            (expected 0); "não medido" when no Stop saw the subagent listed.
+#   SC-003 - at least one Stop with exit 2 after the subagent's SubagentStop,
+#            while the run is still "running" (expected "confirma").
+# stop.js writes its loop guard to ~/.claude/task-flow-guards/stop-<session>.json,
+# outside the scratch; the trap deletes that one file of this scratch's session
+# (unguard.js) and nothing else there. The shim points the child's LOCALAPPDATA
+# and XDG_STATE_HOME into the scratch, so the renderer's viewer feed for this
+# throwaway project never lands in the person's real feed folder.
+#   bash tests/subagent-stop.e2e.sh --product
+#
 # The rules of tests/stop.e2e.sh hold: --permission-mode acceptEdits, the scratch
 # project lives OUTSIDE ~/.claude, and every finding is a FACT - events, times,
 # which files exist, closed transcript fields - never the wording of a reply.
@@ -57,6 +77,14 @@
 
 set -u
 
+PRODUCT=0
+case "${1:-}" in
+  '') ;;
+  --product) PRODUCT=1 ;;
+  *) echo "usage: bash tests/subagent-stop.e2e.sh [--product]" >&2; exit 1 ;;
+esac
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SCRATCH="${TMPDIR:-/tmp}/taskflow-subagent-stop-e2e-$$"
 BGPID=""
 
@@ -74,6 +102,7 @@ kill_tree() {
 }
 cleanup() {
   if [ -n "$BGPID" ]; then kill_tree "$BGPID"; fi
+  if [ -f "$SCRATCH/unguard.js" ]; then node "$SCRATCH/unguard.js" "$SCRATCH"; fi
   rm -rf "$SCRATCH"
 }
 trap cleanup EXIT
@@ -156,6 +185,131 @@ cat > "$P/.claude/settings.json" <<JSON
 }
 JSON
 : > "$SCRATCH/events.jsonl"
+
+# --- --product: the real stop.js behind the measuring shim --------------------
+if [ "$PRODUCT" = 1 ]; then
+# Written first, so the trap can clean the guard however the session ends.
+cat > "$SCRATCH/unguard.js" <<'JS'
+'use strict';
+// argv[2]: the scratch folder. Deletes the product Stop hook's loop guard of THIS
+// scratch's sessions only: ~/.claude/task-flow-guards/stop-<session_id>.json, the
+// name stop.js's guardFile gives it. The ids come from the session's own output
+// and the scratch's events; only the closed
+// session-id shape counts, which stop.js's key leaves unchanged, so the name is
+// exactly its guard and cannot reach another file. Nothing else in that folder is
+// touched (no tasks-/loops- guard is written: the run has no phaseChangedAt and
+// no loop events). Prints nothing, never fails.
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const scratch = process.argv[2];
+const SESSION_ID = /^[A-Za-z0-9-]{1,64}$/;
+const ids = new Set();
+try { ids.add(JSON.parse(fs.readFileSync(path.join(scratch, 'session-S1.json'), 'utf8')).session_id); } catch { /* none */ }
+let lines = [];
+try { lines = fs.readFileSync(path.join(scratch, 'events.jsonl'), 'utf8').split('\n'); } catch { /* none */ }
+for (const line of lines) {
+  try { const e = JSON.parse(line); if (e && typeof e === 'object') ids.add(e.session); } catch { /* not a record */ }
+}
+const dir = path.join(os.homedir(), '.claude', 'task-flow-guards');
+for (const id of ids) {
+  if (typeof id !== 'string' || !SESSION_ID.test(id)) continue;
+  const file = path.join(dir, `stop-${id}.json`);
+  try { if (fs.lstatSync(file).isFile()) fs.unlinkSync(file); } catch { /* absent */ }
+}
+JS
+mkdir -p "$P/.claude/hooks" "$P/.claude/scripts" "$P/.claude/task-flow/probe" "$P/docs" "$SCRATCH/home"
+cp "$ROOT_DIR"/plugin/hooks/*.js "$P/.claude/hooks/"
+cp "$ROOT_DIR"/plugin/scripts/*.js "$P/.claude/scripts/"
+echo '{ "docsDir": "docs", "language": "EN", "tasksFile": "tasks.md" }' > "$P/.claude/task-flow.json"
+echo '# Tasks' > "$P/docs/tasks.md"
+echo '{ "task": "probe", "phase": "plan", "status": "running", "buildCursor": "T1", "updated": "2026-11-28T10:00:00Z" }' \
+  > "$P/.claude/task-flow/probe/state.json"
+cat > "$P/.claude/hooks/stop-shim.js" <<'JS'
+'use strict';
+// The product's stop.js (beside this file) behind a measurement: it gets the exact
+// payload, its stdout, stderr and exit code go back to Claude Code untouched (this
+// shim never reads them), and one closed-shape line goes to <scratch>/events.jsonl:
+// the time the Stop fired, stop.js's exit code, the ids background_tasks lists as
+// running - read the way stop.js reads them (own property, first 64 items, plain
+// objects with an own status exactly "running" and an own id in the agent-id
+// shape) - and the session_id (for the measurement and the guard cleanup only;
+// never printed). The child's LOCALAPPDATA/XDG_STATE_HOME point into the scratch:
+// the renderer writes a viewer feed there, and a throwaway project's feed must not
+// land in the person's real folder. Nothing else of the environment changes.
+const fs = require('fs');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const AGENT = /^[A-Za-z0-9]{1,64}$/;
+const at = Date.now();
+const scratch = path.join(__dirname, '..', '..', '..');
+let input = '';
+try { input = fs.readFileSync(0, 'utf8'); } catch { /* an empty payload */ }
+const env = {};
+for (const [k, v] of Object.entries(process.env)) if (!/^(localappdata|xdg_state_home)$/i.test(k)) env[k] = v;
+env.LOCALAPPDATA = path.join(scratch, 'home');
+env.XDG_STATE_HOME = path.join(scratch, 'home');
+const child = spawnSync(process.execPath, [path.join(__dirname, 'stop.js')], { input, env, stdio: ['pipe', 'inherit', 'inherit'] });
+const exit = Number.isInteger(child.status) ? child.status : null;
+try {
+  let payload = {};
+  try { payload = JSON.parse(input); } catch { /* recorded with nothing */ }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) payload = {};
+  const own = (o, key) => (Object.prototype.hasOwnProperty.call(o, key) ? o[key] : undefined);
+  const tasks = own(payload, 'background_tasks');
+  const session = own(payload, 'session_id');
+  const running = Array.isArray(tasks)
+    ? tasks.slice(0, 64).filter((t) => t && typeof t === 'object' && !Array.isArray(t)
+      && own(t, 'status') === 'running' && typeof own(t, 'id') === 'string' && AGENT.test(own(t, 'id'))).map((t) => t.id)
+    : null;
+  fs.appendFileSync(path.join(scratch, 'events.jsonl'),
+    JSON.stringify({ event: 'Stop', at, exit, running, session: typeof session === 'string' ? session : null }) + '\n');
+} catch { /* the measurement never changes what stop.js decided */ }
+// A stop.js that never ran (no exit code) lets the turn end: stop.js fails open too.
+process.exit(exit === null ? 0 : exit);
+JS
+shimhook() { printf '{ "hooks": [ { "type": "command", "command": "node \\"$CLAUDE_PROJECT_DIR/.claude/hooks/stop-shim.js\\"", "timeout": 30 } ] }'; }
+cat > "$P/.claude/settings.json" <<JSON
+{
+  "hooks": {
+    "Stop": [ $(shimhook) ],
+    "SubagentStart": [ $(hook SubagentStart) ],
+    "SubagentStop": [ $(hook SubagentStop) ]
+  }
+}
+JSON
+cat > "$SCRATCH/measure-product.js" <<'JS'
+'use strict';
+// argv: the scratch folder. Prints closed-shape lines only: counts and the closed
+// result words - never an id, a path or anything stop.js wrote.
+const fs = require('fs');
+const path = require('path');
+const scratch = process.argv[2];
+const NM = 'não medido';
+const AGENT = /^[A-Za-z0-9]{1,64}$/;
+let text = '';
+try { text = fs.readFileSync(path.join(scratch, 'events.jsonl'), 'utf8'); } catch { /* none */ }
+const events = text.split('\n').map((l) => { try { return JSON.parse(l); } catch { return null; } })
+  .filter((e) => e && typeof e === 'object' && typeof e.at === 'number' && typeof e.event === 'string');
+const start = events.find((e) => e.event === 'SubagentStart' && typeof e.agent === 'string' && AGENT.test(e.agent));
+const agent = start ? start.agent : null;
+const end = agent ? events.find((e) => e.event === 'SubagentStop' && e.agent === agent) || null : null;
+// Only the Stops the shim recorded: an exit code and a background_tasks array.
+const stops = events.filter((e) => e.event === 'Stop' && Number.isInteger(e.exit) && Array.isArray(e.running));
+const listed = agent ? stops.filter((s) => s.running.includes(agent)) : [];
+// SC-002 counts a push while ANY task is listed running: stop.js is silent for all of them.
+const pushedWhileRunning = stops.filter((s) => s.exit === 2 && s.running.length > 0).length;
+let status = null;
+try { status = JSON.parse(fs.readFileSync(path.join(scratch, 'p', '.claude', 'task-flow', 'probe', 'state.json'), 'utf8')).status; } catch { /* below */ }
+const after = end ? stops.filter((s) => s.at > end.at && !s.running.includes(agent)) : [];
+const sc2 = listed.length ? String(pushedWhileRunning) : NM;
+const sc3 = !end || !after.length || status !== 'running' ? NM : after.some((s) => s.exit === 2) ? 'confirma' : 'falha';
+const pushes = stops.filter((s) => s.exit === 2).length;
+console.log(`        measured: Stop ${stops.length}, exit 2 ${pushes}; listing the subagent as running ${listed.length}; SubagentStop ${end ? 1 : 0}; Stops after its end ${after.length}; run still running ${status === 'running'}`);
+console.log(`SC-002: ${sc2}`);
+console.log(`SC-003: ${sc3}`);
+JS
+fi
 
 # --- the measurement: written before the sessions, run after them -------------
 cat > "$SCRATCH/measure.js" <<'JS'
@@ -357,8 +511,17 @@ session() {
 }
 count_starts() { grep -c '"event":"SubagentStart"' "$SCRATCH/events.jsonl"; }
 
+VERSION="$(claude --version 2>/dev/null | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+' || echo unknown)"
+if [ "$PRODUCT" = 1 ]; then
+  echo "Subagent end end-to-end probe, --product (one Claude session with the product's Stop hook)"
+  echo "        Claude Code $VERSION"
+  session S1 "$PROMPT_S1"
+  echo
+  node "$SCRATCH/measure-product.js" "$SCRATCH"
+  exit 0
+fi
 echo "Subagent end end-to-end probe (five Claude sessions with subagents, so this is slow)"
-echo "        Claude Code $(claude --version 2>/dev/null | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+' || echo unknown)"
+echo "        Claude Code $VERSION"
 
 session S1 "$PROMPT_S1"
 CLAUDE_CODE_SUBAGENT_MODEL='claude-probe-model-that-does-not-exist' session S2 "$PROMPT_S2"
