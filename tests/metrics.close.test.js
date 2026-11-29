@@ -215,6 +215,32 @@ async function main() {
     fs.rmSync(HISTORY, { force: true });
   }
 
+  // The SECOND already-closed (harden): a racing close appended this run's line while this one
+  // collected. The re-read before the append sees it: no second line, and the loop step still runs
+  // (a loop the racer's deadline cut is measured here), exactly as on the first branch.
+  {
+    writeRun(state());
+    const key = { run: SLUG, created: '2026-09-29' };
+    let reads = 0;
+    const calls = { loops: 0, appendRow: 0 };
+    const r = close({
+      steps: {
+        readHistory: () => (reads++ === 0 ? { rows: [], ignored: 0, code: null } : { rows: [key], ignored: 0, code: null }),
+        loops: () => { calls.loops += 1; return { ok: true, code: null, written: 0, invalid: 0, orphans: 0 }; },
+        appendRow: () => { calls.appendRow += 1; return { ok: true }; },
+      },
+    });
+    check('race re-read: already-closed, ok', r.ok === true && r.code === 'already-closed', JSON.stringify(r));
+    check('race re-read: history read twice, loop step run once, no row appended', reads === 2 && calls.loops === 1 && calls.appendRow === 0 && lines().length === 0, JSON.stringify({ reads, calls }));
+    const thrown = close({
+      steps: {
+        readHistory: (() => { let n = 0; return () => (n++ === 0 ? { rows: [], ignored: 0, code: null } : { rows: [key], ignored: 0, code: null }); })(),
+        loops: () => { throw new Error(`IGNORE ${TEST_HOME}`); },
+      },
+    });
+    check('race re-read: a loop step that throws still answers already-closed, nothing quoted', thrown.ok === true && thrown.code === 'already-closed' && !JSON.stringify(thrown).includes(TEST_HOME) && lines().length === 0, JSON.stringify(thrown));
+  }
+
   const usage = [
     ['no command', []],
     ['unknown command', ['frobnicate']],
