@@ -213,6 +213,12 @@ for (const line of lines) {
   try { const e = JSON.parse(line); if (e && typeof e === 'object') ids.add(e.session); } catch { /* not a record */ }
 }
 const dir = path.join(os.homedir(), '.claude', 'task-flow-guards');
+// stop.js's guardFile refuses a guards folder that is a junction, a symlink or a
+// file, and writes nothing there; so a stop-<id>.json reached through one is not
+// its guard, and nothing is deleted.
+let plainFolder = false;
+try { const s = fs.lstatSync(dir); plainFolder = s.isDirectory() && !s.isSymbolicLink(); } catch { /* absent */ }
+if (!plainFolder) ids.clear();
 for (const id of ids) {
   if (typeof id !== 'string' || !SESSION_ID.test(id)) continue;
   const file = path.join(dir, `stop-${id}.json`);

@@ -25,7 +25,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { hasRunningRun, loadConfig, stateDirOf } = require('../scripts/config.js');
+const { hasRunningRun, loadConfig, readRunState, stateDirOf } = require('../scripts/config.js');
 
 const LET_IT_STOP = 0;
 const KEEP_GOING = 2;
@@ -104,29 +104,55 @@ const shownCursor = (value) =>
   typeof value === 'string' && /^T\d+[a-z]?$/i.test(value) ? value : 'no cursor';
 
 /** Where the loop guards live: the person's own folder, never a shared temp
- *  directory another user could plant a link in. */
+ *  directory another user could plant a link in.
+ *
+ *  The folder itself must be a plain folder, checked by lstat before and after it
+ *  is created. A junction or symlink in its place (dangling or not) would make the
+ *  hook write its guards wherever the link points; a file in its place is no
+ *  folder at all. Either way no guard is written, and the callers already let the
+ *  turn end when a guard cannot be read or written - a hook that cannot count its
+ *  pushes must not push. Only task-flow-guards is checked, not ~/.claude: a person
+ *  may well keep their whole ~/.claude behind a link on purpose.
+ *
+ *  Every error leaves as one Error with a fixed text. A caller prints the message
+ *  of what it catches, and an fs error quotes the path - the person's home folder,
+ *  on the stderr the model reads when the turn is pushed. */
+const GUARDS_REFUSED = 'the loop guards folder is not a plain folder';
+const isPlainFolder = (stats) => stats.isDirectory() && !stats.isSymbolicLink();
 const guardFile = (kind, sessionKey) => {
   const dir = path.join(os.homedir(), '.claude', 'task-flow-guards');
-  fs.mkdirSync(dir, { recursive: true });
+  try {
+    let stats = null;
+    try {
+      stats = fs.lstatSync(dir);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    if (stats && !isPlainFolder(stats)) throw new Error(GUARDS_REFUSED);
+    if (!stats) fs.mkdirSync(dir, { recursive: true });
+    if (!isPlainFolder(fs.lstatSync(dir))) throw new Error(GUARDS_REFUSED);
+  } catch (error) {
+    throw new Error(GUARDS_REFUSED);
+  }
   return path.join(dir, `${kind}-${sessionKey}.json`);
 };
 
 /** Every run the pipeline currently knows about, each tagged with its folder
- *  name as `$dir`. Any failure here means "no runs". */
+ *  name as `$dir`. Any failure here means "no runs".
+ *
+ *  Each state.json goes through config.js readRunState, the one reader the hooks
+ *  and the renderer share: a file over MAX_STATE_BYTES, a link or junction on the
+ *  way to it, or anything that is not a plain file is not a run, and is not read -
+ *  this hook runs on every turn, and a cloned repository chooses what sits there.
+ *  Any code but a state (missing, refused, unreadable) skips that run only: one bad
+ *  state.json must not hide the others, and must not block. The code is never
+ *  printed, nor anything of the file. */
 function readRuns() {
   const runs = [];
   for (const task of fs.readdirSync(stateDir)) {
     if (!SAFE_SEGMENT.test(task)) continue; // the renderer skips it too
-    const statePath = path.join(stateDir, task, 'state.json');
-    if (!fs.existsSync(statePath)) continue;
-    try {
-      const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-      if (!state || typeof state !== 'object' || Array.isArray(state)) continue;
-      runs.push({ ...state, $dir: task });
-    } catch (error) {
-      // One corrupt state.json must not hide the others, and must not block.
-      continue;
-    }
+    const { state } = readRunState(stateDir, task);
+    if (state) runs.push({ ...state, $dir: task });
   }
   return runs;
 }

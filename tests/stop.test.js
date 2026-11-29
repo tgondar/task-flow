@@ -909,6 +909,124 @@ const rawPayload = (root, backgroundTasksJson) =>
     { code: fs.existsSync(loopsGuard) || fs.existsSync(stopGuard(sessionId)) ? 1 : 0 });
 }
 
+// --- T84-T86: every run is read through config.js readRunState (A4) ----------
+// state.json is repository data the hook reads on every turn: one over the cap,
+// one reached through a link, or a folder in its place does not count as a run,
+// and the runs beside it are read as before. The bad run is named "aaa" so that,
+// in readdir order, it would be the live one if it were read at all.
+const { MAX_STATE_BYTES } = require('../plugin/scripts/config.js');
+function addRun(root, task, text) {
+  const dir = path.join(root, '.claude', 'task-flow', task);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'state.json'), text);
+}
+/** A running state.json of exactly MAX_STATE_BYTES + 1 bytes. */
+function overCapState() {
+  const fields = { task: 'aaa', phase: 'build', status: 'running', buildCursor: 'T3', updated: '2026-09-08T10:00:00Z' };
+  const base = JSON.stringify({ ...fields, pad: '' });
+  return JSON.stringify({ ...fields, pad: 'x'.repeat(MAX_STATE_BYTES + 1 - base.length) });
+}
+const namesOnly = (wanted) => (x) => (x.stderr.includes(`"${wanted}"`) && !x.stderr.includes('"aaa"') ? null : x.stderr);
+{
+  const root = makeProject([], { withStateDir: false });
+  addRun(root, 'aaa', overCapState());
+  check('T84 a running state.json of 1 MiB + 1 byte is not a run: the turn ends', ALLOW, runStop(root, payloadFor(root)));
+}
+{
+  const plain = makeProject([{ task: 'zzz' }]);
+  const t0 = Date.now();
+  runStop(plain, payloadFor(plain));
+  const withoutBig = Date.now() - t0;
+  const root = makeProject([{ task: 'zzz' }]);
+  addRun(root, 'aaa', overCapState());
+  const t1 = Date.now();
+  const r = runStop(root, payloadFor(root));
+  const withBig = Date.now() - t1;
+  check('T84b beside the over-cap run, the normal one is pushed as today', BLOCK, r, namesOnly('zzz'));
+  check('T84b and the turn takes as long as without the big file (within 1 s)', BLOCK, r,
+    () => (Math.abs(withBig - withoutBig) < 1000 ? null : `${withBig} ms against ${withoutBig} ms`));
+}
+{
+  // a run folder that is a junction (a symlink on POSIX) to a folder outside the
+  // project, holding a running state.json: the target is never read
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'taskflow-outside-run-'));
+  fs.writeFileSync(path.join(outside, 'state.json'), JSON.stringify({ task: 'aaa', phase: 'build', status: 'running' }));
+  const root = makeProject([], { withStateDir: false });
+  fs.mkdirSync(path.join(root, '.claude', 'task-flow'), { recursive: true });
+  fs.symlinkSync(outside, path.join(root, '.claude', 'task-flow', 'aaa'), 'junction');
+  check('T85 a run folder linked outside the project is not a run: the turn ends', ALLOW, runStop(root, payloadFor(root)));
+  addRun(root, 'zzz', JSON.stringify({ task: 'zzz', phase: 'build', status: 'running', buildCursor: 'T3', updated: '2026-09-08T10:00:00Z' }));
+  check('T85b and a normal run beside it is pushed as today', BLOCK, runStop(root, payloadFor(root)), namesOnly('zzz'));
+}
+{
+  const root = makeProject([], { withStateDir: false });
+  fs.mkdirSync(path.join(root, '.claude', 'task-flow', 'aaa', 'state.json'), { recursive: true });
+  check('T86 a folder in place of state.json is not a run: the turn ends', ALLOW, runStop(root, payloadFor(root)));
+  addRun(root, 'zzz', JSON.stringify({ task: 'zzz', phase: 'build', status: 'running', buildCursor: 'T3', updated: '2026-09-08T10:00:00Z' }));
+  check('T86b and a normal run beside it is pushed as today', BLOCK, runStop(root, payloadFor(root)), namesOnly('zzz'));
+}
+
+// --- T87-T88: the guards folder is refused when it is not a plain folder (A8) --
+// ~/.claude/task-flow-guards as a junction (a symlink on POSIX), a dangling one or
+// a file: no guard is written through it, and with no guard the hook cannot count
+// its pushes - so it lets every turn end (it must never trap the session) and says
+// so without a path. Each case gets a home of its own, with the suite's trust list.
+function guardsHome(kind) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'taskflow-guardhome-'));
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  const trusted = path.join(TEST_HOME, '.claude', 'task-flow-trusted.json');
+  if (fs.existsSync(trusted)) fs.copyFileSync(trusted, path.join(home, '.claude', 'task-flow-trusted.json'));
+  const guards = path.join(home, '.claude', 'task-flow-guards');
+  const target = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'taskflow-guardtarget-')), 'dest');
+  if (kind === 'file') fs.writeFileSync(guards, 'not a folder');
+  else {
+    if (kind === 'junction') fs.mkdirSync(target);
+    fs.symlinkSync(target, guards, 'junction');
+  }
+  return { home, guards, target, env: { HOME: home, USERPROFILE: home } };
+}
+const snapshotOf = (p) => {
+  if (!fs.existsSync(p)) return 'absent';
+  if (!fs.statSync(p).isDirectory()) return fs.readFileSync(p, 'utf8');
+  return JSON.stringify(fs.readdirSync(p).map((f) => [f, fs.readFileSync(path.join(p, f), 'utf8')]));
+};
+const runningProjects = {
+  'a running run': () => makeProject(),
+  'a task list older than the phase change': () =>
+    withTaskList({ phaseChangedAt: '2026-09-24T12:00:00Z', tasksTime: '2026-09-24T11:00:00Z', status: 'running' }).root,
+  'a loop with no result': () => withLoops([startLine('a1b2c3d4')]),
+};
+for (const kind of ['junction', 'dangling', 'file']) {
+  for (const [label, make] of Object.entries(runningProjects)) {
+    const root = make();
+    const g = guardsHome(kind);
+    const before = [snapshotOf(g.target), snapshotOf(g.guards)].join('|');
+    const runs = [];
+    const sessionId = newSessionId();
+    for (let i = 0; i < 5; i++) runs.push(runStop(root, payloadFor(root, { sessionId }), g.env));
+    const leaks = (x) =>
+      [path.basename(g.home), path.basename(path.dirname(g.target)), 'task-flow-guards'].find((m) => x.stderr.includes(m));
+    runs.forEach((r, i) =>
+      check(`T87 guards folder is ${kind}, ${label}: run ${i + 1} of 5 lets the turn end, no path on stderr`, ALLOW, r,
+        (x) => (leaks(x) ? `path on stderr: ${x.stderr}` : null)));
+    const after = [snapshotOf(g.target), snapshotOf(g.guards)].join('|');
+    check(`T87 guards folder is ${kind}, ${label}: nothing written through it`, ALLOW,
+      { code: before === after ? 0 : 1 }, () => (before === after ? null : `before ${before}, after ${after}`));
+  }
+}
+{
+  // the whole ~/.claude as a link is not refused (spec): only task-flow-guards is checked
+  const root = makeProject();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'taskflow-guardhome-'));
+  const realClaude = fs.mkdtempSync(path.join(os.tmpdir(), 'taskflow-realclaude-'));
+  fs.symlinkSync(realClaude, path.join(home, '.claude'), 'junction');
+  const sessionId = newSessionId();
+  const r = runStop(root, payloadFor(root, { sessionId }), { HOME: home, USERPROFILE: home });
+  check('T88 ~/.claude itself a link: the run is still pushed', BLOCK, r);
+  check('T88 and its guard lands in the linked folder', BLOCK, r,
+    () => (fs.existsSync(path.join(realClaude, 'task-flow-guards', `stop-${sessionId.replace(/[^A-Za-z0-9_-]/g, '')}.json`)) ? null : 'no guard'));
+}
+
 // --- report ---------------------------------------------------------------
 const total = passed + failures.length;
 console.log(`\n${passed}/${total} passed`);

@@ -340,6 +340,34 @@ test('unguard: a link in place of the guard file is not followed or deleted', ()
   if (linked) assert.ok(fs.lstatSync(path.join(guards, 'stop-lnk.json')).isSymbolicLink(), 'link removed');
 });
 
+test('unguard: a guards folder that is a junction (symlink on POSIX), dangling or a file deletes nothing', () => {
+  // the same refusal as stop.js guardFile: a stop-<id>.json reached through a link
+  // to another folder is not this scratch's guard, even with the right name
+  for (const kind of ['junction', 'dangling', 'file']) {
+    const s = fs.mkdtempSync(path.join(tmp, 'ugj-'));
+    const home = fs.mkdtempSync(path.join(tmp, 'ugjhome-'));
+    fs.mkdirSync(path.join(home, '.claude'));
+    const guards = path.join(home, '.claude', 'task-flow-guards');
+    const target = path.join(home, 'elsewhere');
+    if (kind === 'file') fs.writeFileSync(guards, '{}');
+    else {
+      if (kind === 'junction') {
+        fs.mkdirSync(target);
+        fs.writeFileSync(path.join(target, 'stop-own-1.json'), '{}');
+      }
+      fs.symlinkSync(target, guards, 'junction');
+    }
+    fs.writeFileSync(path.join(s, 'session-S1.json'), JSON.stringify({ session_id: 'own-1' }));
+    fs.writeFileSync(path.join(s, 'unguard.js'), UNGUARD);
+    const r = spawnSync(process.execPath, [path.join(s, 'unguard.js'), s], { encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home } });
+    assert.strictEqual(r.status, 0, kind);
+    assert.strictEqual(r.stdout + r.stderr, '', kind);
+    if (kind === 'junction') assert.ok(fs.existsSync(path.join(target, 'stop-own-1.json')), 'deleted through the junction');
+    if (kind === 'dangling') assert.ok(!fs.existsSync(target), 'the dangling target was created');
+    if (kind === 'file') assert.strictEqual(fs.readFileSync(guards, 'utf8'), '{}');
+  }
+});
+
 test('unguard: no session output and no events is a no-op', () => {
   const { r, left } = unguard(() => {});
   assert.strictEqual(r.status, 0);
