@@ -285,11 +285,27 @@ function isTrusted(projectDir, docsDir) {
  *  for a trust list, every folder already in it silently untrusted; for the
  *  configuration, a project `check` refuses. Next to the target, so the rename
  *  stays on one volume. No retry on EPERM/EBUSY (a file held open on
- *  Windows): the error rises and the person sees it, the old file intact. */
+ *  Windows): the error rises and the person sees it, the old file intact.
+ *
+ *  The temp file is born with the default mode, so a rename alone turned a trust
+ *  list someone tightened to 0600 back into a world-readable one on every `trust`.
+ *  So the old file's permission bits go onto the temp file first - only from a plain
+ *  file by lstat: with a link in its place the target's mode is never copied (the
+ *  rename replaces the link, as before), and with no old file the default stays.
+ *  POSIX only: on Windows Node's chmod touches just the read-only bit, and copying
+ *  that from a read-only list would make the temp file read-only too - the rename
+ *  over the read-only target fails as it does today, and then the cleanup unlink
+ *  fails as well, leaving a stray .tmp beside the list. A failing chmod is a failed
+ *  write: the catch below removes the temp file and the old file stays whole. */
 function writeAtomic(file, text) {
   const temp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
     fs.writeFileSync(temp, text, { encoding: 'utf8', flag: 'wx' });
+    if (process.platform !== 'win32') {
+      let old = null;
+      try { old = fs.lstatSync(file); } catch { /* no old file: the default mode */ }
+      if (old && old.isFile()) fs.chmodSync(temp, old.mode & 0o7777);
+    }
     fs.renameSync(temp, file);
   } catch (error) {
     // EEXIST is `wx` refusing a name that is not ours: leave that file alone.
@@ -854,6 +870,40 @@ function stateDirOf(projectDir) {
  *  so they are folder names, but nothing here checks their shape: a caller that
  *  builds a path from one checks it first (metrics.js uses SAFE_SEGMENT). */
 const MAX_STATE_BYTES = 1024 * 1024;
+
+/** One run's state.json, read the one way every hook and the renderer read it:
+ *  `{ state }`, or `{ code }` with `missing` (no such file), `refused` (a link or
+ *  junction between stateDir and the file - the run folder included -, not a plain
+ *  file by lstat, more than MAX_STATE_BYTES, or a run name that is not one plain
+ *  folder name) or `unreadable` (the read or the parse failed, or the JSON is not a
+ *  plain object).
+ *
+ *  The file is repository data: a cloned repository can put a FIFO, a device, a
+ *  link to anywhere or a huge file where a state.json should be, and the hooks read
+ *  it on every turn and every subagent start under a timeout. So lstat first (a link
+ *  is never followed), the size before reading (metrics.js readSmallObject's rule),
+ *  and an answer that is a closed code - never the file's text or an error message,
+ *  which quotes the path or the input. Never throws. No BOM is stripped: the
+ *  callers it replaces did not strip one either, so the same files count as runs. */
+function readRunState(stateDir, run) {
+  try {
+    if (typeof run !== 'string' || !run || run === '.' || run === '..' || path.basename(run) !== run) return { code: 'refused' };
+    const file = path.join(stateDir, run, 'state.json');
+    if (crossesLink(stateDir, file)) return { code: 'refused' };
+    let stats;
+    try {
+      stats = fs.lstatSync(file);
+    } catch (error) {
+      return { code: error.code === 'ENOENT' || error.code === 'ENOTDIR' ? 'missing' : 'unreadable' };
+    }
+    if (!stats.isFile() || stats.size > MAX_STATE_BYTES) return { code: 'refused' };
+    const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return isPlainObject(state) ? { state } : { code: 'unreadable' };
+  } catch {
+    return { code: 'unreadable' };
+  }
+}
+
 function runningRuns(dir) {
   const names = [];
   if (!dir) return names;
@@ -866,19 +916,10 @@ function runningRuns(dir) {
   if (!dirStateDir) return names;
   try {
     for (const task of fs.readdirSync(dirStateDir)) {
-      const statePath = path.join(dirStateDir, task, 'state.json');
-      let state;
-      try {
-        // Both hooks call this, several times per SubagentStart (5 s timeout): a
-        // repository's state.json that is a FIFO, a device or a huge file must not
-        // hold the hook until it is killed. Plain file, at most 1 MiB (metrics.js
-        // readSmallObject's ceiling for the same file), checked before reading.
-        const stats = fs.statSync(statePath);
-        if (!stats.isFile() || stats.size > MAX_STATE_BYTES) continue;
-        state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-      } catch (error) {
-        continue;
-      }
+      // Both hooks call this, several times per SubagentStart (5 s timeout): a
+      // repository's state.json that is a FIFO, a device, a huge file or a link must
+      // not hold the hook until it is killed, nor count as a run (readRunState).
+      const { state } = readRunState(dirStateDir, task);
       if (state && String(state.status || '').toLowerCase() === 'running' && String(state.phase || '') !== 'done') {
         names.push(task);
       }
@@ -948,6 +989,8 @@ module.exports = {
   githubProjectErrors,
   GITHUB_NAME,
   hasRunningRun,
+  MAX_STATE_BYTES,
+  readRunState,
   runningRuns,
   GRAPHQL_ID,
   listGithubProjects,
