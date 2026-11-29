@@ -774,8 +774,9 @@ recorded the other three here, where whoever touches the code finds them.
 - **A10 · `backfill` also measures sessions that are not task-flow ones, and mixes
   two projects with the same slug.** By design (RF-050): `backfill` is a manual
   command for subagent transcripts that have no row yet, and it reads every one in
-  the project's transcript folder, task-flow or not; two projects that share the
-  same slug can land in each other's rows. Filtering by `cwd` was weighed and not
+  the project's transcript folder, task-flow or not; two projects whose paths
+  encode to the same transcript folder under `~/.claude/projects` (`C:\a-b` and
+  `C:\a\b` both become `C--a-b`) can land in each other's rows. Filtering by `cwd` was weighed and not
   done. Kept and documented, decided by Telmo.
 - **A11 · The paperclip token goes in clear when the confirmed origin is
   `http://`.** The user confirms `paperclip.url`, and an `http://` one is their own
