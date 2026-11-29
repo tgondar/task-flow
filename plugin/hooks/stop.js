@@ -358,7 +358,9 @@ const LOOPS_SHOWN = 10;
 const LOOPS_CHECKED = 200;
 const TRANSCRIPT_MAX_CHARS = 1024;
 const CONTROL_CHARS = /[\u0000-\u001F\u007F-\u009F]/;
-const UNSAFE_IN_COMMAND = /[\u0000-\u001F\u007F-\u009F؜‎‏‧-‮⁦-⁩"`$]/;
+// \p{Cf} is every format character (bidi marks, zero-width space/joiners, BOM, soft
+// hyphen), \p{Cc} every control; U+2028/2029 break a line as \n does.
+const UNSAFE_IN_COMMAND = /[\p{Cc}\p{Cf}\u2028\u2029"`$]/u;
 
 /** The session folder (transcript_path minus .jsonl), or null when the payload's
  *  transcript_path is not one this hook will look beside. */

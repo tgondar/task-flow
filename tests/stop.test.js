@@ -1181,7 +1181,7 @@ const loopsGuardOf = (sessionId) => path.join(guardsDir, `loops-${sessionId.repl
   // a project path the model would read as more than a path: no --project-dir, and
   // nothing of it on stderr. `<root>/<bad>/..` names the same folder, so the run is
   // still found and the ask still comes - only the flag is left out.
-  for (const [label, bad] of [['"', 'ev"il'], ['$', 'ev$il'], ['`', 'ev`il'], ['\\n', 'ev\nil'], ['U+202E', 'ev‮il']]) {
+  for (const [label, bad] of [['"', 'ev"il'], ['$', 'ev$il'], ['`', 'ev`il'], ['\\n', 'ev\nil'], ['U+202E', 'ev‮il'], ['U+200B', 'ev​il'], ['U+FEFF', 'ev﻿il'], ['U+2060', 'ev⁠il'], ['U+00AD', 'ev­il'], ['U+2028', 'ev il']]) {
     const root = withLoops([startLine('a1b2c3d4')]);
     const r = runStop(root, payloadFor(root, { transcripts: ['a1b2c3d4'] }),
       { CLAUDE_PROJECT_DIR: `${root}${path.sep}${bad}${path.sep}..` });
@@ -1193,6 +1193,19 @@ const loopsGuardOf = (sessionId) => path.join(guardsDir, `loops-${sessionId.repl
       // folder name is the marker, for the others the character itself
       (x) => (x.stderr.includes(bad) || (!['"', '\n'].includes(char) && x.stderr.includes(char)) ? x.stderr : null));
   }
+}
+
+{
+  // T96 a relative CLAUDE_PROJECT_DIR (hook started from the project's parent): the run
+  // is still found through the relative path, but the flag is left out - a relative
+  // folder means something else wherever the model runs the command.
+  const root = withLoops([startLine('a1b2c3d4')]);
+  const r = spawnSync(process.execPath, [STOP], {
+    input: payloadFor(root, { transcripts: ['a1b2c3d4'] }), encoding: 'utf8', cwd: path.dirname(root),
+    env: { ...process.env, TASK_FLOW_GATE: '', CLAUDE_PROJECT_DIR: path.basename(root) },
+  });
+  check('T96 relative project dir: pushed, and no --project-dir anywhere', BLOCK, { code: r.status, stderr: r.stderr || '' },
+    (x) => (!/--project-dir/.test(x.stderr) ? null : x.stderr));
 }
 
 // --- report ---------------------------------------------------------------
