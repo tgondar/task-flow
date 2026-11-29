@@ -368,6 +368,44 @@ check('HISTORY.md: the 2026-11-27 "no SubagentStop hook" sentence still stands',
 check('HISTORY.md: any running background task counts, the read is capped at 64 and fails open',
   /any\s+background\s+task/i.test(historyWait) && /64/.test(historyWait) && /fail/i.test(historyWait));
 
+// Run corrigir-achados-low (2026-11-28, FR-012): 13 Lows the security-harden step
+// left unfixed sat in _log.md files and never reached the backlog, because no rule
+// sent them there. §4c now does: one tasksFile entry per Low, linking the _log.md,
+// status "to do" (nobody is doing it, so not IN PROGRESS). Drop the rule from §4c
+// and the Lows go back to being found only by whoever rereads old logs.
+check('section 4c: every Low the security-harden step leaves unfixed becomes a tasksFile entry',
+  /Every\s+Low\s+finding\s+the\s+security-harden\s+step\s+leaves\s+unfixed\s+becomes\s+one\s+entry\s+in\s+the\s+project's\s+`tasksFile`/.test(s4c));
+check('section 4c: the entry links the _log.md where the Low was recorded', /link\s+to\s+the\s+`_log\.md`\s+where\s+it\s+was\s+recorded/.test(s4c));
+check('section 4c: the entry is "to do" in the project\'s language, not IN PROGRESS',
+  /"to\s+do"\s+in\s+`language`/.test(s4c) && /not\s+`IN PROGRESS — \/task-flow`/.test(s4c));
+check('section 4c: only the security-harden Lows; review findings follow §4d', /Only\s+the\s+Lows\s+of\s+the\s+security-harden\s+step/.test(s4c));
+
+// FR-002 (Q1): the Stop hook asks only for this session's subagents, and the
+// command it prints carries --project-dir; the orchestrator runs it as printed.
+check('section 1b: the Stop hook asks only for loops with a transcript in this session\'s subagents/ folder',
+  /only\s+the\s+loops\s+with\s+a\s+transcript\s+in\s+this\s+session's\s+`subagents\/`\s+folder/.test(s1b));
+check('section 1b: the printed command carries --project-dir; run it as printed', /`--project-dir`[^.]*run\s+it\s+as\s+printed/.test(s1b));
+
+// FR-006 (Q2): a loop cut by the close deadline gets no row; close --slug measures it later.
+check('section 8b: a loop cut by the close deadline gets no row, and close --slug measures it later',
+  /cut\s+by\s+the\s+close's\s+deadline\s+gets\s+no\s+row/.test(s8b) && /metrics\.js"\s+close\s+--slug\s+<run>/.test(s8b));
+
+// FR-011: the three accepted limits, each with what it is and who decided, and the §4c reason.
+const historyLows = section(history, '##', 'The Low findings: accepted limits, and the §4c rule (2026-11-28)');
+check('HISTORY.md has the dated Low-findings section', historyLows.length > 0);
+check('HISTORY.md: A10 backfill measures other sessions and mixes same-slug projects, by design, decided by Telmo',
+  /\*\*A10[^\n]*backfill/.test(historyLows) && /RF-050/.test(historyLows) && /same\s+slug/.test(historyLows));
+check('HISTORY.md: A11 the paperclip token in clear over a confirmed http:// origin, decided by Telmo',
+  /\*\*A11[^\n]*paperclip/.test(historyLows) && /`http:\/\/`/.test(historyLows));
+check('HISTORY.md: A12 the hook timeouts, information', /\*\*A12[^\n]*timeout/.test(historyLows) && /15\s+s/.test(historyLows) && /5\s+s/.test(historyLows));
+check('HISTORY.md: A10 and A11 were decided by Telmo', (historyLows.match(/decided\s+by\s+Telmo/g) || []).length >= 2);
+check('HISTORY.md: the §4c rule exists because 13 Lows never reached the backlog', /13\s+Lows/.test(historyLows) && /`tasksFile`/.test(historyLows));
+
+// FR-015: CLAUDE.md describes the Stop hook's ask as it now is.
+const claudeStop = (claudeMd.match(/\n- `plugin\/hooks\/stop\.js`[^\n]*/) || [''])[0];
+check('CLAUDE.md: the stop.js ask counts only ids with a transcript in the session\'s own subagents/ folder, and prints --project-dir',
+  /session's\s+own\s+`subagents\/`/.test(claudeStop) && /`--project-dir`/.test(claudeStop));
+
 console.log(`\n${passed}/${passed + failures.length} passed`);
 if (failures.length) {
   console.log(`${failures.length} failing:`);
