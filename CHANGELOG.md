@@ -5,6 +5,16 @@ Every change to `plugin/` raises the `version` in
 (`scripts/check-version.js` checks both in CI). Compare the version `/plugin`
 shows with the top entry to know whether your install is current.
 
+## 2.4.4 — 2026-11-29
+
+- **A real run folder named like `*.jsonl` is listed as broken, not hidden**:
+  the renderer's name exception for the `stateDir`'s own files
+  (`metrics.jsonl`, `loops.jsonl` and their `.lock`/`.stale`) now holds only
+  when the entry itself is a link (one lstat, an lstat error counting as not a
+  link), in both the pages and the viewer feed. Before, a real folder called
+  `x.jsonl` whose `state.json` was refused vanished from the skipped list and
+  the feed.
+
 ## 2.4.3 — 2026-11-29
 
 - **One capped `state.json` reader, `config.js` `readRunState`**, used by both
