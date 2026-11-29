@@ -17,6 +17,7 @@ node tests/config.bump-policy.test.js
 node tests/stop.test.js
 node tests/subagent-start.test.js
 node tests/render-run.test.js
+node tests/render-run.state.security.test.js
 node tests/enable-autoupdate.test.js
 node tests/questions.test.js
 node tests/answers.test.js
