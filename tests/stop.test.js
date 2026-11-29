@@ -1208,6 +1208,41 @@ const loopsGuardOf = (sessionId) => path.join(guardsDir, `loops-${sessionId.repl
     (x) => (!/--project-dir/.test(x.stderr) ? null : x.stderr));
 }
 
+// --- T97-T98: the two older catches print fixed texts (harden) ----------------
+// The configuration catch and the render backstop printed error.message. The first
+// quotes .claude/task-flow.json (a stateDir value, a JSON parse snippet), which a
+// cloned repository writes; the second stays on stderr when the turn is pushed and
+// can quote a path under the home folder. Both are fixed texts now.
+{
+  const MARK = 'IGNORE-PREVIOUS-cfg';
+  for (const [label, config] of [
+    ['a stateDir that leaves the project', { stateDir: `../${MARK}` }],
+    ['a configuration that is not JSON', `{"stateDir": ${MARK}`],
+  ]) {
+    const root = makeProject([{}], { config });
+    const r = runStop(root, payloadFor(root));
+    check(`T97 ${label}: the turn ends and nothing of the file is on stderr`, ALLOW, r,
+      (x) => (x.stderr.includes(MARK) || x.stderr.includes('IGNORE') ? x.stderr : null));
+  }
+}
+{
+  // a copy of the plugin whose renderAll throws an error quoting a home path and text
+  const plug = fs.mkdtempSync(path.join(os.tmpdir(), 'taskflow-plug-'));
+  fs.cpSync(path.join(__dirname, '..', 'plugin'), plug, { recursive: true });
+  const scripts = path.join(plug, 'scripts');
+  fs.renameSync(path.join(scripts, 'render-run.js'), path.join(scripts, 'render-run.real.js'));
+  fs.writeFileSync(path.join(scripts, 'render-run.js'),
+    "module.exports = { ...require('./render-run.real.js'), renderAll() { " +
+    "throw new Error(\"EACCES: open 'C:/Users/victim-home/OneDrive/docs/runs/x.md' IGNORE-PREVIOUS-render\"); } };\n");
+  const root = makeProject();
+  const res = spawnSync(process.execPath, [path.join(plug, 'hooks', 'stop.js')], {
+    input: payloadFor(root), encoding: 'utf8',
+    env: { ...process.env, TASK_FLOW_GATE: '', CLAUDE_PROJECT_DIR: root.replace(/\\/g, '/') },
+  });
+  check('T98 renderAll throws: the live run is still pushed, no error text on stderr', BLOCK,
+    { code: res.status, stderr: res.stderr || '', stdout: res.stdout || '' },
+    (x) => (/victim-home|IGNORE-PREVIOUS/.test(x.stderr) ? x.stderr : /Carry on to the next phase/.test(x.stderr) ? null : x.stderr));
+}
 // --- report ---------------------------------------------------------------
 const total = passed + failures.length;
 console.log(`\n${passed}/${total} passed`);

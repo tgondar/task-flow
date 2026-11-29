@@ -93,8 +93,10 @@ let stateDir;
 try {
   stateDir = stateDirOf(projectDir);
 } catch (error) {
-  // Fail open, like everything else in this hook.
-  letItStop(`the task-flow configuration is not usable (${error.message}); this turn is not part of a run.`);
+  // Fail open, like everything else in this hook. A fixed text: the message quotes
+  // .claude/task-flow.json (a stateDir value, a JSON parse snippet) - repository data
+  // a cloned repository writes. `config.js check` names the problem to the person.
+  letItStop('the task-flow configuration is not usable (see config.js check); this turn is not part of a run.');
 }
 if (stateDir === null) letItStop();
 
@@ -183,7 +185,9 @@ try {
 try {
   require(path.join(__dirname, '..', 'scripts', 'render-run.js')).renderAll({ projectDir });
 } catch (error) {
-  process.stderr.write(`STOP-HOOK: the run view was not refreshed (${error.message}); carrying on.\n`);
+  // A fixed text, like the task-list block: this line is still on stderr when the turn
+  // is pushed below, and an error's message can quote a path under the home folder.
+  process.stderr.write('STOP-HOOK: the run view was not refreshed; carrying on.\n');
 }
 
 // --- the task list must follow every phase change -------------------------
