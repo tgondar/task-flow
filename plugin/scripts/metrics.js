@@ -2082,6 +2082,16 @@ function readLoopTranscript(file, deadline) {
  * moved on is put right by its result); round comes only from a result (RF-023). A result with
  * no start adds no row (RF-005: one row per start event). `deadline` (ms since the epoch) can
  * only tighten the BUDGET_MS from now. Every row passes validateLoopRow; a start that would not is dropped.
+ *
+ * `dropCut: true` (recordLoops only) gives NO row to a loop the DEADLINE cut - spent before the
+ * listing, during it, before the loop's turn or inside its transcript - instead of a `timeout`
+ * row. WHY (run corrigir-achados-low, A2/Q2): the first row of a key wins forever, so a
+ * `timeout` row written because this close ran out of time would hide the loop's real numbers
+ * from every later close; with no row the next close measures it. A `timeout` that is a fixed
+ * ceiling (a listing past maxFiles/maxTotalBytes, a transcript past MAX_REQUESTS) with time
+ * still left would be the same on every try, so its row is written as before. A ceiling hit in
+ * the very instant the deadline passes counts as a cut (the backfill's rule): it is retried.
+ * Without `dropCut` (the summary, in memory) a cut loop still shows as `timeout`.
  * Never throws.
  */
 function joinLoops(options) {
@@ -2092,6 +2102,7 @@ function joinLoops(options) {
     const given = isObject(opts.events) && Array.isArray(opts.events.starts) ? opts.events.starts : [];
     const deadline = deadlineWithin(opts.deadline, CONSTANTS.BUDGET_MS);
     const expired = () => Date.now() > deadline;
+    const dropCut = opts.dropCut === true;
 
     const starts = [];
     const seen = new Set();
@@ -2128,17 +2139,17 @@ function joinLoops(options) {
         backfill: false,
       };
     };
-    const finish = (rows) => rows.map(validateLoopRow).filter((r) => r.ok).map((r) => r.row);
+    const finish = (rows) => rows.filter((r) => r !== null).map(validateLoopRow).filter((r) => r.ok).map((r) => r.row);
     const all = (reason) => finish(starts.map((s) => row(s, { reason })));
 
     const folder = transcriptFolder(projectDir);
     if (!folder) return all('no-transcript');
     const { projectsRoot, base } = folder;
-    if (expired()) return all('timeout');
+    if (expired()) return dropCut ? [] : all('timeout');
     const startMs = Math.min(...starts.map((s) => Date.parse(s.at))) - LOOP_MTIME_SLACK_MS;
     const limits = { maxFiles: CONSTANTS.MAX_TRANSCRIPT_FILES, maxTotalBytes: CONSTANTS.MAX_TRANSCRIPT_TOTAL_BYTES };
     const listed = listTranscripts(projectsRoot, base, startMs, limits, expired);
-    if (listed.reason) return all('timeout');
+    if (listed.reason) return dropCut && expired() ? [] : all('timeout');
     // name -> file (null: listed but over the size ceiling); the first listed wins
     const byName = new Map();
     for (const entry of listed.files) {
@@ -2147,11 +2158,12 @@ function joinLoops(options) {
     }
 
     return finish(starts.map((s) => {
-      if (expired()) return row(s, { reason: 'timeout' });
+      if (expired()) return dropCut ? null : row(s, { reason: 'timeout' });
       const name = `agent-${s.agent}.jsonl`;
       if (!byName.has(name)) return row(s, { reason: 'no-transcript' });
       const file = byName.get(name);
-      return row(s, file === null ? { reason: 'unreadable-format' } : readLoopTranscript(file, deadline));
+      const read = file === null ? { reason: 'unreadable-format' } : readLoopTranscript(file, deadline);
+      return dropCut && read.reason === 'timeout' && expired() ? null : row(s, read);
     }));
   } catch {
     return [];
@@ -2160,20 +2172,53 @@ function joinLoops(options) {
 
 /** closeRun's loop step: the run's start events joined and appended to loops.jsonl. A run with
  *  no start event reads no transcript and creates no file. The result is information only;
- *  `orphans` counts the result events whose agent has no start (ignored, plan T5). */
+ *  `orphans` counts the result events whose agent has no start (ignored, plan T5).
+ *  Only the starts with no taskflow row of this run yet are joined, with `dropCut`: a loop the
+ *  deadline cut is left for the next close (closeRun runs this step even on already-closed),
+ *  and a loop already measured costs no transcript read. A history that cannot be read joins
+ *  nothing: appendLoopRows would refuse to write anyway, so the reads would be wasted. */
 function recordLoops(projectDir, stateDir, slug, deadline) {
   try {
     const events = readLoopEvents(projectDir, stateDir, slug);
     const started = new Set(events.starts.map((s) => s.agent));
     const orphans = events.results.filter((r) => !started.has(r.agent)).length;
-    if (events.starts.length === 0) return { ok: true, code: null, written: 0, invalid: 0, orphans };
-    return { ...appendLoopRows(projectDir, stateDir, joinLoops({ projectDir, slug, events, deadline })), orphans };
+    const nothing = { ok: true, code: null, written: 0, invalid: 0, orphans };
+    if (events.starts.length === 0) return nothing;
+    const history = readLoops(projectDir, stateDir);
+    if (history.code) return { ...nothing, ok: false, code: history.code };
+    const measured = new Set(history.rows.filter((r) => r.source === 'taskflow' && r.run === slug).map((r) => r.id));
+    const starts = events.starts.filter((s) => !measured.has(s.agent));
+    if (starts.length === 0) return nothing;
+    return { ...appendLoopRows(projectDir, stateDir, joinLoops({ projectDir, slug, events: { ...events, starts }, deadline, dropCut: true })), orphans };
   } catch {
     return { ok: false, code: 'internal', written: 0, invalid: 0, orphans: 0 };
   }
 }
 
-Object.assign(module.exports, { AGENT_EFFORT, joinLoops });
+/**
+ * How many loops of run `slug` have no row yet (run corrigir-achados-low, A2/Q2: a loop the
+ * close's deadline cut gets no row, so the page says how many are still to be measured): the
+ * distinct agents of the run's start events with no taskflow row of this run in `rows` (the
+ * page's rows). With a valid `startedAt` in `state` only starts at or after it count - the
+ * filter render-run.js's loopsFor applies to the rows, so a folder name reused by a later run
+ * does not count the earlier run's loops. 0 on any failure: information, never a gate.
+ */
+function unmeasuredLoops(projectDir, stateDir, slug, state, rows) {
+  try {
+    const since = parseHealth(state).startedAt;
+    const sinceMs = since === null ? null : Date.parse(since);
+    const measured = new Set((Array.isArray(rows) ? rows : []).filter((r) => isObject(r) && r.source === 'taskflow' && r.run === slug).map((r) => r.id));
+    const left = new Set();
+    for (const s of readLoopEvents(projectDir, stateDir, slug).starts) {
+      if ((sinceMs === null || Date.parse(s.at) >= sinceMs) && !measured.has(s.agent)) left.add(s.agent);
+    }
+    return left.size;
+  } catch {
+    return 0;
+  }
+}
+
+Object.assign(module.exports, { AGENT_EFFORT, joinLoops, unmeasuredLoops });
 
 // --- the loop result: the loop-result CLI and its event (spec 6.2, RF-020..RF-023; plan T5) -------
 //
@@ -3244,6 +3289,13 @@ function closeRun(options) {
     const config = loaded.config;
     const stateDir = config.stateDir;
 
+    // already-closed still measures the loops left (A2/Q2): a loop the deadline cut has no row,
+    // and `close --slug` is how it gets one. Idempotent by key, inside this close's budget.
+    const alreadyClosed = () => {
+      attempt(() => step('loops', recordLoops)(projectDir, stateDir, slug, deadline));
+      return closeResult(true, 'already-closed');
+    };
+
     // 2. eligible? (only state.json is read)
     const statePath = path.join(stateDir, slug, 'state.json');
     if (!isInside(stateDir, statePath) || !isInside(projectDir, statePath) || crossesLink(projectDir, statePath)) return closeResult(false, 'unsafe-path');
@@ -3258,7 +3310,7 @@ function closeRun(options) {
     const readHist = step('readHistory', readHistory);
     const history = plain(() => readHist(projectDir, stateDir)) || { rows: [], ignored: 0, code: null };
     if (history.code === 'unsafe-path') return closeResult(false, 'unsafe-path');
-    if (hasKey(history, key)) return closeResult(true, 'already-closed');
+    if (hasKey(history, key)) return alreadyClosed();
 
     // 4. collect -> baseline -> append
     const collected = attempt(() => step('collect', collect)({ projectDir, config, slug, readers: opts.readers }));
@@ -3274,7 +3326,7 @@ function closeRun(options) {
     // the window between step 3 and here can be seconds (transcripts): look again
     const again = plain(() => readHist(projectDir, stateDir));
     if (isObject(again) && again.code === 'unsafe-path') return closeResult(false, 'unsafe-path');
-    if (isObject(again) && hasKey(again, key)) return closeResult(true, 'already-closed');
+    if (isObject(again) && hasKey(again, key)) return alreadyClosed();
 
     // 5. the loop rows (plan T4), BEFORE the metrics.jsonl line: a close cut short here is
     // repeated by the next render (no line yet, so not already-closed), and the loop append is
