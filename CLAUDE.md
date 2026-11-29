@@ -53,6 +53,7 @@ node tests/metrics.security.test.js
 node tests/metrics.summary.security.test.js
 node tests/metrics.test.js
 node tests/metrics.tokens.security.test.js
+node tests/metrics.window.security.test.js
 node tests/metrics.tokens.test.js
 node tests/metrics.time.test.js
 node tests/metrics.time.security.test.js
