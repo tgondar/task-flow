@@ -365,7 +365,11 @@ const read = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''
   fs.rmSync(runDir, { recursive: true, force: true });
   fs.symlinkSync(elsewhere, runDir, 'junction');
   const outcome = renderAll({ projectDir: p.projectDir });
-  check('Q31 SECURITY a run folder that is a link: its questions.json is not read', !fs.existsSync(p.live) && outcome.questionErrors.some((e) => /not a plain file/.test(e.why)), JSON.stringify(outcome.questionErrors));
+  // changed by run corrigir-achados-low (T7, A4): the run's state.json is now read through
+  // config.js readRunState, which refuses a path through a link - so the whole run is skipped
+  // with a fixed reason before its questions.json is even looked at (it was refused by
+  // questions.js's own check before; either way it is never read)
+  check('Q31 SECURITY a run folder that is a link: its questions.json is not read', !fs.existsSync(p.live) && outcome.questionErrors.length === 0 && outcome.skipped.some((s) => s.run === 'demo' && /^state\.json refused/.test(s.why)), JSON.stringify(outcome));
 }
 
 {

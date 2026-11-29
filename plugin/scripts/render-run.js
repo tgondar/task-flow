@@ -21,7 +21,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { crossesLink, homeDir, homePath, isInside, loadConfig, projectKey } = require('./config.js');
+const { crossesLink, homeDir, homePath, isInside, loadConfig, projectKey, readRunState } = require('./config.js');
 const questionsData = require('./questions.js');
 
 /** The stages a run passes through, in order. `phase` names the last one COMPLETED,
@@ -144,6 +144,7 @@ const STRINGS = {
       byPhase: '### By phase',
       byPhaseHeader: ['Phase', 'Loops', 'Fresh tokens', 'Duration'],
       overlap: 'Durations overlap: loops run in parallel, so a sum is not wall-clock time.',
+      unmeasured: (n, command) => `Loops still to measure: ${n}. Run \`${command}\` in the project folder to measure them.`,
       unknown: 'unknown',
       outcomes: { ok: 'ok', retry: 'retry', failed: 'failed', unknown: 'unknown' },
       tests: { green: 'tests green', red: 'tests red' },
@@ -250,6 +251,7 @@ const STRINGS = {
       byPhase: '### Por fase',
       byPhaseHeader: ['Fase', 'Loops', 'Tokens frescos', 'Duração'],
       overlap: 'As durações sobrepõem-se: os loops correm em paralelo, por isso uma soma não é tempo de relógio.',
+      unmeasured: (n, command) => `Loops por medir: ${n}. Para os medir, corre \`${command}\` na pasta do projeto.`,
       unknown: 'desconhecido',
       outcomes: { ok: 'ok', retry: 'repetir', failed: 'falhou', unknown: 'desconhecido' },
       tests: { green: 'testes verdes', red: 'testes vermelhos' },
@@ -277,7 +279,13 @@ function formatDuration(s) {
   return `${Math.floor(s / 3600)} h ${pad(Math.floor(s / 60) % 60)} min`;
 }
 
-const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+/** Why a run's state.json was not used, by readRunState's code (run corrigir-achados-low, A4).
+ *  Fixed text on purpose: the parser's message would quote the file, and the skipped list is
+ *  printed to the agent. */
+const STATE_NOT_READ = {
+  refused: 'state.json refused (a link, not a plain file, or too large)',
+  unreadable: 'state.json unreadable (not a JSON object)',
+};
 
 const exists = (file) => {
   try {
@@ -724,15 +732,28 @@ function healthSection(health, t) {
  * paperclip run stops at plan/blocked and never closes (RF-032).
  *
  * Tokens are the FRESH ones (input + cache creation + output), the definition "Run health"
- * already uses: cache reads are re-reads of the same context and would bury the rest. */
-function loopsSection(loops, t) {
+ * already uses: cache reads are re-reads of the same context and would bury the rest.
+ *
+ * `unmeasured` (run corrigir-achados-low, A2/Q2): how many of a finished run's loops have no
+ * row yet - a close whose deadline cut them writes nothing, and only `metrics.js close --slug`
+ * measures them later. Without this note a run whose loops were ALL cut would look like a run
+ * with no loops at all. It is checked here again (a count, or no note) and prints only that
+ * number and a fixed command: the path of this plugin's own metrics.js and a SAFE_SEGMENT slug,
+ * nothing out of the events file. */
+function loopsSection(loops, t, unmeasured = 0, slug = '') {
   try {
-    if (!Array.isArray(loops) || loops.length === 0) return [];
-    // lazily, like the close: metrics.js imports this file
-    const { validateLoopRow } = require('./metrics.js');
-    const rows = loops.map((row) => validateLoopRow(row)).filter((checked) => checked.ok).map((checked) => checked.row);
-    if (rows.length === 0) return [];
+    const note = Number.isSafeInteger(unmeasured) && unmeasured > 0 && SAFE_SEGMENT.test(slug)
+      ? t.loops.unmeasured(unmeasured, `node "${path.join(__dirname, 'metrics.js').split(path.sep).join('/')}" close --slug ${slug}`)
+      : null;
+    let rows = [];
+    if (Array.isArray(loops) && loops.length > 0) {
+      // lazily, like the close: metrics.js imports this file
+      const { validateLoopRow } = require('./metrics.js');
+      rows = loops.map((row) => validateLoopRow(row)).filter((checked) => checked.ok).map((checked) => checked.row);
+    }
+    if (rows.length === 0 && !note) return [];
     const l = t.loops;
+    if (rows.length === 0) return [l.heading, '', note, ''];
     const DASH = '—';
     const word = (value) => (value === 'unknown' ? l.unknown : value);
     const number = (value) => (Number.isSafeInteger(value) && value >= 0 ? String(value) : DASH);
@@ -753,6 +774,7 @@ function loopsSection(loops, t) {
     rows.sort((a, b) => (at(a) === at(b) ? 0 : at(a) < at(b) ? -1 : 1));
 
     const out = [l.heading, ''];
+    if (note) out.push(note, '');
     out.push(`| ${l.header.join(' | ')} |`, '| --- | --- | ---: | --- | --- | --- | ---: | ---: | --- |');
     for (const row of rows) {
       const cells = [
@@ -788,7 +810,7 @@ function loopsSection(loops, t) {
   }
 }
 
-function buildDocument({ state, slug, tasks, questions, openQuestions, depth, artifacts = {}, created, lang = 'en', health = null, loops = [] }) {
+function buildDocument({ state, slug, tasks, questions, openQuestions, depth, artifacts = {}, created, lang = 'en', health = null, loops = [], unmeasured = 0 }) {
   const t = stringsFor(lang);
   const declaredIndex = PHASES.indexOf(state.phase);
   const isDone = state.phase === 'done';
@@ -992,7 +1014,7 @@ function buildDocument({ state, slug, tasks, questions, openQuestions, depth, ar
   // runs from before the measurement keep the page they always had, byte for byte.
   if (isDone) out.push(...healthSection(health, t));
   // Right after it, or where it would be; no row, no section (the page of today, byte for byte).
-  out.push(...loopsSection(loops, t));
+  out.push(...loopsSection(loops, t, unmeasured, slug));
 
   const outcome = codeSpan(state.outcome);
   if (outcome) {
@@ -1209,10 +1231,18 @@ function writeFeed({ projectDir, config, docsDir }) {
   for (const entry of fs.readdirSync(config.stateDir)) {
     if (!SAFE_SEGMENT.test(entry)) continue;
     const statePath = path.join(config.stateDir, entry, 'state.json');
+    // A run is an entry with a state.json (a stat, as before - so a link that leads to no
+    // state.json, like a linked metrics.jsonl, is still not a run); what is in it is read only
+    // by the capped reader the hooks use (A4): a link, a folder, a huge file or bad JSON is
+    // unreadable.
     if (!exists(statePath)) continue;
+    const { state, code } = readRunState(config.stateDir, entry);
+    if (code === 'missing') continue;
     try {
-      const state = readJson(statePath);
-      if (!state || typeof state !== 'object' || Array.isArray(state)) continue;
+      if (!state) {
+        runs.push({ slug: entry, unreadable: true });
+        continue;
+      }
       runs.push(feedRun({ entry, state, stateRoot: config.stateDir, docsDir, statePath }));
     } catch {
       runs.push({ slug: entry, unreadable: true });
@@ -1309,10 +1339,14 @@ function renderAll({ projectDir, docsDir, slug } = {}) {
     return found.row ? { row: found.row, baseline: metrics.baseline(found.rows, found.row) } : null;
   };
 
-  // The loop rows of one run (spec 6.3). A folder name can be reused by a later run, so with a
-  // valid startedAt in state.json only rows that started at or after it are this run's; a row
-  // without a start cannot prove that and is left out. A history that cannot be read is a
-  // closed note, like metricsError, and the page is that of a run without rows.
+  // The loop rows of one run (spec 6.3), inside the run window - metrics.js runWindowOf, the one
+  // definition the summary uses too (run corrigir-achados-low, A6). A folder name can be reused
+  // by a later run, so with a valid startedAt only rows that started at or after it are this
+  // run's (a row without a start cannot prove that and is left out); and a row that started
+  // after the end - in the future, or after a done run's phaseChangedAt - is not this run's
+  // either. A done run with no valid phaseChangedAt has no known end, hence no upper limit
+  // (runWindowOf's null), the same window unmeasuredLoops counts its starts in. A history that
+  // cannot be read is a closed note, like metricsError, and the page is that of a run without rows.
   const loopsFor = (entry, state) => {
     const metrics = require('./metrics.js');
     if (loopRows === null) {
@@ -1320,21 +1354,28 @@ function renderAll({ projectDir, docsDir, slug } = {}) {
       if (read.code) result.loopsError = /^[a-z-]{1,30}$/.test(String(read.code)) ? read.code : 'internal';
       loopRows = Array.isArray(read.rows) ? read.rows : [];
     }
-    const since = metrics.parseHealth(state).startedAt;
-    const sinceMs = since === null ? null : Date.parse(since);
-    return loopRows.filter((row) => row.run === entry &&
-      (sinceMs === null || (row.startedAt !== null && Date.parse(row.startedAt) >= sinceMs)));
+    const window = metrics.runWindowOf(state, Date.now());
+    return loopRows.filter((row) => row.run === entry && metrics.inRunWindow(row, window));
   };
 
   for (const entry of fs.readdirSync(stateRoot)) {
     if (slug && entry !== slug) continue;
     const statePath = path.join(stateRoot, entry, 'state.json');
+    // A run is an entry with a state.json, found by a stat as before (a link leading to none is
+    // not a run). Its content goes only through config.js readRunState, the capped reader the
+    // hooks share (A4): a link or junction on the way, a folder, a file over MAX_STATE_BYTES or
+    // bad JSON is skipped with a fixed reason.
     if (!exists(statePath)) continue;
+    const { state, code } = readRunState(stateRoot, entry);
+    if (code === 'missing') continue;
 
     try {
       if (!SAFE_SEGMENT.test(entry)) throw new Error(`run directory ${JSON.stringify(entry)} is not a safe name`);
+      if (!state) {
+        result.skipped.push({ run: entry, why: STATE_NOT_READ[code] || STATE_NOT_READ.unreadable });
+        continue;
+      }
 
-      const state = readJson(statePath);
       const isDone = state.phase === 'done' || String(state.status || '').toLowerCase() === 'done';
       const prefix = runCreatedPrefix(state, statePath);
 
@@ -1393,9 +1434,12 @@ function renderAll({ projectDir, docsDir, slug } = {}) {
       }
 
       let loops = [];
+      let unmeasured = 0;
       if (!metricsOff) {
         try {
           loops = loopsFor(entry, state);
+          // A2/Q2: a finished run's loops the close's deadline left without a row
+          if (state.phase === 'done') unmeasured = require('./metrics.js').unmeasuredLoops(root, stateRoot, entry, state, loops);
         } catch {
           result.loopsError = 'internal'; // never the error's message: it may quote a file
         }
@@ -1413,6 +1457,7 @@ function renderAll({ projectDir, docsDir, slug } = {}) {
         lang,
         health,
         loops,
+        unmeasured,
       });
 
       const file = placeDocument({
@@ -1460,7 +1505,6 @@ module.exports = {
   // Shared with metrics.js, which must count tasks and validate run names exactly
   // as this page does (one definition, never a second parser).
   SAFE_SEGMENT,
-  readJson,
   readSkippedTasks,
   readPendingTasks,
   formatDuration,

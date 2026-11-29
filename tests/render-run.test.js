@@ -1152,6 +1152,85 @@ function withHomeBase(base, fn) {
   check('F16 no local state folder at all: a note, and the pages still render', /LOCALAPPDATA|n\/a/.test(outcome.feedError || '') && fs.existsSync(f.live()), JSON.stringify(outcome));
 }
 
+// --- A4 (run corrigir-achados-low, FR-003): state.json read through config.js readRunState ---
+// A state.json over 1 MiB, a folder, a link/junction or invalid JSON is not read (or not past
+// the parse): the page skips it with a FIXED reason - never the parser's message nor a byte of
+// the file - the feed marks it unreadable, and the run next to it is rendered as usual.
+console.log('\n--- state.json, capped (A4) ---');
+{
+  const MARK = 'STATEMARKER';
+  const other = (f) => {
+    const dir = path.join(f.projectDir, 'docs', 'pipeline', 'other');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ task: 'other', phase: 'spec', status: 'running', created: '2026-09-08' }));
+  };
+  const demoState = (f) => path.join(f.projectDir, 'docs', 'pipeline', 'demo', 'state.json');
+  const noMarker = (f, out) => !JSON.stringify(out).includes(MARK) && !fs.readFileSync(feedFile(f.projectDir), 'utf8').includes(MARK) &&
+    ls(f.liveDir).every((name) => !fs.readFileSync(path.join(f.liveDir, name), 'utf8').includes(MARK));
+  const demoSkip = (out) => out.skipped.find((s) => s.run === 'demo');
+  const FIXED = /^state\.json (refused|unreadable)\b/;
+
+  // big: valid JSON, a marker inside, over MAX_STATE_BYTES
+  const base = fixture();
+  other(base);
+  let started = Date.now();
+  renderAll({ projectDir: base.projectDir });
+  const baseMs = Date.now() - started;
+  const big = fixture();
+  other(big);
+  fs.writeFileSync(demoState(big), JSON.stringify({ phase: 'spec', status: 'running', note: `${MARK}${'x'.repeat(1024 * 1024)}` }));
+  started = Date.now();
+  let out = renderAll({ projectDir: big.projectDir });
+  const bigMs = Date.now() - started;
+  check('A4a a state.json over 1 MiB is skipped with a fixed reason', demoSkip(out) && FIXED.test(demoSkip(out).why) && !fs.existsSync(big.live()), JSON.stringify(out.skipped).slice(0, 300));
+  check('A4a and the feed marks it unreadable', readFeed(big.projectDir).runs.some((r) => r.slug === 'demo' && r.unreadable === true && Object.keys(r).length === 2), JSON.stringify(readFeed(big.projectDir).runs).slice(0, 300));
+  check('A4a the run next to it is rendered', fs.existsSync(big.live('260908_other.md')));
+  check('A4a nothing of the file anywhere, and the render takes about as long (±1 s)', noMarker(big, out) && bigMs - baseMs < 1000, `${bigMs} vs ${baseMs} ms`);
+
+  // invalid JSON: the parser's message would quote the file
+  const bad = fixture({ state: `{ "${MARK}": oops` });
+  other(bad);
+  out = renderAll({ projectDir: bad.projectDir });
+  check('A4b invalid JSON: a fixed reason, never the parser message', demoSkip(out) && FIXED.test(demoSkip(out).why) && !/Unexpected|position|token|oops/i.test(demoSkip(out).why) && noMarker(bad, out), JSON.stringify(out.skipped));
+  check('A4b and the feed marks it unreadable, the other run renders', readFeed(bad.projectDir).runs.some((r) => r.slug === 'demo' && r.unreadable) && fs.existsSync(bad.live('260908_other.md')));
+
+  // JSON that is not an object
+  const arr = fixture({ state: `["${MARK}"]` });
+  out = renderAll({ projectDir: arr.projectDir });
+  check('A4c a state.json that is not an object: fixed reason, feed unreadable', demoSkip(out) && FIXED.test(demoSkip(out).why) && readFeed(arr.projectDir).runs.some((r) => r.slug === 'demo' && r.unreadable) && noMarker(arr, out), JSON.stringify(out.skipped));
+
+  // a folder named state.json
+  const dir = fixture();
+  other(dir);
+  fs.rmSync(demoState(dir));
+  fs.mkdirSync(demoState(dir));
+  out = renderAll({ projectDir: dir.projectDir });
+  check('A4d a state.json that is a folder: fixed reason, feed unreadable, the other renders', demoSkip(out) && FIXED.test(demoSkip(out).why) && readFeed(dir.projectDir).runs.some((r) => r.slug === 'demo' && r.unreadable) && fs.existsSync(dir.live('260908_other.md')), JSON.stringify(out.skipped));
+
+  // a state.json that is a link (file symlink; needs the privilege on Windows) and a run folder
+  // that is a junction: the target, carrying the marker, is never read
+  const target = fs.mkdtempSync(path.join(os.tmpdir(), 'taskflow-state-target-'));
+  fs.writeFileSync(path.join(target, 'state.json'), JSON.stringify({ phase: 'spec', status: 'running', created: '2026-09-08', branch: MARK }));
+  const linked = fixture();
+  other(linked);
+  fs.rmSync(demoState(linked));
+  let linkedFile = true;
+  try { fs.symlinkSync(path.join(target, 'state.json'), demoState(linked), 'file'); } catch { linkedFile = false; }
+  if (linkedFile) {
+    out = renderAll({ projectDir: linked.projectDir });
+    check('A4e a state.json that is a link is not read', demoSkip(out) && FIXED.test(demoSkip(out).why) && readFeed(linked.projectDir).runs.some((r) => r.slug === 'demo' && r.unreadable) && noMarker(linked, out), JSON.stringify(out.skipped));
+  } else {
+    console.log('  skip A4e file symlink (no privilege)');
+  }
+  const junction = fixture();
+  other(junction);
+  const runDir = path.dirname(demoState(junction));
+  fs.rmSync(runDir, { recursive: true, force: true });
+  fs.symlinkSync(target, runDir, 'junction');
+  out = renderAll({ projectDir: junction.projectDir });
+  check('A4f a run folder that is a junction: its state.json is not read', demoSkip(out) && FIXED.test(demoSkip(out).why) && readFeed(junction.projectDir).runs.some((r) => r.slug === 'demo' && r.unreadable) && noMarker(junction, out) && fs.existsSync(junction.live('260908_other.md')), JSON.stringify(out.skipped));
+}
+
 // --- report -----------------------------------------------------------------
 const total = passed + failures.length;
 console.log(`\n${passed}/${total} passed`);
