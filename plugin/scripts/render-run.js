@@ -294,6 +294,7 @@ const STATE_NOT_READ = {
  *  error counting as not a link): a real folder named x.jsonl whose state.json is refused is a
  *  broken run and is listed as one, never hidden (run achado-9-pasta-jsonl). */
 const STATE_DIR_FILE = /\.jsonl(\.|$)/i;
+const isLinkedStateDirFile = (root, entry) => STATE_DIR_FILE.test(entry) && crossesLink(root, path.join(root, entry));
 
 const exists = (file) => {
   try {
@@ -1245,7 +1246,7 @@ function writeFeed({ projectDir, config, docsDir }) {
     // a folder, a huge file or bad JSON is unreadable; no state.json, or a link named like
     // the stateDir's own files (the entry itself a link, not a real folder), is not a run.
     const { state, code } = readRunState(config.stateDir, entry);
-    if (code === 'missing' || (code === 'refused' && STATE_DIR_FILE.test(entry) && crossesLink(config.stateDir, path.join(config.stateDir, entry)))) continue;
+    if (code === 'missing' || (code === 'refused' && isLinkedStateDirFile(config.stateDir, entry))) continue;
     try {
       if (!state) {
         runs.push({ slug: entry, unreadable: true });
@@ -1376,7 +1377,7 @@ function renderAll({ projectDir, docsDir, slug } = {}) {
     // skipped with a fixed reason; no state.json, or a link named like the stateDir's own files
     // (a linked metrics.jsonl; the entry itself a link, not a real folder), is not a run.
     const { state, code } = readRunState(stateRoot, entry);
-    if (code === 'missing' || (code === 'refused' && STATE_DIR_FILE.test(entry) && crossesLink(stateRoot, path.join(stateRoot, entry)))) continue;
+    if (code === 'missing' || (code === 'refused' && isLinkedStateDirFile(stateRoot, entry))) continue;
 
     try {
       if (!SAFE_SEGMENT.test(entry)) throw new Error(`run directory ${JSON.stringify(entry)} is not a safe name`);
