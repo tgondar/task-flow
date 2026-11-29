@@ -1016,5 +1016,46 @@ check('C69 a failing chmod fails the write: the error rises, the old list byte f
   noTmp();
 });
 
+// --- readRunState security: hostile run names, no leak, FIFO (T1 audit) -------
+
+check('C70 SECURITY readRunState refuses run names with .., separators or NUL, never reading outside stateDir', () => {
+  const root = temp('rrs-names');
+  const stateDir = path.join(root, 'sd');
+  fs.mkdirSync(path.join(stateDir, 'run'), { recursive: true });
+  // A live-looking state.json one level up and beside: a name that escapes would find it.
+  fs.writeFileSync(path.join(root, 'state.json'), JSON.stringify(RUNNING));
+  fs.mkdirSync(path.join(root, 'other'));
+  fs.writeFileSync(path.join(root, 'other', 'state.json'), JSON.stringify(RUNNING));
+  for (const run of ['..', '.', '', '../other', '..\\other', 'run/..', 'run\\..', path.join(root, 'other'), null, 7]) {
+    const result = readRunState(stateDir, run);
+    assert(!result.state, `run name ${JSON.stringify(run)} gave a state`);
+    if (process.platform !== 'win32' && /\\/.test(String(run)) && !/\//.test(String(run))) continue; // a plain name on POSIX
+    assertEqual(result.code, 'refused', `run name ${JSON.stringify(run)}`);
+  }
+  const nul = readRunState(stateDir, 'run\0x');
+  assert(!nul.state && ['refused', 'unreadable', 'missing'].includes(nul.code), 'NUL in the run name');
+});
+
+check('C71 SECURITY readRunState answers only closed codes: never the file text, a path or an error message', () => {
+  const secret = 'SECRET-c71-token';
+  for (const text of [`{ ${secret}`, `"${secret}"`, `[${JSON.stringify(secret)}]`]) {
+    const [dir] = stateWith(text);
+    const result = readRunState(dir, 'run');
+    const json = JSON.stringify(result);
+    assertEqual(Object.keys(result).join(), 'code', 'only a code');
+    assert(['missing', 'refused', 'unreadable'].includes(result.code), 'closed code');
+    assert(!json.includes(secret) && !json.includes(dir), 'result leaks text or path');
+  }
+  const [bigDir] = stateWith(`{"x":"${secret}${'y'.repeat(MAX_STATE_BYTES)}"}`);
+  assert(!JSON.stringify(readRunState(bigDir, 'run')).includes(secret), 'oversized leaks');
+});
+
+check('C72 SECURITY readRunState refuses a FIFO in place of state.json without blocking (POSIX)', () => {
+  if (!POSIX) return skipOnWindows('C72');
+  const [dir, file] = stateWith(undefined);
+  require('child_process').execFileSync('mkfifo', [file]);
+  assertEqual(JSON.stringify(readRunState(dir, 'run')), '{"code":"refused"}', 'FIFO');
+});
+
 console.log(`\n${passed}/${passed + failures.length} passed`);
 if (failures.length) process.exit(1);
