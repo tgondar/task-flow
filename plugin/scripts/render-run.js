@@ -287,6 +287,11 @@ const STATE_NOT_READ = {
   unreadable: 'state.json unreadable (not a JSON object)',
 };
 
+/** The stateDir's own files - metrics.jsonl, loops.jsonl and their .lock/.stale - are never a
+ *  run, even as a link: readRunState refuses a link without looking behind it, so a name is all
+ *  there is to tell a linked metrics.jsonl from a linked run folder (D2). */
+const STATE_DIR_FILE = /\.jsonl(\.|$)/i;
+
 const exists = (file) => {
   try {
     fs.accessSync(file);
@@ -1233,13 +1238,11 @@ function writeFeed({ projectDir, config, docsDir }) {
   for (const entry of fs.readdirSync(config.stateDir)) {
     if (!SAFE_SEGMENT.test(entry)) continue;
     const statePath = path.join(config.stateDir, entry, 'state.json');
-    // A run is an entry with a state.json (a stat, as before - so a link that leads to no
-    // state.json, like a linked metrics.jsonl, is still not a run); what is in it is read only
-    // by the capped reader the hooks use (A4): a link, a folder, a huge file or bad JSON is
-    // unreadable.
-    if (!exists(statePath)) continue;
+    // Only the capped reader the hooks use looks (A4, D2): it never follows a link, so a link,
+    // a folder, a huge file or bad JSON is unreadable; no state.json, or a link named like
+    // the stateDir's own files, is not a run.
     const { state, code } = readRunState(config.stateDir, entry);
-    if (code === 'missing') continue;
+    if (code === 'missing' || (code === 'refused' && STATE_DIR_FILE.test(entry))) continue;
     try {
       if (!state) {
         runs.push({ slug: entry, unreadable: true });
@@ -1363,13 +1366,14 @@ function renderAll({ projectDir, docsDir, slug } = {}) {
   for (const entry of fs.readdirSync(stateRoot)) {
     if (slug && entry !== slug) continue;
     const statePath = path.join(stateRoot, entry, 'state.json');
-    // A run is an entry with a state.json, found by a stat as before (a link leading to none is
-    // not a run). Its content goes only through config.js readRunState, the capped reader the
-    // hooks share (A4): a link or junction on the way, a folder, a file over MAX_STATE_BYTES or
-    // bad JSON is skipped with a fixed reason.
-    if (!exists(statePath)) continue;
+    // A run is an entry with a state.json, found and read only by config.js readRunState, the
+    // capped reader the hooks share (A4). It never follows a link (D2): a stat here would, and a
+    // clone's run folder linked to \\host\share would make Windows contact that host on every
+    // Stop. A link or junction on the way, a folder, a file over MAX_STATE_BYTES or bad JSON is
+    // skipped with a fixed reason; no state.json, or a link named like the stateDir's own files
+    // (a linked metrics.jsonl), is not a run.
     const { state, code } = readRunState(stateRoot, entry);
-    if (code === 'missing') continue;
+    if (code === 'missing' || (code === 'refused' && STATE_DIR_FILE.test(entry))) continue;
 
     try {
       if (!SAFE_SEGMENT.test(entry)) throw new Error(`run directory ${JSON.stringify(entry)} is not a safe name`);

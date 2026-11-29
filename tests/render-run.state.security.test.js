@@ -98,6 +98,38 @@ const view = feedLogic.parseFeed(feed, parsed && parsed.projectKey);
 const viewRuns = view && Array.isArray(view.runs) ? view.runs : [];
 check('viewer parseFeed keeps the unreadable runs as unreadable', !view.unreadable && UNREAD.every((s) => viewRuns.some((r) => r.slug === s && r.unreadable === true)), JSON.stringify(view).slice(0, 300));
 
+// ---- 2b. D2: nothing that follows a link touches a linked run folder ----------------------
+// A clone with git symlinks can make a run folder a link to \\host\share: a call that follows it
+// (accessSync, statSync, existsSync, a read) would make Windows contact the host on every Stop
+// render, before readRunState refuses the path. Only lstat of the link itself is allowed. A
+// junction to a local folder stands in for the share (no privilege needed); the spy records any
+// following call on it or below it, and any lstat below it, during one renderAll (pages + feed).
+if (junction) {
+  const LINKED = path.join(STATE, 'linked');
+  const under = (p, strict) => {
+    const rel = path.relative(LINKED, path.resolve(String(p)));
+    return !rel.startsWith('..') && !path.isAbsolute(rel) && (!strict || rel !== '');
+  };
+  // a link named like the stateDir's own files is not a run (metrics.hooks.test.js), even now
+  fs.symlinkSync(OUTSIDE, path.join(STATE, 'metrics.jsonl'), 'junction');
+  const touched = [];
+  const saved = {};
+  for (const name of ['accessSync', 'statSync', 'existsSync', 'readFileSync', 'openSync', 'realpathSync', 'readdirSync', 'lstatSync']) {
+    saved[name] = fs[name];
+    fs[name] = function spy(p, ...rest) {
+      try { if (typeof p === 'string' && under(p, name === 'lstatSync')) touched.push(`${name} ${path.relative(STATE, p)}`); } catch { /* not a path */ }
+      return saved[name].call(this, p, ...rest);
+    };
+  }
+  let spied;
+  try { spied = renderAll({ projectDir: PROJECT }); } finally { Object.assign(fs, saved); }
+  check('D2 no call that follows links touches the linked run folder', touched.length === 0, touched.join('; '));
+  check('D2 the linked run folder is still refused with the fixed reason', /^state\.json refused/.test(((spied.skipped || []).find((s) => s.run === 'linked') || {}).why || ''), JSON.stringify(spied.skipped));
+  const feedRuns = (() => { try { return JSON.parse(feedText()).runs || []; } catch { return []; } })();
+  check('D2 and the feed still marks it unreadable', feedRuns.some((r) => JSON.stringify(r) === JSON.stringify({ slug: 'linked', unreadable: true })), JSON.stringify(feedRuns).slice(0, 300));
+  check('D2 a linked metrics.jsonl is not a run (page list and feed)', !(spied.skipped || []).some((s) => /metrics/.test(s.run)) && !feedRuns.some((r) => /metrics/.test(r.slug)), JSON.stringify(spied.skipped));
+}
+
 // ---- 3. loop rows outside the run window never show as measured --------------------------
 fs.rmSync(STATE, { recursive: true, force: true });
 fs.rmSync(path.join(DOCS, 'runs'), { recursive: true, force: true });
