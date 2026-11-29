@@ -1208,7 +1208,7 @@ const loopsGuardOf = (sessionId) => path.join(guardsDir, `loops-${sessionId.repl
     (x) => (!/--project-dir/.test(x.stderr) ? null : x.stderr));
 }
 
-// --- T97-T98: the two older catches print fixed texts (harden) ----------------
+// --- T97-T99: the two older catches and guardFile through a file (harden) ------
 // The configuration catch and the render backstop printed error.message. The first
 // quotes .claude/task-flow.json (a stateDir value, a JSON parse snippet), which a
 // cloned repository writes; the second stays on stderr when the turn is pushed and
@@ -1243,6 +1243,21 @@ const loopsGuardOf = (sessionId) => path.join(guardsDir, `loops-${sessionId.repl
     { code: res.status, stderr: res.stderr || '', stdout: res.stdout || '' },
     (x) => (/victim-home|IGNORE-PREVIOUS/.test(x.stderr) ? x.stderr : /Carry on to the next phase/.test(x.stderr) ? null : x.stderr));
 }
+{
+  // ~/.claude is a FILE: the first lstat of the guards folder fails with ENOTDIR (ENOENT
+  // on Windows, then mkdir fails). No guard can be written, so the turn ends, path-free.
+  for (const [label, make] of Object.entries(runningProjects)) {
+    const root = make();
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'taskflow-guardhome-'));
+    fs.writeFileSync(path.join(home, '.claude'), 'not a folder');
+    const r = runStop(root, payloadFor(root, { transcripts: ['a1b2c3d4'] }), { HOME: home, USERPROFILE: home });
+    check(`T99 ~/.claude is a file, ${label}: the turn ends, no path on stderr`, ALLOW, r,
+      (x) => (x.stderr.includes(path.basename(home)) || x.stderr.includes('task-flow-guards') ? x.stderr : null));
+    check(`T99 ~/.claude is a file, ${label}: left as it was`, ALLOW,
+      { code: fs.readFileSync(path.join(home, '.claude'), 'utf8') === 'not a folder' ? 0 : 1 });
+  }
+}
+
 // --- report ---------------------------------------------------------------
 const total = passed + failures.length;
 console.log(`\n${passed}/${total} passed`);
