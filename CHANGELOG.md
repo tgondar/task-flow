@@ -12,12 +12,15 @@ shows with the top entry to know whether your install is current.
   by lstat, at most 1 MiB checked before reading, a plain JSON object. A refused
   or unreadable run is skipped with a closed code (never the file's text or an
   error message) and listed as unreadable in the viewer feed; the runs next to
-  it are read as before.
+  it are read as before. The renderer no longer checks for a run's `state.json`
+  with a call that follows links first, so a run folder linked to a network share
+  is refused without being touched; a link named like `*.jsonl` is not a run.
 - **The Stop hook refuses a guards folder that is a link**:
   `~/.claude/task-flow-guards` is lstat-ed before and after it is made, and
   anything but a plain folder is refused with a fixed text. The task-list
-  check's error also prints a fixed text, so no fs error quoting the home path
-  reaches the stderr the model reads.
+  check's error, the unusable-configuration message and the failed-render
+  message also print fixed text, so no fs error quoting the home path and no
+  text of the repository's configuration reaches the stderr the model reads.
 - **The Stop hook's `loop-result` ask carries `--project-dir`** (the folder the
   hook chose, left out when the path is not absolute or holds a control, format,
   quote, backtick or dollar character), so a worktree session records results in
