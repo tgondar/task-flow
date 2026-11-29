@@ -289,7 +289,10 @@ const STATE_NOT_READ = {
 
 /** The stateDir's own files - metrics.jsonl, loops.jsonl and their .lock/.stale - are never a
  *  run, even as a link: readRunState refuses a link without looking behind it, so a name is all
- *  there is to tell a linked metrics.jsonl from a linked run folder (D2). */
+ *  there is to tell a linked metrics.jsonl from a linked run folder (D2). The exception holds
+ *  only for a link named like them (the entry itself, one lstat through crossesLink, an lstat
+ *  error counting as not a link): a real folder named x.jsonl whose state.json is refused is a
+ *  broken run and is listed as one, never hidden (run achado-9-pasta-jsonl). */
 const STATE_DIR_FILE = /\.jsonl(\.|$)/i;
 
 const exists = (file) => {
@@ -1240,9 +1243,9 @@ function writeFeed({ projectDir, config, docsDir }) {
     const statePath = path.join(config.stateDir, entry, 'state.json');
     // Only the capped reader the hooks use looks (A4, D2): it never follows a link, so a link,
     // a folder, a huge file or bad JSON is unreadable; no state.json, or a link named like
-    // the stateDir's own files, is not a run.
+    // the stateDir's own files (the entry itself a link, not a real folder), is not a run.
     const { state, code } = readRunState(config.stateDir, entry);
-    if (code === 'missing' || (code === 'refused' && STATE_DIR_FILE.test(entry))) continue;
+    if (code === 'missing' || (code === 'refused' && STATE_DIR_FILE.test(entry) && crossesLink(config.stateDir, path.join(config.stateDir, entry)))) continue;
     try {
       if (!state) {
         runs.push({ slug: entry, unreadable: true });
@@ -1371,9 +1374,9 @@ function renderAll({ projectDir, docsDir, slug } = {}) {
     // clone's run folder linked to \\host\share would make Windows contact that host on every
     // Stop. A link or junction on the way, a folder, a file over MAX_STATE_BYTES or bad JSON is
     // skipped with a fixed reason; no state.json, or a link named like the stateDir's own files
-    // (a linked metrics.jsonl), is not a run.
+    // (a linked metrics.jsonl; the entry itself a link, not a real folder), is not a run.
     const { state, code } = readRunState(stateRoot, entry);
-    if (code === 'missing' || (code === 'refused' && STATE_DIR_FILE.test(entry))) continue;
+    if (code === 'missing' || (code === 'refused' && STATE_DIR_FILE.test(entry) && crossesLink(stateRoot, path.join(stateRoot, entry)))) continue;
 
     try {
       if (!SAFE_SEGMENT.test(entry)) throw new Error(`run directory ${JSON.stringify(entry)} is not a safe name`);

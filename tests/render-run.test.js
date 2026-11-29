@@ -1229,6 +1229,45 @@ console.log('\n--- state.json, capped (A4) ---');
   fs.symlinkSync(target, runDir, 'junction');
   out = renderAll({ projectDir: junction.projectDir });
   check('A4f a run folder that is a junction: its state.json is not read', demoSkip(out) && FIXED.test(demoSkip(out).why) && readFeed(junction.projectDir).runs.some((r) => r.slug === 'demo' && r.unreadable) && noMarker(junction, out) && fs.existsSync(junction.live('260908_other.md')), JSON.stringify(out.skipped));
+
+  // A9 (run achado-9-pasta-jsonl): the stateDir-file name exception covers only a LINK named
+  // *.jsonl*. A real folder with that name whose state.json is refused is a broken run, and must
+  // show up like any other; a link with that name, or a plain file, is still not a run.
+  const pipe = (f, ...p) => path.join(f.projectDir, 'docs', 'pipeline', ...p);
+  const skipOf = (out, name) => out.skipped.find((s) => s.run === name);
+  const feedOnly = (f, name) => readFeed(f.projectDir).runs.filter((r) => r.slug === name);
+  const unreadableOnly = (f, name) => {
+    const runs = feedOnly(f, name);
+    return runs.length === 1 && runs[0].unreadable === true && Object.keys(runs[0]).length === 2;
+  };
+
+  const realDir = fixture();
+  fs.mkdirSync(pipe(realDir, 'x.jsonl', 'state.json'), { recursive: true });
+  out = renderAll({ projectDir: realDir.projectDir });
+  check('A9a a real folder x.jsonl whose state.json is a folder is skipped with the fixed reason', skipOf(out, 'x.jsonl') && skipOf(out, 'x.jsonl').why === 'state.json refused (a link, not a plain file, or too large)', JSON.stringify(out.skipped));
+  check('A9a and the feed marks exactly {slug, unreadable}', unreadableOnly(realDir, 'x.jsonl'), JSON.stringify(readFeed(realDir.projectDir).runs));
+
+  const realBig = fixture();
+  fs.mkdirSync(pipe(realBig, 'x.jsonl'), { recursive: true });
+  fs.writeFileSync(pipe(realBig, 'x.jsonl', 'state.json'), JSON.stringify({ phase: 'spec', status: 'running', note: `${MARK}${'x'.repeat(1024 * 1024)}` }));
+  out = renderAll({ projectDir: realBig.projectDir });
+  check('A9b a real folder x.jsonl with a state.json over 1 MiB is skipped, unreadable in the feed', skipOf(out, 'x.jsonl') && FIXED.test(skipOf(out, 'x.jsonl').why) && unreadableOnly(realBig, 'x.jsonl'), JSON.stringify(out.skipped).slice(0, 300));
+  check('A9b nothing of the file anywhere', noMarker(realBig, out));
+
+  const realOk = fixture();
+  fs.mkdirSync(pipe(realOk, 'x.jsonl'), { recursive: true });
+  fs.writeFileSync(pipe(realOk, 'x.jsonl', 'state.json'), JSON.stringify({ task: 'x', phase: 'spec', status: 'running', created: '2026-09-08' }));
+  out = renderAll({ projectDir: realOk.projectDir });
+  check('A9c a real folder x.jsonl with a valid state.json is still a run', !skipOf(out, 'x.jsonl') && feedOnly(realOk, 'x.jsonl').length === 1 && !feedOnly(realOk, 'x.jsonl')[0].unreadable, JSON.stringify(out.skipped));
+
+  const linkedNames = fixture();
+  fs.symlinkSync(target, pipe(linkedNames, 'metrics.jsonl'), 'junction');
+  fs.symlinkSync(target, pipe(linkedNames, 'x.jsonl.bak'), 'junction');
+  fs.writeFileSync(pipe(linkedNames, 'loops.jsonl'), '{}\n');
+  out = renderAll({ projectDir: linkedNames.projectDir });
+  const gone = (name) => !skipOf(out, name) && feedOnly(linkedNames, name).length === 0;
+  check('A9d junctions metrics.jsonl and x.jsonl.bak are not runs (page list and feed)', gone('metrics.jsonl') && gone('x.jsonl.bak') && noMarker(linkedNames, out), JSON.stringify(out.skipped));
+  check('A9d a plain file loops.jsonl is not a run', gone('loops.jsonl'), JSON.stringify(out.skipped));
 }
 
 // --- report -----------------------------------------------------------------
