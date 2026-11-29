@@ -873,6 +873,18 @@ const byId = (rows, id) => rows.find((row) => row.id === id);
   const over = append();
   check('T4: a line that would pass the cap by one byte: full, nothing written', over.ok === false && over.code === 'full' && fs.statSync(EVENTS).size === CAP - lineBytes + 1, JSON.stringify(over));
 
+  // the cap counts the newline written in front of a crash-cut fragment too (plan T4.1, "prefixo
+  // de \n incluído"): a file with no trailing newline and exactly room for the line alone is full,
+  // and one byte more room takes the line, the fragment closed first, the file ending at the cap
+  const fragmentOf = (size) => { setup(); put(EVENTS, 'x'.repeat(size)); };
+  fragmentOf(CAP - lineBytes);
+  const noRoomForPrefix = append();
+  check('T4: a fragment with room for the line but not its newline prefix: full, nothing written', noRoomForPrefix.ok === false && noRoomForPrefix.code === 'full' && fs.statSync(EVENTS).size === CAP - lineBytes, JSON.stringify(noRoomForPrefix));
+  fragmentOf(CAP - lineBytes - 1);
+  const withPrefix = append();
+  const tail = fs.readFileSync(EVENTS, 'utf8').slice(-(lineBytes + 2));
+  check('T4: a fragment with room for prefix and line: written, ending exactly at the cap, never glued', withPrefix.ok && fs.statSync(EVENTS).size === CAP && tail.startsWith('x\n') && lines().length === 2 && lines()[1].startsWith('{'),JSON.stringify({ withPrefix, size: fs.statSync(EVENTS).size }));
+
   // a lock someone else holds right now: busy within the wait, nothing written, the lock kept
   setup();
   put(LOCK, 'someone-else');

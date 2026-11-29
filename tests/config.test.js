@@ -1016,6 +1016,39 @@ check('C69 a failing chmod fails the write: the error rises, the old list byte f
   noTmp();
 });
 
+// The Windows half of A5: writeAtomic never calls chmod there (Node's chmod only flips the
+// read-only bit, and a read-only temp file could not be cleaned up after a failed rename).
+// C67-C69 skip on Windows, so without this case the platform guard is never exercised on the
+// machines that run the suite: a chmod that throws must not be reached, and a read-only old
+// list fails the rename as before - error rises, old list byte for byte, no temp file left.
+check('C73 Windows: writeAtomic never chmods, and a read-only list fails whole with no temp file', () => {
+  if (POSIX) return process.stdout.write('        (skip C73: the Windows branch; C67-C69 cover POSIX)\n');
+  makeProject(valid);
+  const original = fs.chmodSync;
+  fs.chmodSync = () => { throw Object.assign(new Error('chmod called'), { code: 'ECHMOD' }); };
+  try {
+    const { project, docs } = makeProject(valid, { trusted: false });
+    trustDocsDir(project, docs);
+    assert(isTrusted(project, docs), 'trust failed: chmod was reached on Windows');
+  } finally {
+    fs.chmodSync = original;
+  }
+  noTmp();
+
+  const before = fs.readFileSync(trustFile());
+  fs.chmodSync(trustFile(), 0o444);
+  let error;
+  try {
+    const { project, docs } = makeProject(valid, { trusted: false });
+    try { trustDocsDir(project, docs); } catch (e) { error = e; }
+  } finally {
+    fs.chmodSync(trustFile(), 0o666);
+  }
+  assert(error, 'a write over a read-only list did not fail');
+  assert(fs.readFileSync(trustFile()).equals(before), 'the read-only list changed');
+  noTmp();
+});
+
 // --- readRunState security: hostile run names, no leak, FIFO (T1 audit) -------
 
 check('C70 SECURITY readRunState refuses run names with .., separators or NUL, never reading outside stateDir', () => {
