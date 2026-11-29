@@ -167,6 +167,32 @@ if (junction) {
   for (const name of REAL) check(`D2c a real folder ${name} with a refused state.json is listed as broken (pages and feed)`, listed(name), JSON.stringify(out.skipped));
   for (const name of LINKS) check(`D2c a junction ${name} is not a run`, gone(name), JSON.stringify(out.skipped));
   check('D2c an lstat failure on the entry counts as not a link: z.jsonl is listed, not hidden', listed('z.jsonl'), JSON.stringify(out.skipped));
+
+  // A real folder named like the stateDir files whose state.json is itself a junction (harden):
+  // the entry is not a link, so it is listed as broken, and nothing below the inner link - the
+  // target's valid state.json with the marker - is ever looked at or quoted.
+  const INNER = path.join(STATE, 'w.jsonl', 'state.json');
+  fs.mkdirSync(path.dirname(INNER), { recursive: true });
+  fs.symlinkSync(OUTSIDE, INNER, 'junction');
+  const below = [];
+  const kept = {};
+  for (const name of ['accessSync', 'statSync', 'existsSync', 'readFileSync', 'openSync', 'realpathSync', 'readdirSync', 'lstatSync']) {
+    kept[name] = fs[name];
+    fs[name] = function spy(p, ...rest) {
+      try {
+        const rel = typeof p === 'string' ? path.relative(INNER, path.resolve(p)) : '..';
+        if (!rel.startsWith('..') && !path.isAbsolute(rel) && (name !== 'lstatSync' || rel !== '')) below.push(`${name} ${rel}`);
+      } catch { /* not a path */ }
+      return kept[name].call(this, p, ...rest);
+    };
+  }
+  try { out = renderAll({ projectDir: PROJECT }); } finally { Object.assign(fs, kept); }
+  const feedNow = (() => { try { return JSON.parse(feedText()).runs || []; } catch { return []; } })();
+  check('D2c a real w.jsonl whose state.json is a junction is listed as broken (pages and feed)',
+    /^state\.json refused/.test(((out.skipped || []).find((s) => s.run === 'w.jsonl') || {}).why || '')
+    && feedNow.some((r) => JSON.stringify(r) === JSON.stringify({ slug: 'w.jsonl', unreadable: true })), JSON.stringify(out.skipped));
+  check('D2c nothing below the inner junction is touched, nothing of it quoted', below.length === 0
+    && !JSON.stringify(out).includes('IGNORE-PREVIOUS') && !feedText().includes('IGNORE-PREVIOUS'), below.join('; '));
 }
 
 // ---- 3. loop rows outside the run window never show as measured --------------------------
