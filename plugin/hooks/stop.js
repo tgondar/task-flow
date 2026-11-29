@@ -239,7 +239,9 @@ try {
   }
 } catch (error) {
   // Fail open, like everything else in this hook.
-  process.stderr.write(`STOP-HOOK: the task list was not checked (${error.message}); carrying on.\n`);
+  // A fixed text, like the loops block: an fs error's message quotes the guard
+  // path - the home folder - on the stderr the model reads.
+  process.stderr.write('STOP-HOOK: the task list was not checked; carrying on.\n');
 }
 
 // A run is live when the skill said so. "running" is written when a run starts

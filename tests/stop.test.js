@@ -1027,6 +1027,24 @@ for (const kind of ['junction', 'dangling', 'file']) {
     () => (fs.existsSync(path.join(realClaude, 'task-flow-guards', `stop-${sessionId.replace(/[^A-Za-z0-9_-]/g, '')}.json`)) ? null : 'no guard'));
 }
 
+// --- T89: a guard FILE that is not a plain file (A8, auditor) ------------------
+// The guards folder is plain, but tasks-<session>.json in it is a folder: the
+// write throws EISDIR, whose message quotes the home path. The tasksFile block
+// must fail open with a fixed text, never error.message, on the stderr the model reads.
+{
+  const f = withTaskList({ phaseChangedAt: '2026-09-24T12:00:00Z', tasksTime: '2026-09-24T11:00:00Z', status: 'running' });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'taskflow-guardhome-'));
+  const trusted = path.join(TEST_HOME, '.claude', 'task-flow-trusted.json');
+  fs.mkdirSync(path.join(home, '.claude', 'task-flow-guards'), { recursive: true });
+  if (fs.existsSync(trusted)) fs.copyFileSync(trusted, path.join(home, '.claude', 'task-flow-trusted.json'));
+  const sessionId = newSessionId();
+  fs.mkdirSync(path.join(home, '.claude', 'task-flow-guards', `tasks-${sessionId.replace(/[^A-Za-z0-9_-]/g, '')}.json`));
+  const r = runStop(f.root, payloadFor(f.root, { sessionId }), { HOME: home, USERPROFILE: home });
+  check('T89 a folder in place of the tasks guard: no home path on stderr', r.code, r,
+    (x) => (x.stderr.includes(path.basename(home)) || x.stderr.includes('task-flow-guards') ? `path on stderr: ${x.stderr}` : null));
+  check('T89 and the hook does not crash (exit 0 or 2)', 0, { code: r.code === 0 || r.code === 2 ? 0 : 1 });
+}
+
 // --- report ---------------------------------------------------------------
 const total = passed + failures.length;
 console.log(`\n${passed}/${total} passed`);
