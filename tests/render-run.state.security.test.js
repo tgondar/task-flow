@@ -106,10 +106,15 @@ check('viewer parseFeed keeps the unreadable runs as unreadable', !view.unreadab
 // following call on it or below it, and any lstat below it, during one renderAll (pages + feed).
 if (junction) {
   const LINKED = path.join(STATE, 'linked');
-  const under = (p, strict) => {
-    const rel = path.relative(LINKED, path.resolve(String(p)));
+  const BAK = path.join(STATE, 'x.jsonl.bak');
+  const under = (p, strict) => [LINKED, BAK].some((root) => {
+    const rel = path.relative(root, path.resolve(String(p)));
     return !rel.startsWith('..') && !path.isAbsolute(rel) && (!strict || rel !== '');
-  };
+  });
+  // the name exception must not hide a real run (a real folder named x.jsonl), and a link it does
+  // cover (x.jsonl.bak) is dropped by name, never followed
+  put(path.join(STATE, 'real.jsonl', 'state.json'), good());
+  fs.symlinkSync(OUTSIDE, BAK, 'junction');
   // a link named like the stateDir's own files is not a run (metrics.hooks.test.js), even now
   fs.symlinkSync(OUTSIDE, path.join(STATE, 'metrics.jsonl'), 'junction');
   const touched = [];
@@ -127,6 +132,8 @@ if (junction) {
   check('D2 the linked run folder is still refused with the fixed reason', /^state\.json refused/.test(((spied.skipped || []).find((s) => s.run === 'linked') || {}).why || ''), JSON.stringify(spied.skipped));
   const feedRuns = (() => { try { return JSON.parse(feedText()).runs || []; } catch { return []; } })();
   check('D2 and the feed still marks it unreadable', feedRuns.some((r) => JSON.stringify(r) === JSON.stringify({ slug: 'linked', unreadable: true })), JSON.stringify(feedRuns).slice(0, 300));
+  check('D2 a real run folder named x.jsonl is still a run', !(spied.skipped || []).some((s) => s.run === 'real.jsonl') && feedRuns.some((r) => r.slug === 'real.jsonl' && !r.unreadable), JSON.stringify(feedRuns).slice(0, 300));
+  check('D2 a link named x.jsonl.bak is not a run', !(spied.skipped || []).some((s) => s.run === 'x.jsonl.bak') && !feedRuns.some((r) => r.slug === 'x.jsonl.bak'), JSON.stringify(spied.skipped));
   check('D2 a linked metrics.jsonl is not a run (page list and feed)', !(spied.skipped || []).some((s) => /metrics/.test(s.run)) && !feedRuns.some((r) => /metrics/.test(r.slug)), JSON.stringify(spied.skipped));
 }
 
