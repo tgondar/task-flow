@@ -2199,18 +2199,18 @@ function recordLoops(projectDir, stateDir, slug, deadline) {
  * How many loops of run `slug` have no row yet (run corrigir-achados-low, A2/Q2: a loop the
  * close's deadline cut gets no row, so the page says how many are still to be measured): the
  * distinct agents of the run's start events with no taskflow row of this run in `rows` (the
- * page's rows). With a valid `startedAt` in `state` only starts at or after it count - the
- * filter render-run.js's loopsFor applies to the rows, so a folder name reused by a later run
- * does not count the earlier run's loops. 0 on any failure: information, never a gate.
+ * page's rows). Only starts inside the run window count (runWindowOf/inRunWindow, the rows'
+ * window, A6): a folder name reused by a later run does not count the earlier run's loops, and
+ * a start after a done run's phaseChangedAt is not this run's. 0 on any failure: information,
+ * never a gate.
  */
 function unmeasuredLoops(projectDir, stateDir, slug, state, rows) {
   try {
-    const since = parseHealth(state).startedAt;
-    const sinceMs = since === null ? null : Date.parse(since);
+    const window = runWindowOf(state, Date.now());
     const measured = new Set((Array.isArray(rows) ? rows : []).filter((r) => isObject(r) && r.source === 'taskflow' && r.run === slug).map((r) => r.id));
     const left = new Set();
     for (const s of readLoopEvents(projectDir, stateDir, slug).starts) {
-      if ((sinceMs === null || Date.parse(s.at) >= sinceMs) && !measured.has(s.agent)) left.add(s.agent);
+      if (inRunWindow({ startedAt: s.at }, window) && !measured.has(s.agent)) left.add(s.agent);
     }
     return left.size;
   } catch {
@@ -2410,7 +2410,10 @@ const TIME_FLAGS = new Map([
 
 const noMain = (reason) => ({ reason, sessions: [], tokens: null, model: null, effort: null });
 
-/** The main transcripts of `base`, or `{ reason }`: lstat'ed, never a link, inside the root. */
+/** The main transcripts of `base`, or `{ reason }`: lstat'ed, never a link, inside the root.
+ *  An I/O error half-way through the listing is `read-failed`, never the files seen so far: a
+ *  partial list would print fewer hours (and fewer orchestrator tokens) as if they were measured
+ *  (run corrigir-achados-low, A3). */
 function listMainTranscripts(projectsRoot, base, startMs, expired) {
   const files = [];
   let total = 0;
@@ -2438,7 +2441,7 @@ function listMainTranscripts(projectsRoot, base, startMs, expired) {
     }
     return { files };
   } catch {
-    return { files };
+    return { reason: 'read-failed' };
   } finally {
     closeDirQuietly(dir);
   }
@@ -2454,7 +2457,8 @@ function listMainTranscripts(projectsRoot, base, startMs, expired) {
  * in the ps1). `tokens` are the orchestrator's (`assistant`, not sidechain, a usage in shape),
  * deduplicated by requestId with the max of each field; `model`/`effort` the most frequent of
  * those requests, counted once per request (as joinLoops), or null. `deadline` (ms since the
- * epoch) can only tighten BUDGET_MS from now. Reasons: `no-window`, `no-transcripts`, `timeout`.
+ * epoch) can only tighten BUDGET_MS from now. Reasons: `no-window`, `no-transcripts`, `timeout`,
+ * `read-failed` (the listing of the transcript folder failed half-way).
  */
 function readMainTranscripts(options) {
   try {
@@ -2542,17 +2546,53 @@ function localDate(ms) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-/** The run's window `{ startedAt, closedAt }` from its state.json, or `{ code }` (`bad-state`,
- *  `no-window`, `unsafe-path`). Open run: until now; phase `done`: until phaseChangedAt. */
+/**
+ * THE run window, one definition for every reader of loop rows (run corrigir-achados-low, A6:
+ * the summary and the page filtered only by the start, so a row planted with a later startedAt
+ * counted in a closed run). Pure, never throws: `{ startMs, endMs }`, each null when unknown.
+ * `startMs` is the state's valid startedAt (parseHealth); `endMs` is its valid phaseChangedAt
+ * once phase is `done` (a repeated close must not count later loops), else `nowMs` - an open
+ * run's phase in progress is after its phaseChangedAt and still counts.
+ */
+function runWindowOf(state, nowMs) {
+  try {
+    const own = (key) => (isObject(state) ? ownValue(state, key) : undefined);
+    const startedAt = parseHealth(state).startedAt;
+    const changed = own('phaseChangedAt');
+    const endMs = own('phase') === 'done' ? (isInstant(changed) ? Date.parse(changed) : null) : Number.isFinite(nowMs) ? nowMs : null;
+    return { startMs: startedAt === null ? null : Date.parse(startedAt), endMs };
+  } catch {
+    return { startMs: null, endMs: null };
+  }
+}
+
+/** Does loop row `row` (or a start event given as `{ startedAt: at }`) fall in `window`
+ *  (runWindowOf)? Inclusive at both ends; an unknown end is no upper limit, an unknown start no
+ *  lower one. A row without a valid startedAt counts only when the run has no start either (as
+ *  before: nothing to compare it with). Anything out of shape is false; never throws. */
+function inRunWindow(row, window) {
+  try {
+    if (!isObject(row) || !isObject(window)) return false;
+    const { startMs, endMs } = window;
+    const startedAt = ownValue(row, 'startedAt');
+    if (!isInstant(startedAt)) return startMs === null;
+    const ms = Date.parse(startedAt);
+    return (startMs === null || ms >= startMs) && (endMs === null || ms <= endMs);
+  } catch {
+    return false;
+  }
+}
+
+/** The run's window `{ startedAt, closedAt, startMs, endMs }` from its state.json (runWindowOf,
+ *  both ends known), or `{ code }` (`bad-state`, `no-window`, `unsafe-path`). */
 function runWindow(projectDir, stateDir, slug) {
   const statePath = path.join(stateDir, slug, 'state.json');
   if (!isInside(stateDir, statePath) || !isInside(projectDir, statePath) || crossesLink(projectDir, statePath)) return { code: 'unsafe-path' };
   const state = readSmallObject(projectDir, statePath);
   if (!state) return { code: 'bad-state' };
-  const startedAt = parseHealth(state).startedAt;
-  const closedAt = state.phase === 'done' ? ownValue(state, 'phaseChangedAt') : new Date().toISOString();
-  if (!startedAt || !isInstant(closedAt) || Date.parse(startedAt) > Date.parse(closedAt)) return { code: 'no-window' };
-  return { startedAt, closedAt };
+  const { startMs, endMs } = runWindowOf(state, Date.now());
+  if (startMs === null || endMs === null || startMs > endMs) return { code: 'no-window' };
+  return { startedAt: new Date(startMs).toISOString(), closedAt: new Date(endMs).toISOString(), startMs, endMs };
 }
 
 /** The time row, or `{ code }`. Never throws. */
@@ -2592,7 +2632,7 @@ function timeCommand(args, projectDir, exit) {
   return exit(0, process.stdout, row.line || `metrics: ${row.code} time\n`);
 }
 
-Object.assign(module.exports, { readMainTranscripts });
+Object.assign(module.exports, { readMainTranscripts, runWindowOf, inRunWindow });
 
 // --- the PR summary CLI (spec 6.3, RF-033, RF-034; plan T9) ---------------------------------------
 //
@@ -2605,8 +2645,9 @@ Object.assign(module.exports, { readMainTranscripts });
 // therefore the run's start events joined to their transcripts in memory (joinLoops, as the close
 // would), plus the rows loops.jsonl already holds for the run (a run summarised after its close,
 // or a paperclip run that has rows and no events) - a recorded row wins over a fresh join of the
-// same loop, so the PR body and the page agree. As on the page, a row counts only when it started
-// at or after the run's startedAt (a folder name can be reused). The orchestrator's own tokens
+// same loop, so the PR body and the page agree. A row counts only when it started inside the run
+// window (inRunWindow: from startedAt, as a folder name can be reused; until phaseChangedAt once
+// the run is done, so a row planted later does not count; run corrigir-achados-low, A6). The orchestrator's own tokens
 // come from the main transcripts in the run window (readMainTranscripts, plan T8) on a line of
 // their own, not as a loop (spec-log decision "Tokens do orquestrador").
 //
@@ -2697,10 +2738,9 @@ function summaryText(projectDir, slug) {
     if (history.code) return { code: history.code };
     const joined = joinLoops({ projectDir, slug, events: readLoopEvents(projectDir, stateDir, slug), deadline });
 
-    const sinceMs = Date.parse(window.startedAt);
     const byKey = new Map();
     for (const row of [...history.rows, ...joined]) { // recorded first: the first of a key wins
-      if (row.run !== slug || row.startedAt === null || Date.parse(row.startedAt) < sinceMs || byKey.has(loopKey(row))) continue;
+      if (row.run !== slug || !inRunWindow(row, window) || byKey.has(loopKey(row))) continue;
       byKey.set(loopKey(row), row);
     }
     if (byKey.size === 0) return { code: 'no-loops' };

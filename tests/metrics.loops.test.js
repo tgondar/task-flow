@@ -525,6 +525,10 @@ const byId = (rows, id) => rows.find((row) => row.id === id);
     check('T5: unmeasuredLoops: 0 once everything is measured', unmeasuredLoops(PROJECT, STATE, SLUG, st, metrics.readLoops(PROJECT, STATE).rows) === 0);
     check('T5: unmeasuredLoops: a bad slug, a bad stateDir or no arguments -> 0, never a throw', [[PROJECT, STATE, '../x', st, []], [PROJECT, 42, SLUG, st, []], []].every((args) => unmeasuredLoops(...args) === 0));
     check('T5: unmeasuredLoops: rows not an array count as no rows', unmeasuredLoops(PROJECT, STATE, SLUG, st, 'x') === 2);
+    // T6 (A6): the same window as the rows - a start after the run's end does not count either
+    writeEvents(start('aaa1', 'general-purpose'), start('late1', 'general-purpose', { at: '2026-01-01T14:00:00.000Z' }), start('fut1', 'general-purpose', { at: new Date(Date.now() + 3600000).toISOString() }));
+    check('T6: unmeasuredLoops: done run, a start after phaseChangedAt is out of the window', unmeasuredLoops(PROJECT, STATE, SLUG, { ...st, phase: 'done', phaseChangedAt: '2026-01-01T13:00:00Z' }, []) === 1);
+    check('T6: unmeasuredLoops: open run, a start in the future is out, one before now is in', unmeasuredLoops(PROJECT, STATE, SLUG, { ...st, phase: 'build' }, []) === 2);
   }
 
   doneRun();

@@ -173,6 +173,66 @@ renderAll({ projectDir: PROJECT });
 metrics.closeRun = realClose;
 check('rows appended by the close are on the page of the same render', loopsPart(page()).includes('| build | T1 |'), page());
 
+// --- 8. one definition of the run window (run corrigir-achados-low, A6; FR-008) -------------
+// runWindowOf(state, nowMs) -> { startMs, endMs }; inRunWindow(row, window). The summary uses it
+// now, the page (render-run's loopsFor) next: a row counts only when it started inside the window.
+{
+  const { runWindowOf, inRunWindow } = metrics;
+  check('runWindowOf and inRunWindow are exported', typeof runWindowOf === 'function' && typeof inRunWindow === 'function');
+  if (typeof runWindowOf === 'function' && typeof inRunWindow === 'function') {
+    const NOW = Date.parse('2026-09-29T15:00:00Z');
+    const W = (s) => JSON.stringify(runWindowOf(s, NOW));
+    const started = Date.parse('2026-09-29T09:00:00Z');
+    const closed = Date.parse(CLOSED);
+    check('window: done run ends at phaseChangedAt', W(state()) === JSON.stringify({ startMs: started, endMs: closed }), W(state()));
+    check('window: open run ends now', W(state({ phase: 'build', status: 'running' })) === JSON.stringify({ startMs: started, endMs: NOW }));
+    check('window: done without a valid phaseChangedAt has no end', W(state({ phaseChangedAt: 'later' })) === JSON.stringify({ startMs: started, endMs: null }));
+    check('window: no valid startedAt has no start', W(state({ startedAt: 'yesterday' })) === JSON.stringify({ startMs: null, endMs: closed }));
+    check('window: not an object, or nowMs not a number: never a throw', [null, 'x', 42, []].every((s) => W(s) === JSON.stringify({ startMs: null, endMs: NOW })) && runWindowOf(state({ phase: 'build' }), 'now').endMs === null);
+    const w = runWindowOf(state(), NOW);
+    const inside = (startedAt) => inRunWindow(loop({ startedAt }), w);
+    check('inRunWindow: inside, and both edges, count', inside('2026-09-29T09:10:00Z') && inside('2026-09-29T09:00:00Z') && inside(CLOSED));
+    check('inRunWindow: before the start or after the end does not count', !inside('2026-09-29T08:59:59Z') && !inside('2026-09-29T12:00:01Z'));
+    check('inRunWindow: a row without startedAt counts only when the run has none', !inside(null) && inRunWindow(loop({ startedAt: null }), runWindowOf(state({ startedAt: null }), NOW)));
+    check('inRunWindow: no end means no upper limit', inRunWindow(loop({ startedAt: '2027-01-01T00:00:00Z' }), runWindowOf(state({ phaseChangedAt: null }), NOW)));
+    check('inRunWindow: a row or window out of shape does not count, never a throw', [[null, w], ['x', w], [loop(), null], [loop({ startedAt: 'soon' }), w]].every(([r, win]) => inRunWindow(r, win) === false));
+  }
+}
+
+// --- 9. the summary filters its rows by the same window (A6; History 4 scenario 4) ----------
+{
+  const cp = require('child_process');
+  const METRICS = path.resolve(__dirname, '../plugin/scripts/metrics.js');
+  const env = { ...process.env, HOME: TEST_HOME, USERPROFILE: TEST_HOME, LOCALAPPDATA: TEST_HOME, XDG_STATE_HOME: TEST_HOME, CLAUDE_PROJECT_DIR: PROJECT };
+  delete env.TASK_FLOW_METRICS;
+  const summary = () => cp.spawnSync(process.execPath, [METRICS, 'summary', '--slug', SLUG], { encoding: 'utf8', shell: false, timeout: 60000, env });
+  const late = { id: 'late1', task: 'T2', tokens: { input: 1000, cacheCreate: 0, cacheRead: 0, output: 0 } };
+
+  reset(state());
+  seed([loop(), loop({ ...late, startedAt: '2026-09-29T13:00:00Z' })]);
+  let r = summary();
+  check('summary, done run: a row after phaseChangedAt is out of the block and the sums',
+    r.status === 0 && r.stdout.includes('| build | 1 | 350 | 2 min 05 s |') && r.stdout.includes('| **Total** | 1 | 350 |'), `\n${r.stdout}`);
+
+  const iso = (ms) => new Date(ms).toISOString();
+  const now = Date.now();
+  reset(state({ phase: 'build', status: 'running', startedAt: iso(now - 2 * 3600000), phaseChangedAt: iso(now - 3600000) }));
+  seed([loop({ startedAt: iso(now - 1800000) }), loop({ ...late, startedAt: iso(now + 3600000) })]);
+  r = summary();
+  check('summary, open run: a row of the phase in progress counts, one in the future does not',
+    r.status === 0 && r.stdout.includes('| build | 1 | 350 | 2 min 05 s |') && r.stdout.includes('| **Total** | 1 | 350 |'), `\n${r.stdout}`);
+
+  reset(state());
+  seed([loop({ ...late, startedAt: '2026-09-29T13:00:00Z' })]);
+  r = summary();
+  check('summary: only rows outside the window: the fixed no-loops line', r.status === 0 && r.stdout === 'metrics: no-loops summary\n', JSON.stringify(r));
+
+  reset(state({ phaseChangedAt: 'later' }));
+  seed([loop()]);
+  r = summary();
+  check('summary: done run without a valid phaseChangedAt: no-window, as before', r.status === 0 && r.stdout === 'metrics: no-window summary\n', JSON.stringify(r));
+}
+
 fs.rmSync(TEST_HOME, { recursive: true, force: true });
 console.log(`\n${passed} passed, ${failures.length} failed`);
 if (failures.length) process.exit(1);
