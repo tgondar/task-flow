@@ -32,6 +32,7 @@
 // require THIS module lazily inside renderAll's try, because we import it at the
 // top: a top-level require in both directions would hand back partial exports.
 
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
@@ -74,8 +75,15 @@ const CONSTANTS = Object.freeze({
 
   /** One line of a run's loop-events.jsonl. A start event is about 150 bytes; a ceiling. */
   LOOP_EVENT_MAX_BYTES: 512,
-  /** A loop-events.jsonl already past this gets no more lines (thousands of loops). */
+  /** A loop-events.jsonl gets no line that would take it past this (thousands of loops). */
   LOOP_EVENTS_MAX_FILE_BYTES: 1024 * 1024,
+
+  /** appendLine's lock beside a capped file (corrigir-achados-low A13). Unmeasured guesses: the
+   *  lock is held for microseconds, so 250 ms of waiting is far inside the SubagentStart hook's
+   *  5 s, and a lock untouched for 10 s belonged to a writer that died. */
+  LOCK_WAIT_MS: 250,
+  LOCK_RETRY_MS: 5,
+  LOCK_STALE_MS: 10000,
 
   /** One request to paperclip's API (plan T11, RF-042): the whole exchange, connect to last byte. */
   PAPERCLIP_TIMEOUT_MS: 10000,
@@ -485,20 +493,164 @@ function appendRow(projectDir, stateDir, row) {
   }
 }
 
+/** Sleeps `ms` without the event loop: appendLine and every caller of it are synchronous. */
+function pause(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function unlinkQuietly(file) {
+  try {
+    fs.unlinkSync(file);
+  } catch {
+    // nothing to do: it is gone already, or it is not ours to remove
+  }
+}
+
+/**
+ * Takes `<file>.lock` for appendLine (corrigir-achados-low A13): `{ token }`, or `{ code }` with
+ * `busy` (somebody holds it for longer than LOCK_WAIT_MS, or the lock is not a plain file) or
+ * `write-failed` (no folder to put it in, or the token could not be written). Never throws.
+ *
+ * WHY a lock at all: without one, N writers can each fstat the file, each see room for its line,
+ * and all write - the file ends N-1 lines past its cap. O_EXCL makes the creation of the lock
+ * the one atomic step; the random token inside says whose it is, so a release never removes
+ * somebody else's. A `.lock` that is a folder, a symlink or a junction (a clone may carry one)
+ * fails isSafeHistoryPath or the isFile check: it is never followed, written or removed - the
+ * write is refused (`busy`), which for a measurement is a gap, never a failure of the run.
+ *
+ * ponytail: the lock has two known ceilings, each one extra line once, never a lost or torn one:
+ * a holder suspended for more than LOCK_STALE_MS between taking and releasing it has its lock
+ * taken away as abandoned; and a steal whose rename lands on a lock created in the microseconds
+ * after another writer removed the dead one moves that live lock aside (it is linked back as
+ * soon as it is seen to be fresh, but a third writer may have got in meanwhile). Closing them
+ * needs a lock the OS drops when its process dies (flock/LockFileEx), which the stdlib does not
+ * offer. metrics.jsonl has no cap (Infinity) and takes no lock: there is no cap to pass.
+ */
+function takeLock(projectDir, stateDir, lock) {
+  if (!isSafeHistoryPath(projectDir, stateDir, lock)) return { code: 'busy' };
+  try {
+    if (!fs.lstatSync(path.dirname(lock)).isDirectory()) return { code: 'write-failed' };
+  } catch {
+    return { code: 'write-failed' }; // no run folder: as the open of the file itself would fail
+  }
+  const token = crypto.randomBytes(16).toString('hex');
+  const deadline = Date.now() + CONSTANTS.LOCK_WAIT_MS;
+  for (;;) {
+    let fd = null;
+    try {
+      fd = fs.openSync(lock, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | NOFOLLOW, 0o644);
+    } catch {
+      fd = null; // held by somebody (looked at below), or not creatable (then it times out: busy)
+    }
+    if (fd !== null) {
+      let wrote = false;
+      try {
+        fs.writeSync(fd, token);
+        wrote = true;
+      } catch {
+        // below: the lock just created is removed again
+      }
+      closeQuietly(fd);
+      if (wrote) return { token };
+      unlinkQuietly(lock);
+      return { code: 'write-failed' };
+    }
+
+    let held = null;
+    try {
+      held = fs.lstatSync(lock);
+    } catch {
+      held = null; // released between our open and this lstat: try again
+    }
+    if (held && !held.isFile()) return { code: 'busy' };
+    if (Date.now() >= deadline) return { code: 'busy' };
+    if (held && Date.now() - held.mtimeMs > CONSTANTS.LOCK_STALE_MS) {
+      if (stealStaleLock(lock)) continue;
+      return { code: 'busy' };
+    }
+    if (held) pause(Math.min(CONSTANTS.LOCK_RETRY_MS, Math.max(1, deadline - Date.now())));
+  }
+}
+
+/**
+ * Removes an abandoned lock. Rename first, to a name only this call uses, then look again: the
+ * lstat that found it old and the rename are two steps, and in between its writer may have
+ * finished and a new writer taken a fresh lock - which the rename then moved. That one is put
+ * back (linkSync: refused when yet another lock is in place, so it never overwrites one) and the
+ * write is `busy`. true: an old lock was removed (or another writer moved it first), try again.
+ */
+function stealStaleLock(lock) {
+  const aside = `${lock}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.stale`;
+  try {
+    fs.renameSync(lock, aside);
+  } catch {
+    return true; // another writer moved it first, or it was released: try again
+  }
+  let moved = null;
+  try {
+    moved = fs.lstatSync(aside);
+  } catch {
+    return true;
+  }
+  if (!moved.isFile()) {
+    try {
+      fs.renameSync(aside, lock); // not a lock this code judges: back where it was
+    } catch {
+      // nothing more to do
+    }
+    return false;
+  }
+  if (Date.now() - moved.mtimeMs > CONSTANTS.LOCK_STALE_MS) {
+    unlinkQuietly(aside);
+    return true;
+  }
+  try {
+    fs.linkSync(aside, lock);
+  } catch {
+    // a newer lock is in place already: that one is left alone
+  }
+  unlinkQuietly(aside);
+  return false;
+}
+
+/** Releases a lock taken by takeLock: removed only while it still holds our token (a lock taken
+ *  away from us as abandoned belongs to somebody else now). Never throws. */
+function releaseLock(lock, token) {
+  let fd = null;
+  try {
+    if (!fs.lstatSync(lock).isFile()) return;
+    fd = fs.openSync(lock, fs.constants.O_RDONLY | NOFOLLOW);
+    const buffer = Buffer.alloc(token.length + 1);
+    const n = fs.readSync(fd, buffer, 0, buffer.length, 0);
+    closeQuietly(fd);
+    fd = null;
+    if (buffer.toString('utf8', 0, n) === token) fs.unlinkSync(lock);
+  } catch {
+    // gone already, or unreadable: not ours to remove
+  } finally {
+    closeQuietly(fd);
+  }
+}
+
 /**
  * Appends `body` and a newline to `file`: the one write path of this module's line
  * files. `{ ok: true }` or `{ ok: false, code }` with code `unsafe-path`, `full`
- * (the file is already over `maxFileBytes`; nothing written) or `write-failed`.
- * Never throws, never creates a folder (no state folder means nothing to measure).
- * Validating `body` is the caller's job: each file has its own closed shape.
+ * (the line would take the file past `maxFileBytes`; nothing written), `busy` (the
+ * file's lock is held by another writer, or is not a plain file; nothing written) or
+ * `write-failed`. Never throws, never creates a folder (no state folder means nothing
+ * to measure). Validating `body` is the caller's job: each file has its own closed shape.
  *
- * If the last byte on disk is not a newline (a crash cut the previous line) a
+ * The cap counts the bytes about to be written (the newline prefix included), so a
+ * capped file never ends above its cap; with a finite cap the fstat -> cap -> write
+ * runs under takeLock's `<file>.lock`, so concurrent writers cannot all pass the check
+ * at once. If the last byte on disk is not a newline (a crash cut the previous line) a
  * newline is written first, so the new line is never glued to the fragment. The
  * write is one append-mode write on a descriptor we fstat'ed (the same effect as
  * fs.appendFileSync with flag 'a', but the file we checked is the file we wrote).
  */
 function appendLine(projectDir, stateDir, file, body, maxFileBytes) {
   let fd = null;
+  let lock = null;
   try {
     if (!isSafeHistoryPath(projectDir, stateDir, file)) return { ok: false, code: 'unsafe-path' };
     try {
@@ -506,23 +658,30 @@ function appendLine(projectDir, stateDir, file, body, maxFileBytes) {
     } catch {
       // does not exist yet: it is created below
     }
+    if (Number.isFinite(maxFileBytes)) {
+      const taken = takeLock(projectDir, stateDir, `${file}.lock`);
+      if (!taken.token) return { ok: false, code: taken.code };
+      lock = { file: `${file}.lock`, token: taken.token };
+    }
 
     fd = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_APPEND | fs.constants.O_CREAT | NOFOLLOW, 0o644);
     const stats = fs.fstatSync(fd);
     if (!stats.isFile()) return { ok: false, code: 'unsafe-path' };
-    if (stats.size > maxFileBytes) return { ok: false, code: 'full' };
     let prefix = '';
     if (stats.size > 0) {
       const last = Buffer.alloc(1);
       fs.readSync(fd, last, 0, 1, stats.size - 1);
       if (last[0] !== 0x0a) prefix = '\n';
     }
-    fs.writeSync(fd, `${prefix}${body}\n`);
+    const text = `${prefix}${body}\n`;
+    if (stats.size + Buffer.byteLength(text, 'utf8') > maxFileBytes) return { ok: false, code: 'full' };
+    fs.writeSync(fd, text);
     return { ok: true };
   } catch {
     return { ok: false, code: 'write-failed' };
   } finally {
     closeQuietly(fd);
+    if (lock) releaseLock(lock.file, lock.token);
   }
 }
 
@@ -1455,7 +1614,7 @@ function whereNow(state) {
  * run, whose folder is a safe segment (two live runs: no way to tell which one the
  * subagent serves, so none); the payload's two values in shape. Returns `{ ok, code }`:
  * `written`, `disabled` (ok), or `bad-input`, `bad-config`, `no-single-run`, `bad-payload`,
- * `bad-state`, `too-long`, `unsafe-path`, `full`, `write-failed`, `internal`. Never throws.
+ * `bad-state`, `too-long`, `unsafe-path`, `full`, `busy`, `write-failed`, `internal`. Never throws.
  */
 function appendLoopEvent(options) {
   try {
@@ -1611,7 +1770,9 @@ const LOOP_REASONS = ['no-transcript', 'unreadable-format', 'timeout'];
 const LOOP_ROW_MAX_BYTES = 1024;
 /** Only the tail is read. Bigger than the metrics.jsonl tail on purpose: the writer checks it
  *  for keys already present, and a backfill must still see the rows it wrote earlier (about
- *  5 000 rows fit). More lines than LOOPS_MAX_LINES in it: only the newest are parsed. */
+ *  5 000 rows fit). More lines than LOOPS_MAX_LINES in it: only the newest are parsed. It is
+ *  also the file's cap (appendLoopRows): a file the writer cannot see whole could get a key
+ *  twice. A full loops.jsonl is the user's to rotate; nothing here deletes history. */
 const LOOPS_TAIL_BYTES = 4 * 1024 * 1024;
 const LOOPS_MAX_LINES = 20000;
 /** A paperclip id: a lower-case UUID, the form its API uses in paths. One spelling only, so
@@ -1724,7 +1885,9 @@ function readLoops(projectDir, stateDir) {
  * the history yet (nor earlier in the same batch), each serialised from its validated object,
  * all in ONE append (appendLine: contained, no link, no folder created). Returns
  * `{ ok, code, written, invalid }`: code null on success (`written` 0 means nothing new, and
- * then no file is created), or `bad-input`, `unsafe-path`, `read-failed`, `write-failed`.
+ * then no file is created), or `bad-input`, `unsafe-path`, `read-failed`, `full` (the batch
+ * would take the file past LOOPS_TAIL_BYTES, the window readLoops reads - past it the writer
+ * could no longer see every key already there), `busy`, `write-failed`.
  * A history that cannot be read is not written either: without it the keys already there are
  * unknown, and a blind append would duplicate them. Never throws.
  */
@@ -1749,7 +1912,7 @@ function appendLoopRows(projectDir, stateDir, rows) {
       lines.push(JSON.stringify(checked.row));
     }
     if (lines.length === 0) return outcome(true, null, 0, invalid);
-    const written = appendLine(projectDir, stateDir, path.join(stateDir, LOOPS_FILE), lines.join('\n'), Infinity);
+    const written = appendLine(projectDir, stateDir, path.join(stateDir, LOOPS_FILE), lines.join('\n'), LOOPS_TAIL_BYTES);
     return written.ok ? outcome(true, null, lines.length, invalid) : outcome(false, written.code, 0, invalid);
   } catch {
     return outcome(false, 'write-failed', 0, 0);
@@ -2112,7 +2275,7 @@ function parseResultArgs(args) {
 }
 
 /** loop-result's write: a closed code (`written`, `invalid`, `bad-config`, `too-long`,
- *  appendLine's `unsafe-path` / `full` / `write-failed`, `internal`). Never throws. */
+ *  appendLine's `unsafe-path` / `full` / `busy` / `write-failed`, `internal`). Never throws. */
 function appendLoopResult(projectDir, args) {
   try {
     const parsed = parseResultArgs(args);

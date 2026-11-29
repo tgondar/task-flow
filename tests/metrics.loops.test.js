@@ -752,6 +752,104 @@ const byId = (rows, id) => rows.find((row) => row.id === id);
   }
 }
 
+// --- corrigir-achados-low T4: the cap counts the line, the lock beside a capped file (A13, A9) -----
+// appendLine refuses (`full`) a line that would take a capped file past its cap - not only a file
+// that is already past it - and takes `<file>.lock` (O_EXCL, a random token inside) around its
+// fstat -> cap -> write, so concurrent writers cannot all pass the check at once. The concurrent
+// case itself is in metrics.io.security.test.js; these are the single-process rules.
+{
+  const CAP = metrics.CONSTANTS.LOOP_EVENTS_MAX_FILE_BYTES;
+  const LOCK = `${EVENTS}.lock`;
+  const runDir = path.dirname(EVENTS);
+  const leftovers = () => fs.readdirSync(runDir).filter((n) => n.includes('.lock'));
+  // the exact bytes one start event takes, measured on an empty file
+  setup();
+  append();
+  const lineBytes = fs.statSync(EVENTS).size;
+  const padTo = (size) => { setup(); put(EVENTS, `${'x'.repeat(size - 1)}\n`); };
+
+  setup();
+  const plain = append();
+  check('T4: a plain write succeeds and leaves no lock behind', plain.ok && lines().length === 1 && leftovers().length === 0, JSON.stringify({ plain, left: leftovers() }));
+
+  padTo(CAP - lineBytes);
+  const exact = append();
+  check('T4: a line that ends exactly at the cap is written', exact.ok && fs.statSync(EVENTS).size === CAP, JSON.stringify(exact));
+
+  padTo(CAP - lineBytes + 1);
+  const over = append();
+  check('T4: a line that would pass the cap by one byte: full, nothing written', over.ok === false && over.code === 'full' && fs.statSync(EVENTS).size === CAP - lineBytes + 1, JSON.stringify(over));
+
+  // a lock someone else holds right now: busy within the wait, nothing written, the lock kept
+  setup();
+  put(LOCK, 'someone-else');
+  const t0 = Date.now();
+  const busy = append();
+  const waited = Date.now() - t0;
+  check('T4: a fresh lock of another writer: busy, nothing written, lock kept', busy.ok === false && busy.code === 'busy' && !fs.existsSync(EVENTS) && fs.readFileSync(LOCK, 'utf8') === 'someone-else', JSON.stringify(busy));
+  check('T4: busy comes after about the wait, not before 200 ms nor after 2 s', waited >= 200 && waited < 2000, String(waited));
+
+  // an abandoned lock (a writer that died): taken away, the write goes through, nothing left over
+  setup();
+  put(LOCK, 'dead-writer');
+  const old = new Date(Date.now() - 60 * 1000);
+  fs.utimesSync(LOCK, old, old);
+  const stale = append();
+  check('T4: a lock older than the stale age does not block the write', stale.ok && lines().length === 1 && leftovers().length === 0, JSON.stringify({ stale, left: leftovers() }));
+
+  // a lock that is a folder is never removed or written through
+  setup();
+  fs.mkdirSync(LOCK);
+  const dir = append();
+  check('T4: a folder in place of the lock: busy, folder kept, nothing written', dir.ok === false && dir.code === 'busy' && fs.statSync(LOCK).isDirectory() && !fs.existsSync(EVENTS), JSON.stringify(dir));
+
+  // the lock's token changed while it was held (someone stole it): the other's lock is not removed
+  setup();
+  const realWrite = fs.writeSync;
+  fs.writeSync = function patched(fd, data, ...rest) {
+    if (typeof data === 'string' && data.includes('"kind":"start"')) fs.writeFileSync(LOCK, 'thief-token');
+    return realWrite.call(fs, fd, data, ...rest);
+  };
+  let stolen;
+  try { stolen = append(); } finally { fs.writeSync = realWrite; }
+  check('T4: a lock whose token is not ours at release is not removed', stolen.ok && fs.existsSync(LOCK) && fs.readFileSync(LOCK, 'utf8') === 'thief-token', JSON.stringify(stolen));
+
+  setup();
+  append(PAYLOAD, { TASK_FLOW_METRICS: 'off' });
+  check('T4: TASK_FLOW_METRICS=off: no lock and no file created', !fs.existsSync(EVENTS) && leftovers().length === 0);
+
+  // metrics.jsonl has no cap and takes no lock: a lock planted beside it changes nothing
+  setup();
+  const HISTORY = path.join(STATE, 'metrics.jsonl');
+  put(`${HISTORY}.lock`, 'someone-else');
+  const ROW = {
+    v: 1, run: 'a-run', created: '2026-09-29', closedAt: '2026-09-30T14:02:11Z', outcome: 'done', mode: 'attended',
+    primaryModel: 'claude-opus-5-5', models: ['claude-opus-5-5'], sizePoints: 5,
+    tasks: { total: 9, done: 9, skipped: 0, pending: 0, retries: 1, firstTime: 8 },
+    tests: { greenFirstRun: true }, review: { critical: 0, required: 2, optional: 3, nit: 1 }, hardenFindings: 0,
+    questions: { total: 4, open: 0, explained: 1, maxRound: 2 },
+    code: { added: 8, removed: 4, files: 1, testAdded: 4, codeAdded: 4 },
+    tokens: { input: 1, cacheCreate: 2, cacheRead: 3, output: 4, cacheHitRate: 0.94, byPhase: { build: { in: 1, out: 2 } } },
+    tokensNull: null, agent: { requests: 1, toolCalls: 2, toolErrors: 0, contextPeak: 5 },
+  };
+  const t1 = Date.now();
+  const row = metrics.appendRow(PROJECT, STATE, ROW);
+  check('T4: metrics.jsonl (appendRow) takes no lock: written at once beside a planted lock', row.ok && Date.now() - t1 < 200 && fs.readFileSync(`${HISTORY}.lock`, 'utf8') === 'someone-else', JSON.stringify(row));
+
+  // FR-009: loops.jsonl is capped at its read window (4 MiB), counting the whole batch
+  const LOOPS = path.join(STATE, 'loops.jsonl');
+  const LOOPS_CAP = 4 * 1024 * 1024;
+  // room for one row (plus 10 bytes) but not for two
+  const rowBytes = Buffer.byteLength(`${JSON.stringify(validateLoopRow({ ...TF_ROW, id: 'cap1' }).row)}\n`);
+  setup();
+  put(LOOPS, `${'x'.repeat(LOOPS_CAP - rowBytes - 10 - 1)}\n`);
+  const before = fs.readFileSync(LOOPS);
+  const big = appendLoopRows(PROJECT, STATE, [{ ...TF_ROW, id: 'cap1' }, { ...TF_ROW, id: 'cap2' }]);
+  check('T4: a loops.jsonl batch that would pass 4 MiB: full, the file byte for byte the same', big.ok === false && big.code === 'full' && big.written === 0 && fs.readFileSync(LOOPS).equals(before), JSON.stringify(big));
+  const one = appendLoopRows(PROJECT, STATE, [{ ...TF_ROW, id: 'cap3' }]);
+  check('T4: one row that fits under the cap is still appended', one.ok && one.written === 1 && fs.statSync(LOOPS).size === LOOPS_CAP - 10, JSON.stringify(one));
+}
+
 // --- tests phase: start events written by parallel subagents (spec «loops em paralelo») -----------
 // A harden pass or the review areas start several subagents at once, so several
 // SubagentStart hook processes append to the same loop-events.jsonl at the same

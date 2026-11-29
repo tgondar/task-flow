@@ -118,6 +118,26 @@ const fileText = () => (fs.existsSync(EVENTS) ? fs.readFileSync(EVENTS, 'utf8') 
   const before = fs.statSync(EVENTS).size;
   check('loop-events.jsonl over 1 MiB: full, nothing appended', append(PAYLOAD).code === 'full' && fs.statSync(EVENTS).size === before);
 
+  // corrigir-achados-low T4: a link in place of `<file>.lock` (planted by a clone) is never
+  // followed, written through or removed - the write is `busy`, nothing else happens
+  const LOCK = `${EVENTS}.lock`;
+  setup();
+  fs.writeFileSync(target, 'TARGET');
+  const old = new Date(Date.now() - 60 * 1000);
+  if (tryLink(() => fs.symlinkSync(target, LOCK, 'file'))) {
+    try { fs.lutimesSync(LOCK, old, old); } catch { /* the link's own mtime: best effort */ }
+    const r = append(PAYLOAD);
+    check('lock as file symlink: busy, target untouched, link kept, nothing written', r.code === 'busy' && fs.readFileSync(target, 'utf8') === 'TARGET' && fs.lstatSync(LOCK).isSymbolicLink() && !fs.existsSync(EVENTS), JSON.stringify(r));
+  } else console.log('  skip  lock as file symlink (no privilege)');
+
+  setup();
+  const outLock = path.join(outside, 'lockdir');
+  fs.mkdirSync(outLock, { recursive: true });
+  if (tryLink(() => fs.symlinkSync(outLock, LOCK, 'junction'))) {
+    const r = append(PAYLOAD);
+    check('lock as junction: busy, target folder empty, junction kept, nothing written', r.code === 'busy' && fs.readdirSync(outLock).length === 0 && fs.lstatSync(LOCK).isSymbolicLink() && !fs.existsSync(EVENTS), JSON.stringify(r));
+  } else console.log('  skip  lock as junction (unsupported)');
+
   // the run folder itself is a junction to outside the project
   setup();
   const outRun = path.join(outside, 'run');
