@@ -138,6 +138,71 @@ const fileText = () => (fs.existsSync(EVENTS) ? fs.readFileSync(EVENTS, 'utf8') 
     check('lock as junction: busy, target folder empty, junction kept, nothing written', r.code === 'busy' && fs.readdirSync(outLock).length === 0 && fs.lstatSync(LOCK).isSymbolicLink() && !fs.existsSync(EVENTS), JSON.stringify(r));
   } else console.log('  skip  lock as junction (unsupported)');
 
+  // T4 security pass: a dangling link as lock - never followed (no target created), busy
+  setup();
+  const ghost = path.join(outside, 'ghost-target');
+  if (tryLink(() => fs.symlinkSync(ghost, LOCK, 'file'))) {
+    const r = append(PAYLOAD);
+    check('lock as dangling link: busy, target never created, link kept', r.code === 'busy' && !fs.existsSync(ghost) && fs.lstatSync(LOCK).isSymbolicLink() && !fs.existsSync(EVENTS), JSON.stringify(r));
+  } else console.log('  skip  lock as dangling link (no privilege)');
+
+  // an OLD folder in place of the lock: the stale path must not rename or remove it either
+  setup();
+  fs.mkdirSync(LOCK);
+  fs.writeFileSync(path.join(LOCK, 'keep'), 'K');
+  fs.utimesSync(LOCK, old, old);
+  {
+    const r = append(PAYLOAD);
+    check('stale folder as lock: busy, folder and content kept, no .stale left', r.code === 'busy' && fs.readFileSync(path.join(LOCK, 'keep'), 'utf8') === 'K' && !fs.readdirSync(RUN_DIR).some((n) => n.endsWith('.stale')), JSON.stringify(r));
+  }
+
+  // a planted lock with an mtime far in the future would never age into "stale": must not block forever
+  setup();
+  fs.writeFileSync(LOCK, 'planted');
+  const future = new Date(Date.now() + 365 * 24 * 3600 * 1000);
+  fs.utimesSync(LOCK, future, future);
+  {
+    const t0 = Date.now();
+    const r = append(PAYLOAD);
+    check('future-mtime lock: treated as abandoned, write goes through within the bound', r.ok && Date.now() - t0 < 2000 && fs.existsSync(EVENTS) && !fs.existsSync(LOCK), JSON.stringify(r));
+  }
+
+  // a huge stale lock: stolen without being read whole, codes carry no path or file text
+  setup();
+  fs.writeFileSync(LOCK, `${'Z'.repeat(8 * 1024 * 1024)}${outside}`);
+  fs.utimesSync(LOCK, old, old);
+  {
+    const r = append(PAYLOAD);
+    check('huge stale lock: write ok, lock gone, result has no path or file text', r.ok && !fs.existsSync(LOCK) && !/ZZZ|outside|[\/]/.test(JSON.stringify(r)), JSON.stringify(r).slice(0, 200));
+  }
+
+  // the "stolen lock was fresh" path: between the stale lstat and the rename another writer took a
+  // fresh lock; the rename moves THAT one aside. It must be linked back intact and the write be busy.
+  setup();
+  fs.writeFileSync(LOCK, 'dead');
+  fs.utimesSync(LOCK, old, old);
+  {
+    const realRename = fs.renameSync;
+    fs.renameSync = function swapped(from, to) {
+      if (from === LOCK && String(to).endsWith('.stale')) { fs.unlinkSync(LOCK); fs.writeFileSync(LOCK, 'live-writer'); }
+      return realRename.call(fs, from, to);
+    };
+    let r;
+    try { r = append(PAYLOAD); } finally { fs.renameSync = realRename; }
+    check('steal moved a fresh lock: linked back with its token, write busy, no .stale left', r.code === 'busy' && fs.existsSync(LOCK) && fs.readFileSync(LOCK, 'utf8') === 'live-writer' && !fs.existsSync(EVENTS) && !fs.readdirSync(RUN_DIR).some((n) => n.endsWith('.stale')), JSON.stringify(r));
+  }
+
+  // a planted name that looks like a stealer's aside file is never touched
+  setup();
+  const planted = `${LOCK}.1.aaaaaaaaaaaa.stale`;
+  fs.writeFileSync(planted, 'P');
+  fs.writeFileSync(LOCK, 'dead');
+  fs.utimesSync(LOCK, old, old);
+  {
+    const r = append(PAYLOAD);
+    check('planted .stale name: write ok, planted file untouched', r.ok && fs.readFileSync(planted, 'utf8') === 'P', JSON.stringify(r));
+  }
+
   // the run folder itself is a junction to outside the project
   setup();
   const outRun = path.join(outside, 'run');

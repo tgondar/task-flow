@@ -564,7 +564,7 @@ function takeLock(projectDir, stateDir, lock) {
     }
     if (held && !held.isFile()) return { code: 'busy' };
     if (Date.now() >= deadline) return { code: 'busy' };
-    if (held && Date.now() - held.mtimeMs > CONSTANTS.LOCK_STALE_MS) {
+    if (held && Math.abs(Date.now() - held.mtimeMs) > CONSTANTS.LOCK_STALE_MS) { // abs: a planted future mtime would otherwise never age
       if (stealStaleLock(lock)) continue;
       return { code: 'busy' };
     }
@@ -600,7 +600,7 @@ function stealStaleLock(lock) {
     }
     return false;
   }
-  if (Date.now() - moved.mtimeMs > CONSTANTS.LOCK_STALE_MS) {
+  if (Math.abs(Date.now() - moved.mtimeMs) > CONSTANTS.LOCK_STALE_MS) {
     unlinkQuietly(aside);
     return true;
   }
