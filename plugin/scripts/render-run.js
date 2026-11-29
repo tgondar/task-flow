@@ -738,12 +738,14 @@ function healthSection(health, t) {
  * row yet - a close whose deadline cut them writes nothing, and only `metrics.js close --slug`
  * measures them later. Without this note a run whose loops were ALL cut would look like a run
  * with no loops at all. It is checked here again (a count, or no note) and prints only that
- * number and a fixed command: the path of this plugin's own metrics.js and a SAFE_SEGMENT slug,
- * nothing out of the events file. */
+ * number and a fixed command: the script's name and a SAFE_SEGMENT slug, nothing out of the
+ * events file. Only the name, never this plugin's absolute path (plan D1): the docs folder is
+ * synced and shared, so the path would put the local user name in it, and it would go stale on
+ * the next plugin update, which installs to a new versioned folder. */
 function loopsSection(loops, t, unmeasured = 0, slug = '') {
   try {
     const note = Number.isSafeInteger(unmeasured) && unmeasured > 0 && SAFE_SEGMENT.test(slug)
-      ? t.loops.unmeasured(unmeasured, `node "${path.join(__dirname, 'metrics.js').split(path.sep).join('/')}" close --slug ${slug}`)
+      ? t.loops.unmeasured(unmeasured, `metrics.js close --slug ${slug}`)
       : null;
     let rows = [];
     if (Array.isArray(loops) && loops.length > 0) {

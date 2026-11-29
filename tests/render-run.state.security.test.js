@@ -122,6 +122,13 @@ check('window: a row in the future is not shown', !donePage.includes('future-age
 // ---- 4. the note's command: no markup from a hostile slug ---------------------------------
 const args = { state: good({ phase: 'done', status: 'done' }), tasks: [], questions: null, openQuestions: 0, depth: 1, created: '2026-09-29', lang: 'en', unmeasured: 2 };
 check('note: a safe slug prints the note (probe live)', buildDocument({ ...args, slug: 'ok-run' }).includes('close --slug ok-run`'));
+// the docs folder is synced/shared: no absolute path, home folder or plugin cache in the note (D1)
+for (const lang of ['en', 'pt-PT']) {
+  const doc = buildDocument({ ...args, lang, slug: 'ok-run' });
+  const plugin = path.resolve(__dirname, '../plugin');
+  check(`note ${lang}: the command is the script's name, no path`, doc.includes('`metrics.js close --slug ok-run`')
+    && [plugin, plugin.split(path.sep).join('/'), os.userInfo().homedir, os.userInfo().homedir.split(path.sep).join('/'), 'plugins/cache'].every((bad) => !doc.includes(bad)));
+}
 for (const slug of ['a`b', 'a\nb', 'a|b', '[[x]]', '<img>', 'a b', '../x', 'a‮b', '-x', '']) {
   const doc = buildDocument({ ...args, slug });
   check(`note: hostile slug ${JSON.stringify(slug)} prints no note`, !doc.includes('still to measure'));

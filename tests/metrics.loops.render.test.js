@@ -256,7 +256,12 @@ check('rows appended by the close are on the page of the same render', loopsPart
 {
   const cp = require('child_process');
   const METRICS = path.resolve(__dirname, '../plugin/scripts/metrics.js');
-  const COMMAND = `node "${METRICS.split(path.sep).join('/')}" close --slug ${SLUG}`;
+  // the script's name only (plan D1): the docs folder is synced/shared, and an absolute plugin
+  // path would put the local user name in it and go stale on the next plugin update
+  const COMMAND = `metrics.js close --slug ${SLUG}`;
+  const PLUGIN = path.resolve(__dirname, '../plugin');
+  const noPath = (text) => [PLUGIN, PLUGIN.split(path.sep).join('/'), os.userInfo().homedir, os.userInfo().homedir.split(path.sep).join('/'), 'plugins/cache', 'node "']
+    .every((bad) => !text.includes(bad));
   const EVENTS = path.join(STATE, SLUG, 'loop-events.jsonl');
   const start = (agent, at = '2026-09-29T09:30:00.000Z') => JSON.stringify({ v: 1, kind: 'start', agent, type: 'general-purpose', phase: 'build', task: 'T1', at });
   // first render closes the run (metrics.jsonl gets its row); the starts arrive after, so the
@@ -271,12 +276,12 @@ check('rows appended by the close are on the page of the same render', loopsPart
 
   text = cutRun('PT-PT', [start('aaa1'), start('bbb2'), start('aaa1')]);
   part = loopsPart(text);
-  check('pt-PT: done run with starts without rows: a Loops section with the count and the command', part.includes('Loops por medir: 2.') && part.includes(`\`${COMMAND}\``) && part.includes('na pasta do projeto'), text);
+  check('pt-PT: done run with starts without rows: a Loops section with the count and the command', part.includes('Loops por medir: 2.') && part.includes(`\`${COMMAND}\``) && part.includes('na pasta do projeto') && noPath(part), text);
   check('no rows at all: the note alone, no table', !part.includes('| Fase |'), part);
 
   text = cutRun('EN', [start('aaa1'), start('bbb2'), start('old9', '2026-09-20T09:00:00.000Z'), start('late1', '2026-09-29T13:00:00.000Z')]);
   part = loopsPart(text);
-  check('en: the count (only starts inside the window) and the command', part.includes('Loops still to measure: 2.') && part.includes(`\`${COMMAND}\``) && part.includes('in the project folder'), text);
+  check('en: the count (only starts inside the window) and the command', part.includes('Loops still to measure: 2.') && part.includes(`\`${COMMAND}\``) && part.includes('in the project folder') && noPath(part), text);
 
   const env = { ...process.env, CLAUDE_PROJECT_DIR: PROJECT };
   delete env.TASK_FLOW_METRICS;
@@ -317,7 +322,7 @@ check('rows appended by the close are on the page of the same render', loopsPart
 
   // buildDocument checks the number it is handed
   const doc = (unmeasured, lang = 'en') => buildDocument({ ...args, lang, unmeasured });
-  check('buildDocument: a positive safe integer prints the note with the command', doc(3).includes('Loops still to measure: 3.') && doc(3).includes(`\`${COMMAND}\``) && doc(3, 'pt-PT').includes('Loops por medir: 3.'));
+  check('buildDocument: a positive safe integer prints the note with the command', doc(3).includes('Loops still to measure: 3.') && doc(3).includes(`\`${COMMAND}\``) && doc(3, 'pt-PT').includes('Loops por medir: 3.') && noPath(doc(3)) && noPath(doc(3, 'pt-PT')));
   check('buildDocument: 0, negative, fraction, huge, string, NaN or missing: no note', [0, -1, 1.5, 2 ** 60, '3', NaN, undefined, null, {}].every((n) => !doc(n).includes('to measure')));
 }
 
