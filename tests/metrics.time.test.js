@@ -199,6 +199,51 @@ const localDate = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-$
   check('time: no configuration: bad-config, exit 0', noConfig.status === 0 && noConfig.stdout === 'metrics: bad-config time\n', JSON.stringify(noConfig));
 }
 
+// --- 3b. a listing that fails half-way (run corrigir-achados-low, A3): read-failed, never a
+// partial list. fs.opendirSync is replaced so that the transcript folder yields one entry and then
+// an I/O error: before the fix the catch returned the files seen so far, and `time` printed fewer
+// hours as if they were measured.
+{
+  setup();
+  transcripts();
+  const failAfterOne = (real) => function opendirSync(dir, ...rest) {
+    const handle = real.call(this, dir, ...rest);
+    if (path.resolve(String(dir)) !== path.resolve(BASE)) return handle;
+    let n = 0;
+    return {
+      readSync() { if (n++ >= 1) { const e = new Error('EIO: i/o error'); e.code = 'EIO'; throw e; } return handle.readSync(); },
+      closeSync() { handle.closeSync(); },
+    };
+  };
+  const real = fs.opendirSync;
+  fs.opendirSync = failAfterOne(real);
+  let r;
+  try {
+    r = readMainTranscripts({ projectDir: PROJECT, window: { startedAt: iso(S), closedAt: iso(Date.now()) } });
+  } finally {
+    fs.opendirSync = real;
+  }
+  check('reader: a listing that fails half-way: read-failed, no sessions', r.reason === 'read-failed' && r.sessions.length === 0 && r.tokens === null, JSON.stringify(r));
+  const whole = readMainTranscripts({ projectDir: PROJECT, window: { startedAt: iso(S), closedAt: iso(Date.now()) } });
+  check('reader: the same folder listed whole: the two sessions', whole.reason === null && whole.sessions.length === 2, JSON.stringify(whole.reason));
+
+  // the CLI, in its own process: the same replacement, preloaded with -r
+  const preload = path.join(TEST_HOME, 'fail-opendir.js');
+  fs.writeFileSync(preload, `const fs = require('fs'); const path = require('path');
+const real = fs.opendirSync;
+fs.opendirSync = function (dir, ...rest) {
+  const handle = real.call(this, dir, ...rest);
+  if (path.resolve(String(dir)) !== path.resolve(process.env.TF_FAIL_DIR)) return handle;
+  let n = 0;
+  return { readSync() { if (n++ >= 1) { const e = new Error('EIO'); e.code = 'EIO'; throw e; } return handle.readSync(); }, closeSync() { handle.closeSync(); } };
+};\n`);
+  const before = tree(PROJECT);
+  const failed = cp.spawnSync(process.execPath, ['-r', preload, METRICS, 'time', '--slug', SLUG], { encoding: 'utf8', shell: false, timeout: 60000, env: { ...env, TF_FAIL_DIR: BASE } });
+  check('time: a listing that fails half-way: exactly the read-failed line, exit 0', failed.status === 0 && failed.stdout === 'metrics: read-failed time\n' && failed.stderr === '', JSON.stringify(failed));
+  check('time: ...and no hours line, nothing written', !failed.stdout.includes('|') && tree(PROJECT) === before);
+  fs.rmSync(preload, { force: true });
+}
+
 // --- 4. arguments: all or nothing, the fixed usage, exit 2 -------------------------------------
 {
   setup();

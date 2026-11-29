@@ -334,7 +334,9 @@ const rejected = (row) => {
 // --- render-run.js exports the parsers metrics.js reuses -----------------------
 {
   check('R1 render-run exports SAFE_SEGMENT', render.SAFE_SEGMENT instanceof RegExp && render.SAFE_SEGMENT.test('abc') && !render.SAFE_SEGMENT.test('../x'));
-  check('R1 render-run exports readJson', typeof render.readJson === 'function');
+  // changed by run corrigir-achados-low (T7, A4): state.json is read only through config.js readRunState (capped);
+  // the uncapped readJson is gone, so nothing can reach for it again
+  check('R1 render-run no longer exports an uncapped readJson', render.readJson === undefined);
   check('R1 render-run exports readSkippedTasks and readPendingTasks', typeof render.readSkippedTasks === 'function' && typeof render.readPendingTasks === 'function');
   check('R1 metrics accepts run names exactly as the renderer does', accepted(rowWith((r) => { r.run = 'a.b_c-d'; })) && rejected(rowWith((r) => { r.run = '-lead'; })));
 }

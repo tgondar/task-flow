@@ -839,5 +839,256 @@ check('C61 SECURITY FR-006: config.js requires neither standing-answers.js nor a
   assert(!/require\(\s*['"`]\.\/(standing-answers|answers)(\.js)?['"`]\s*\)/.test(source), 'config.js requires a module it must not');
 });
 
+// --- readRunState: one capped state.json reader (A4) ----------------------------
+//
+// The hooks and the renderer read every run's state.json, which is repository data.
+// One reader decides what counts: no link on the way, a plain file, at most
+// MAX_STATE_BYTES, a plain JSON object. It answers with a closed code, never with the
+// file's text or an error message.
+
+const { readRunState, MAX_STATE_BYTES } = require(MODULE);
+
+/** A state folder holding one run whose state.json is `text`; returns [stateDir, file]. */
+function stateWith(text) {
+  const stateDir = temp('rrs');
+  fs.mkdirSync(path.join(stateDir, 'run'));
+  const file = path.join(stateDir, 'run', 'state.json');
+  if (text !== undefined) fs.writeFileSync(file, text);
+  return [stateDir, file];
+}
+/** `{"status":"running","pad":"x..."}` exactly `bytes` long. */
+const stateOfSize = (bytes) => {
+  const head = '{"status":"running","phase":"plan","pad":"';
+  return `${head}${'x'.repeat(bytes - head.length - 2)}"}`;
+};
+/** Calls fn with fs.readFileSync counting reads of `file`; returns [result, reads]. */
+function countingReads(file, fn) {
+  const original = fs.readFileSync;
+  let reads = 0;
+  fs.readFileSync = function (target, ...rest) {
+    if (path.resolve(String(target)) === path.resolve(file)) reads += 1;
+    return original.call(this, target, ...rest);
+  };
+  try {
+    return [fn(), reads];
+  } finally {
+    fs.readFileSync = original;
+  }
+}
+/** A file symlink, or null where the OS refuses one (Windows without the privilege). */
+function fileLink(target, at) {
+  try {
+    fs.symlinkSync(target, at, 'file');
+    return at;
+  } catch (error) {
+    if (error.code === 'EPERM') return null;
+    throw error;
+  }
+}
+
+check('C62 readRunState gives the state of a normal run, and counts one of exactly MAX_STATE_BYTES', () => {
+  assertEqual(MAX_STATE_BYTES, 1024 * 1024, 'the ceiling');
+  const [dir] = stateWith(JSON.stringify(RUNNING));
+  const normal = readRunState(dir, 'run');
+  assertEqual(JSON.stringify(normal), JSON.stringify({ state: RUNNING }), 'normal run');
+  const exact = stateOfSize(MAX_STATE_BYTES);
+  assertEqual(Buffer.byteLength(exact), MAX_STATE_BYTES, 'fixture size');
+  const [dirExact] = stateWith(exact);
+  assertEqual(readRunState(dirExact, 'run').state.status, 'running', 'exactly 1 MiB counts');
+});
+
+check('C63 readRunState refuses one byte over the ceiling without reading it', () => {
+  const [dir, file] = stateWith(stateOfSize(MAX_STATE_BYTES + 1));
+  const [result, reads] = countingReads(file, () => readRunState(dir, 'run'));
+  assertEqual(JSON.stringify(result), '{"code":"refused"}', 'over the ceiling');
+  assertEqual(reads, 0, 'reads of the oversized file');
+});
+
+check('C64 readRunState: missing, a folder, a link, a junction run folder, bad JSON - a code, never a throw', () => {
+  const codeOf = (dir, run = 'run') => JSON.stringify(readRunState(dir, run));
+  const [missingDir] = stateWith(undefined);
+  assertEqual(codeOf(missingDir), '{"code":"missing"}', 'no state.json');
+  assertEqual(codeOf(missingDir, 'nope'), '{"code":"missing"}', 'no run folder');
+  const [folderDir, folderFile] = stateWith(undefined);
+  fs.mkdirSync(folderFile);
+  assertEqual(codeOf(folderDir), '{"code":"refused"}', 'a folder in place of the file');
+  const outside = temp('rrs-outside');
+  fs.writeFileSync(path.join(outside, 'state.json'), JSON.stringify(RUNNING));
+  const [linkDir, linkFile] = stateWith(undefined);
+  if (fileLink(path.join(outside, 'state.json'), linkFile)) assertEqual(codeOf(linkDir), '{"code":"refused"}', 'state.json is a link');
+  else process.stdout.write('        (skip: file symlink needs a privilege this Windows session lacks)\n');
+  const junctionDir = temp('rrs-junction');
+  junction(outside, path.join(junctionDir, 'run'));
+  assertEqual(codeOf(junctionDir), '{"code":"refused"}', 'run folder is a junction');
+  for (const [label, text] of [['invalid JSON', '{ not json'], ['null', 'null'], ['array', '[]'], ['number', '3'], ['empty', '']]) {
+    const [dir] = stateWith(text);
+    assertEqual(codeOf(dir), '{"code":"unreadable"}', label);
+  }
+});
+
+check('C65 readRunState: a state.json gone between the lstat and the read is unreadable, not a throw', () => {
+  const [dir, file] = stateWith(JSON.stringify(RUNNING));
+  const original = fs.readFileSync;
+  fs.readFileSync = function (target, ...rest) {
+    if (path.resolve(String(target)) === path.resolve(file)) throw Object.assign(new Error(`ENOENT ${file}`), { code: 'ENOENT' });
+    return original.call(this, target, ...rest);
+  };
+  let result;
+  try {
+    result = readRunState(dir, 'run');
+  } finally {
+    fs.readFileSync = original;
+  }
+  assertEqual(JSON.stringify(result), '{"code":"unreadable"}', 'vanished file');
+});
+
+check('C66 runningRuns ignores a state.json over the ceiling, a linked one and a junction run folder', () => {
+  const project = withRuns({ ok: RUNNING, huge: stateOfSize(MAX_STATE_BYTES + 1) });
+  const runsDir = path.join(project, '.claude', 'task-flow');
+  const outside = temp('rr-outside');
+  fs.writeFileSync(path.join(outside, 'state.json'), JSON.stringify(RUNNING));
+  junction(outside, path.join(runsDir, 'joined'));
+  fs.mkdirSync(path.join(runsDir, 'linked'));
+  const linked = fileLink(path.join(outside, 'state.json'), path.join(runsDir, 'linked', 'state.json'));
+  if (!linked) process.stdout.write('        (skip part: file symlink needs a privilege this Windows session lacks)\n');
+  assertEqual(runningRuns(project).join(), 'ok', 'only the plain run counts');
+});
+
+// --- writeAtomic keeps the old file's mode (A5) --------------------------------
+//
+// A trust list someone tightened to 0600 must stay 0600 after `trust` rewrites it.
+// POSIX only: on Windows Node's chmod touches just the read-only bit (plan log, "A5:
+// o modo só se copia em POSIX"), so these cases skip there.
+
+const POSIX = process.platform !== 'win32';
+const skipOnWindows = (name) => process.stdout.write(`        (skip ${name}: file modes are POSIX-only; Windows keeps the default)\n`);
+const modeOf = (file) => fs.statSync(file).mode & 0o7777;
+
+check('C67 trust and paperclip trust keep a 0600 list 0600', () => {
+  if (!POSIX) return skipOnWindows('C67');
+  makeProject(valid);
+  fs.chmodSync(trustFile(), 0o600);
+  const { project, docs } = makeProject(valid, { trusted: false });
+  trustDocsDir(project, docs);
+  assert(isTrusted(project, docs), 'fixture: the new pair is not in the list');
+  assertEqual(modeOf(trustFile()), 0o600, 'trust list mode');
+  trustPaperclipUrl(temp('mode-pc'), 'http://127.0.0.1:3110');
+  fs.chmodSync(paperclipTrustFile(), 0o600);
+  trustPaperclipUrl(temp('mode-pc2'), 'http://127.0.0.1:3111');
+  assertEqual(modeOf(paperclipTrustFile()), 0o600, 'paperclip list mode');
+});
+
+check('C68 a link in place of the list, or no old file: the default mode, never the target\'s', () => {
+  if (!POSIX) return skipOnWindows('C68');
+  const defaultMode = 0o666 & ~process.umask();
+  fs.rmSync(trustFile(), { force: true });
+  makeProject(valid);
+  assertEqual(modeOf(trustFile()), defaultMode, 'no old file');
+  const target = path.join(temp('mode-target'), 'target.json');
+  fs.writeFileSync(target, JSON.stringify({ trusted: [] }));
+  fs.chmodSync(target, 0o600);
+  fs.rmSync(trustFile());
+  fs.symlinkSync(target, trustFile());
+  const { project, docs } = makeProject(valid, { trusted: false });
+  trustDocsDir(project, docs);
+  assert(!fs.lstatSync(trustFile()).isSymbolicLink(), 'the link was not replaced');
+  assertEqual(modeOf(trustFile()), defaultMode, 'mode after replacing a link');
+  assertEqual(modeOf(target), 0o600, 'the link target');
+});
+
+check('C69 a failing chmod fails the write: the error rises, the old list byte for byte, no temp file', () => {
+  if (!POSIX) return skipOnWindows('C69');
+  makeProject(valid);
+  const before = fs.readFileSync(trustFile());
+  const { project, docs } = makeProject(valid, { trusted: false });
+  const original = fs.chmodSync;
+  fs.chmodSync = () => { throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); };
+  let error;
+  try {
+    trustDocsDir(project, docs);
+  } catch (e) {
+    error = e;
+  } finally {
+    fs.chmodSync = original;
+  }
+  assert(error && error.code === 'EPERM', `expected EPERM, got ${error && error.code}`);
+  assert(fs.readFileSync(trustFile()).equals(before), 'the trust list changed');
+  noTmp();
+});
+
+// The Windows half of A5: writeAtomic never calls chmod there (Node's chmod only flips the
+// read-only bit, and a read-only temp file could not be cleaned up after a failed rename).
+// C67-C69 skip on Windows, so without this case the platform guard is never exercised on the
+// machines that run the suite: a chmod that throws must not be reached, and a read-only old
+// list fails the rename as before - error rises, old list byte for byte, no temp file left.
+check('C73 Windows: writeAtomic never chmods, and a read-only list fails whole with no temp file', () => {
+  if (POSIX) return process.stdout.write('        (skip C73: the Windows branch; C67-C69 cover POSIX)\n');
+  makeProject(valid);
+  const original = fs.chmodSync;
+  fs.chmodSync = () => { throw Object.assign(new Error('chmod called'), { code: 'ECHMOD' }); };
+  try {
+    const { project, docs } = makeProject(valid, { trusted: false });
+    trustDocsDir(project, docs);
+    assert(isTrusted(project, docs), 'trust failed: chmod was reached on Windows');
+  } finally {
+    fs.chmodSync = original;
+  }
+  noTmp();
+
+  const before = fs.readFileSync(trustFile());
+  fs.chmodSync(trustFile(), 0o444);
+  let error;
+  try {
+    const { project, docs } = makeProject(valid, { trusted: false });
+    try { trustDocsDir(project, docs); } catch (e) { error = e; }
+  } finally {
+    fs.chmodSync(trustFile(), 0o666);
+  }
+  assert(error, 'a write over a read-only list did not fail');
+  assert(fs.readFileSync(trustFile()).equals(before), 'the read-only list changed');
+  noTmp();
+});
+
+// --- readRunState security: hostile run names, no leak, FIFO (T1 audit) -------
+
+check('C70 SECURITY readRunState refuses run names with .., separators or NUL, never reading outside stateDir', () => {
+  const root = temp('rrs-names');
+  const stateDir = path.join(root, 'sd');
+  fs.mkdirSync(path.join(stateDir, 'run'), { recursive: true });
+  // A live-looking state.json one level up and beside: a name that escapes would find it.
+  fs.writeFileSync(path.join(root, 'state.json'), JSON.stringify(RUNNING));
+  fs.mkdirSync(path.join(root, 'other'));
+  fs.writeFileSync(path.join(root, 'other', 'state.json'), JSON.stringify(RUNNING));
+  for (const run of ['..', '.', '', '../other', '..\\other', 'run/..', 'run\\..', path.join(root, 'other'), null, 7]) {
+    const result = readRunState(stateDir, run);
+    assert(!result.state, `run name ${JSON.stringify(run)} gave a state`);
+    if (process.platform !== 'win32' && /\\/.test(String(run)) && !/\//.test(String(run))) continue; // a plain name on POSIX
+    assertEqual(result.code, 'refused', `run name ${JSON.stringify(run)}`);
+  }
+  const nul = readRunState(stateDir, 'run\0x');
+  assert(!nul.state && ['refused', 'unreadable', 'missing'].includes(nul.code), 'NUL in the run name');
+});
+
+check('C71 SECURITY readRunState answers only closed codes: never the file text, a path or an error message', () => {
+  const secret = 'SECRET-c71-token';
+  for (const text of [`{ ${secret}`, `"${secret}"`, `[${JSON.stringify(secret)}]`]) {
+    const [dir] = stateWith(text);
+    const result = readRunState(dir, 'run');
+    const json = JSON.stringify(result);
+    assertEqual(Object.keys(result).join(), 'code', 'only a code');
+    assert(['missing', 'refused', 'unreadable'].includes(result.code), 'closed code');
+    assert(!json.includes(secret) && !json.includes(dir), 'result leaks text or path');
+  }
+  const [bigDir] = stateWith(`{"x":"${secret}${'y'.repeat(MAX_STATE_BYTES)}"}`);
+  assert(!JSON.stringify(readRunState(bigDir, 'run')).includes(secret), 'oversized leaks');
+});
+
+check('C72 SECURITY readRunState refuses a FIFO in place of state.json without blocking (POSIX)', () => {
+  if (!POSIX) return skipOnWindows('C72');
+  const [dir, file] = stateWith(undefined);
+  require('child_process').execFileSync('mkfifo', [file]);
+  assertEqual(JSON.stringify(readRunState(dir, 'run')), '{"code":"refused"}', 'FIFO');
+});
+
 console.log(`\n${passed}/${passed + failures.length} passed`);
 if (failures.length) process.exit(1);

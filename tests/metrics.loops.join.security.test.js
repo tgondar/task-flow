@@ -201,8 +201,20 @@ function doneRun() {
   const res = closeRun({ projectDir: PROJECT, slug: SLUG, env: {} });
   const ms = Date.now() - t0;
   check(`closeRun over 40 x 4 MiB transcripts stays under 6 s (took ${ms} ms)`, ms < 6000 && res.ok === true, JSON.stringify(res));
-  const rows = fs.readFileSync(LOOPS, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
-  check('every loop got a row, each in shape (some may be timeout)', rows.length === 40 && rows.every((r) => validateLoopRow(r).ok && (r.reason === null || r.reason === 'timeout')), String(rows.length));
+  // Changed by run corrigir-achados-low T5 (A2, Q2): this used to expect all 40 rows from the
+  // first close, the ones the deadline cut as `timeout`. A cut loop now gets no row; each later
+  // close (already-closed) measures what is left, inside its own budget, never a key twice.
+  const readRows = () => (fs.existsSync(LOOPS) ? fs.readFileSync(LOOPS, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+  const firstRows = readRows();
+  check('the first close: at most one row per loop, each in shape', firstRows.length <= 40 && firstRows.every((r) => validateLoopRow(r).ok), String(firstRows.length));
+  let slowest = 0;
+  for (let i = 0; i < 20 && readRows().length < 40; i += 1) {
+    const t1 = Date.now();
+    closeRun({ projectDir: PROJECT, slug: SLUG, env: {} });
+    slowest = Math.max(slowest, Date.now() - t1);
+  }
+  const rows = readRows();
+  check(`later closes measure the rest, each under 6 s (slowest ${slowest} ms)`, slowest < 6000 && rows.length === 40 && new Set(rows.map((r) => r.id)).size === 40 && rows.every((r) => validateLoopRow(r).ok && (r.reason === null || r.reason === 'timeout')), String(rows.length));
 }
 
 fs.rmSync(TEST_HOME, { recursive: true, force: true });

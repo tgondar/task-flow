@@ -432,11 +432,109 @@ const byId = (rows, id) => rows.find((row) => row.id === id);
   const retried = closeRun({ projectDir: PROJECT, slug: SLUG, env: {} });
   check('T4: a repeated close appends no loop row twice', retried.code === 'closed' && rowsOf(LOOPS).length === 2 && rowsOf(HISTORY).length === 1);
 
+  // Changed by run corrigir-achados-low T5 (A2, Q2): this used to expect a permanent `timeout`
+  // row for a loop the close's deadline cut. Such a loop now gets no row, and the next close
+  // (already-closed) measures it - nothing is written twice.
   doneRun();
   writeEvents(start('aaa1', 'task-flow:code-reviewer'));
   const spent = closeRun({ projectDir: PROJECT, slug: SLUG, env: {}, budgetMs: -1 });
-  const timed = rowsOf(LOOPS);
-  check('T4: budget exhausted -> loop row with timeout, and the metrics.jsonl line is written anyway', spent.code === 'closed' && rowsOf(HISTORY).length === 1 && timed.length === 1 && timed[0].reason === 'timeout' && timed[0].tokens === null, JSON.stringify({ spent, timed }));
+  check('T5: budget exhausted -> no loop row for the cut loop, and the metrics.jsonl line is written anyway', spent.code === 'closed' && rowsOf(HISTORY).length === 1 && !fs.existsSync(LOOPS), JSON.stringify({ spent, loops: rowsOf(LOOPS) }));
+  const later = closeRun({ projectDir: PROJECT, slug: SLUG, env: {} });
+  const measured = rowsOf(LOOPS);
+  check('T5: the next close, with time: already-closed, and the cut loop measured', later.code === 'already-closed' && measured.length === 1 && measured[0].id === 'aaa1' && measured[0].reason === null && measured[0].tokens !== null, JSON.stringify({ later, measured }));
+  const third = closeRun({ projectDir: PROJECT, slug: SLUG, env: {} });
+  check('T5: a third close writes nothing (no loop row twice, one metrics line)', third.code === 'already-closed' && rowsOf(LOOPS).length === 1 && rowsOf(HISTORY).length === 1, JSON.stringify(third));
+
+  // already-closed with every loop measured: no transcript is opened at all
+  const realOpen = fs.openSync;
+  let transcriptOpens = 0;
+  fs.openSync = function (file, ...rest) { if (String(file).includes(`${path.sep}subagents${path.sep}`)) transcriptOpens += 1; return realOpen.call(this, file, ...rest); };
+  let quiet;
+  try { quiet = closeRun({ projectDir: PROJECT, slug: SLUG, env: {} }); } finally { fs.openSync = realOpen; }
+  check('T5: already-closed with every loop measured reads no transcript', quiet.code === 'already-closed' && transcriptOpens === 0, `${quiet.code} ${transcriptOpens}`);
+
+  // two loops, a deadline that lasts for the first only: the clock jumps when the first
+  // transcript is closed (fs.closeSync), so the cut is deterministic, not a race
+  doneRun();
+  writeEvents(start('aaa1', 'task-flow:code-reviewer'), start('bbb2', 'general-purpose'));
+  const realClose = fs.closeSync;
+  const realNow = Date.now;
+  const transcriptFdNames = new Map();
+  let armed = false; // collect reads the same transcripts for the run's tokens: arm after it
+  let jumped = false;
+  fs.closeSync = function (fd) { const r = realClose.call(this, fd); if (armed && !jumped && transcriptFdNames.get(fd) === 'agent-aaa1.jsonl') { jumped = true; Date.now = () => realNow() + 60 * 60 * 1000; } return r; };
+  fs.openSync = function (file, ...rest) { const fd = realOpen.call(this, file, ...rest); transcriptFdNames.set(fd, path.basename(String(file))); return fd; };
+  let half;
+  try { half = closeRun({ projectDir: PROJECT, slug: SLUG, env: {}, steps: { baseline: (h, c) => { armed = true; return metrics.baseline(h, c); } } }); } finally { fs.closeSync = realClose; fs.openSync = realOpen; Date.now = realNow; }
+  const halfRows = rowsOf(LOOPS);
+  check('T5: deadline for the first loop only -> one row (the first), no timeout row for the second', jumped && half.code === 'closed' && halfRows.length === 1 && halfRows[0].id === 'aaa1' && halfRows[0].reason === null, JSON.stringify({ jumped, half, halfRows }));
+  const rest = closeRun({ projectDir: PROJECT, slug: SLUG, env: {} });
+  const restRows = rowsOf(LOOPS);
+  check('T5: the next close adds the second loop, the first not again', rest.code === 'already-closed' && restRows.length === 2 && restRows[1].id === 'bbb2' && restRows[1].reason === null && restRows.filter((r) => r.id === 'aaa1').length === 1, JSON.stringify(restRows.map((r) => [r.id, r.reason])));
+
+  // without dropCut (the summary's in-memory join) a spent deadline still shows timeout
+  const shown = join([start('aaa1', 'task-flow:code-reviewer')], { deadline: Date.now() - 1 });
+  check('T5: joinLoops without dropCut and the deadline spent -> timeout row (summary unchanged)', shown.length === 1 && shown[0].reason === 'timeout');
+  const dropped = join([start('aaa1', 'task-flow:code-reviewer')], { deadline: Date.now() - 1, dropCut: true });
+  check('T5: joinLoops with dropCut and the deadline spent -> no row', Array.isArray(dropped) && dropped.length === 0, JSON.stringify(dropped));
+
+  // a loops.jsonl that cannot be read: recordLoops neither joins nor writes
+  doneRun();
+  writeEvents(start('aaa1', 'task-flow:code-reviewer'));
+  fs.mkdirSync(LOOPS);
+  let opensUnreadable = 0;
+  let counting = false; // collect reads the transcripts for the run's tokens: count the loop step only
+  fs.openSync = function (file, ...rest) { if (counting && String(file).includes(`${path.sep}subagents${path.sep}`)) opensUnreadable += 1; return realOpen.call(this, file, ...rest); };
+  let blocked;
+  try { blocked = closeRun({ projectDir: PROJECT, slug: SLUG, env: {}, steps: { baseline: (h, c) => { counting = true; return metrics.baseline(h, c); } } }); } finally { fs.openSync = realOpen; }
+  check('T5: loops.jsonl unreadable -> the close goes on, no transcript read, nothing written there', blocked.code === 'closed' && opensUnreadable === 0 && fs.statSync(LOOPS).isDirectory() && fs.readdirSync(LOOPS).length === 0, `${blocked.code} ${opensUnreadable}`);
+  fs.rmSync(LOOPS, { recursive: true, force: true });
+
+  // a `timeout` with the deadline unspent is a fixed ceiling, not a cut: its row is written as before.
+  // "Deadline unspent" must hold whatever the machine's load: closeRun's 5 s budget runs on
+  // Date.now, and under parallel test load the 200 001-line read below can pass it, which turns
+  // the ceiling into a cut (no row, correctly) and fails the premise. So the clock stands still for
+  // these two closes - a lock is never held here, so nothing waits on the frozen clock.
+  const frozen = (fn) => { const at = realNow(); Date.now = () => at; try { return fn(); } finally { Date.now = realNow; } };
+  doneRun();
+  writeEvents(start('aaa1', 'task-flow:code-reviewer'));
+  const many = transcriptFile('aaa1').replace('sess1', 'sess9');
+  for (let i = 0; i <= metrics.CONSTANTS.MAX_TRANSCRIPT_FILES; i += 1) put(many.replace('aaa1', `pad${i}`), '\n');
+  const ceilinged = frozen(() => closeRun({ projectDir: PROJECT, slug: SLUG, env: {} }));
+  const ceilRows = rowsOf(LOOPS);
+  check('T5: a listing past MAX_TRANSCRIPT_FILES with time left -> the timeout row is written (fixed ceiling)', ceilinged.code === 'closed' && ceilRows.length === 1 && ceilRows[0].reason === 'timeout', JSON.stringify(ceilRows));
+  fs.rmSync(path.dirname(path.dirname(many)), { recursive: true, force: true });
+
+  doneRun();
+  writeEvents(start('fff6', 'general-purpose'));
+  const req = (i) => `{"type":"assistant","requestId":"r${i}","message":{"usage":{"input_tokens":1,"output_tokens":1}}}`;
+  put(transcriptFile('fff6'), `${Array.from({ length: 200001 }, (_, i) => req(i)).join('\n')}\n`);
+  const overflowed = frozen(() => closeRun({ projectDir: PROJECT, slug: SLUG, env: {} }));
+  const overRows = rowsOf(LOOPS);
+  check('T5: a transcript past the request ceiling with time left -> the timeout row is written', overflowed.code === 'closed' && overRows.length === 1 && overRows[0].id === 'fff6' && overRows[0].reason === 'timeout', JSON.stringify(overRows));
+  fs.rmSync(transcriptFile('fff6'), { force: true });
+
+  // unmeasuredLoops: the run's distinct started agents with no row, for the page (plan T7)
+  const { unmeasuredLoops } = metrics;
+  check('T5: unmeasuredLoops exported', typeof unmeasuredLoops === 'function');
+  if (typeof unmeasuredLoops === 'function') {
+    doneRun();
+    writeEvents(start('aaa1', 'task-flow:code-reviewer'), start('bbb2', 'general-purpose'), start('aaa1', 'general-purpose'), start('old9', 'general-purpose', { at: '2025-12-31T23:00:00.000Z' }));
+    const st = { startedAt: '2026-01-01T09:00:00Z' };
+    check('T5: unmeasuredLoops: no rows -> N distinct starts inside the run window', unmeasuredLoops(PROJECT, STATE, SLUG, st, []) === 2, String(unmeasuredLoops(PROJECT, STATE, SLUG, st, [])));
+    const oneRow = [{ ...TF_ROW, id: 'aaa1', run: SLUG }];
+    check('T5: unmeasuredLoops: a row for one -> 1', unmeasuredLoops(PROJECT, STATE, SLUG, st, oneRow) === 1);
+    check('T5: unmeasuredLoops: a row of another run or source does not count as measured', unmeasuredLoops(PROJECT, STATE, SLUG, st, [{ ...TF_ROW, id: 'aaa1', run: 'other-run' }, { ...PC_ROW, id: 'bbb2', run: SLUG }]) === 2);
+    check('T5: unmeasuredLoops: without a startedAt every start counts', unmeasuredLoops(PROJECT, STATE, SLUG, {}, []) === 3);
+    closeRun({ projectDir: PROJECT, slug: SLUG, env: {} });
+    check('T5: unmeasuredLoops: 0 once everything is measured', unmeasuredLoops(PROJECT, STATE, SLUG, st, metrics.readLoops(PROJECT, STATE).rows) === 0);
+    check('T5: unmeasuredLoops: a bad slug, a bad stateDir or no arguments -> 0, never a throw', [[PROJECT, STATE, '../x', st, []], [PROJECT, 42, SLUG, st, []], []].every((args) => unmeasuredLoops(...args) === 0));
+    check('T5: unmeasuredLoops: rows not an array count as no rows', unmeasuredLoops(PROJECT, STATE, SLUG, st, 'x') === 2);
+    // T6 (A6): the same window as the rows - a start after the run's end does not count either
+    writeEvents(start('aaa1', 'general-purpose'), start('late1', 'general-purpose', { at: '2026-01-01T14:00:00.000Z' }), start('fut1', 'general-purpose', { at: new Date(Date.now() + 3600000).toISOString() }));
+    check('T6: unmeasuredLoops: done run, a start after phaseChangedAt is out of the window', unmeasuredLoops(PROJECT, STATE, SLUG, { ...st, phase: 'done', phaseChangedAt: '2026-01-01T13:00:00Z' }, []) === 1);
+    check('T6: unmeasuredLoops: open run, a start in the future is out, one before now is in', unmeasuredLoops(PROJECT, STATE, SLUG, { ...st, phase: 'build' }, []) === 2);
+  }
 
   doneRun();
   writeEvents(start('aaa1', 'task-flow:code-reviewer'));
@@ -750,6 +848,116 @@ const byId = (rows, id) => rows.find((row) => row.id === id);
     const bad = cli(args);
     check(`T9: ${name}: exit 2 with the usage, nothing on stdout`, bad.status === 2 && /^usage: metrics\.js close/.test(bad.stderr) && bad.stderr.includes('metrics.js summary --slug') && bad.stdout === '', JSON.stringify(bad));
   }
+}
+
+// --- corrigir-achados-low T4: the cap counts the line, the lock beside a capped file (A13, A9) -----
+// appendLine refuses (`full`) a line that would take a capped file past its cap - not only a file
+// that is already past it - and takes `<file>.lock` (O_EXCL, a random token inside) around its
+// fstat -> cap -> write, so concurrent writers cannot all pass the check at once. The concurrent
+// case itself is in metrics.io.security.test.js; these are the single-process rules.
+{
+  const CAP = metrics.CONSTANTS.LOOP_EVENTS_MAX_FILE_BYTES;
+  const LOCK = `${EVENTS}.lock`;
+  const runDir = path.dirname(EVENTS);
+  const leftovers = () => fs.readdirSync(runDir).filter((n) => n.includes('.lock'));
+  // the exact bytes one start event takes, measured on an empty file
+  setup();
+  append();
+  const lineBytes = fs.statSync(EVENTS).size;
+  const padTo = (size) => { setup(); put(EVENTS, `${'x'.repeat(size - 1)}\n`); };
+
+  setup();
+  const plain = append();
+  check('T4: a plain write succeeds and leaves no lock behind', plain.ok && lines().length === 1 && leftovers().length === 0, JSON.stringify({ plain, left: leftovers() }));
+
+  padTo(CAP - lineBytes);
+  const exact = append();
+  check('T4: a line that ends exactly at the cap is written', exact.ok && fs.statSync(EVENTS).size === CAP, JSON.stringify(exact));
+
+  padTo(CAP - lineBytes + 1);
+  const over = append();
+  check('T4: a line that would pass the cap by one byte: full, nothing written', over.ok === false && over.code === 'full' && fs.statSync(EVENTS).size === CAP - lineBytes + 1, JSON.stringify(over));
+
+  // the cap counts the newline written in front of a crash-cut fragment too (plan T4.1, "prefixo
+  // de \n incluído"): a file with no trailing newline and exactly room for the line alone is full,
+  // and one byte more room takes the line, the fragment closed first, the file ending at the cap
+  const fragmentOf = (size) => { setup(); put(EVENTS, 'x'.repeat(size)); };
+  fragmentOf(CAP - lineBytes);
+  const noRoomForPrefix = append();
+  check('T4: a fragment with room for the line but not its newline prefix: full, nothing written', noRoomForPrefix.ok === false && noRoomForPrefix.code === 'full' && fs.statSync(EVENTS).size === CAP - lineBytes, JSON.stringify(noRoomForPrefix));
+  fragmentOf(CAP - lineBytes - 1);
+  const withPrefix = append();
+  const tail = fs.readFileSync(EVENTS, 'utf8').slice(-(lineBytes + 2));
+  check('T4: a fragment with room for prefix and line: written, ending exactly at the cap, never glued', withPrefix.ok && fs.statSync(EVENTS).size === CAP && tail.startsWith('x\n') && lines().length === 2 && lines()[1].startsWith('{'),JSON.stringify({ withPrefix, size: fs.statSync(EVENTS).size }));
+
+  // a lock someone else holds right now: busy within the wait, nothing written, the lock kept
+  setup();
+  put(LOCK, 'someone-else');
+  const t0 = Date.now();
+  const busy = append();
+  const waited = Date.now() - t0;
+  check('T4: a fresh lock of another writer: busy, nothing written, lock kept', busy.ok === false && busy.code === 'busy' && !fs.existsSync(EVENTS) && fs.readFileSync(LOCK, 'utf8') === 'someone-else', JSON.stringify(busy));
+  check('T4: busy comes after about the wait, not before 200 ms nor after 2 s', waited >= 200 && waited < 2000, String(waited));
+
+  // an abandoned lock (a writer that died): taken away, the write goes through, nothing left over
+  setup();
+  put(LOCK, 'dead-writer');
+  const old = new Date(Date.now() - 60 * 1000);
+  fs.utimesSync(LOCK, old, old);
+  const stale = append();
+  check('T4: a lock older than the stale age does not block the write', stale.ok && lines().length === 1 && leftovers().length === 0, JSON.stringify({ stale, left: leftovers() }));
+
+  // a lock that is a folder is never removed or written through
+  setup();
+  fs.mkdirSync(LOCK);
+  const dir = append();
+  check('T4: a folder in place of the lock: busy, folder kept, nothing written', dir.ok === false && dir.code === 'busy' && fs.statSync(LOCK).isDirectory() && !fs.existsSync(EVENTS), JSON.stringify(dir));
+
+  // the lock's token changed while it was held (someone stole it): the other's lock is not removed
+  setup();
+  const realWrite = fs.writeSync;
+  fs.writeSync = function patched(fd, data, ...rest) {
+    if (typeof data === 'string' && data.includes('"kind":"start"')) fs.writeFileSync(LOCK, 'thief-token');
+    return realWrite.call(fs, fd, data, ...rest);
+  };
+  let stolen;
+  try { stolen = append(); } finally { fs.writeSync = realWrite; }
+  check('T4: a lock whose token is not ours at release is not removed', stolen.ok && fs.existsSync(LOCK) && fs.readFileSync(LOCK, 'utf8') === 'thief-token', JSON.stringify(stolen));
+
+  setup();
+  append(PAYLOAD, { TASK_FLOW_METRICS: 'off' });
+  check('T4: TASK_FLOW_METRICS=off: no lock and no file created', !fs.existsSync(EVENTS) && leftovers().length === 0);
+
+  // metrics.jsonl has no cap and takes no lock: a lock planted beside it changes nothing
+  setup();
+  const HISTORY = path.join(STATE, 'metrics.jsonl');
+  put(`${HISTORY}.lock`, 'someone-else');
+  const ROW = {
+    v: 1, run: 'a-run', created: '2026-09-29', closedAt: '2026-09-30T14:02:11Z', outcome: 'done', mode: 'attended',
+    primaryModel: 'claude-opus-5-5', models: ['claude-opus-5-5'], sizePoints: 5,
+    tasks: { total: 9, done: 9, skipped: 0, pending: 0, retries: 1, firstTime: 8 },
+    tests: { greenFirstRun: true }, review: { critical: 0, required: 2, optional: 3, nit: 1 }, hardenFindings: 0,
+    questions: { total: 4, open: 0, explained: 1, maxRound: 2 },
+    code: { added: 8, removed: 4, files: 1, testAdded: 4, codeAdded: 4 },
+    tokens: { input: 1, cacheCreate: 2, cacheRead: 3, output: 4, cacheHitRate: 0.94, byPhase: { build: { in: 1, out: 2 } } },
+    tokensNull: null, agent: { requests: 1, toolCalls: 2, toolErrors: 0, contextPeak: 5 },
+  };
+  const t1 = Date.now();
+  const row = metrics.appendRow(PROJECT, STATE, ROW);
+  check('T4: metrics.jsonl (appendRow) takes no lock: written at once beside a planted lock', row.ok && Date.now() - t1 < 200 && fs.readFileSync(`${HISTORY}.lock`, 'utf8') === 'someone-else', JSON.stringify(row));
+
+  // FR-009: loops.jsonl is capped at its read window (4 MiB), counting the whole batch
+  const LOOPS = path.join(STATE, 'loops.jsonl');
+  const LOOPS_CAP = 4 * 1024 * 1024;
+  // room for one row (plus 10 bytes) but not for two
+  const rowBytes = Buffer.byteLength(`${JSON.stringify(validateLoopRow({ ...TF_ROW, id: 'cap1' }).row)}\n`);
+  setup();
+  put(LOOPS, `${'x'.repeat(LOOPS_CAP - rowBytes - 10 - 1)}\n`);
+  const before = fs.readFileSync(LOOPS);
+  const big = appendLoopRows(PROJECT, STATE, [{ ...TF_ROW, id: 'cap1' }, { ...TF_ROW, id: 'cap2' }]);
+  check('T4: a loops.jsonl batch that would pass 4 MiB: full, the file byte for byte the same', big.ok === false && big.code === 'full' && big.written === 0 && fs.readFileSync(LOOPS).equals(before), JSON.stringify(big));
+  const one = appendLoopRows(PROJECT, STATE, [{ ...TF_ROW, id: 'cap3' }]);
+  check('T4: one row that fits under the cap is still appended', one.ok && one.written === 1 && fs.statSync(LOOPS).size === LOOPS_CAP - 10, JSON.stringify(one));
 }
 
 // --- tests phase: start events written by parallel subagents (spec «loops em paralelo») -----------

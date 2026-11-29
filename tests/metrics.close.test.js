@@ -193,6 +193,54 @@ async function main() {
   check('CLI with an unwritable history: exit 0 like without the feature', res.status === 0 && /^metrics: unsafe-path my-run\r?\n$/.test(res.stderr), `${res.status} ${JSON.stringify(res.stderr)}`);
   fs.rmSync(HISTORY, { recursive: true, force: true });
 
+  // A2/Q2 (run corrigir-achados-low T5): a loop the close's deadline cut gets no row; the
+  // `close --slug` CLI that follows, with time, measures it and still answers already-closed;
+  // a third one writes nothing.
+  {
+    writeRun(state());
+    const LOOPS = path.join(STATE, 'loops.jsonl');
+    const sub = path.join(TEST_HOME, '.claude', 'projects', PROJECT.replace(/[^A-Za-z0-9]/g, '-'), 's1', 'subagents');
+    put(path.join(STATE, SLUG, 'loop-events.jsonl'), `${JSON.stringify({ v: 1, kind: 'start', agent: 'cut1', type: 'general-purpose', phase: 'build', task: 'T1', at: '2026-09-29T10:00:00.000Z' })}\n`);
+    put(path.join(sub, 'agent-cut1.jsonl'), `${JSON.stringify({ type: 'assistant', timestamp: '2026-09-29T10:00:05Z', requestId: 'req_1', message: { model: 'claude-opus-5-5', usage: { input_tokens: 3, output_tokens: 4 } } })}\n`);
+    const loopRows = () => (fs.existsSync(LOOPS) ? fs.readFileSync(LOOPS, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+    const cut = close({ budgetMs: -1 });
+    check('A2: a close out of time: closed, no loop row written', cut.code === 'closed' && lines().length === 1 && loopRows().length === 0, JSON.stringify({ cut, rows: loopRows() }));
+    res = cli(['close', '--slug', SLUG, '--project-dir', PROJECT], { HOME: TEST_HOME, USERPROFILE: TEST_HOME });
+    const after = loopRows();
+    check('A2: CLI close afterwards: already-closed, and the loop measured', res.status === 0 && /^metrics: already-closed my-run\r?\n$/.test(res.stdout) && after.length === 1 && after[0].id === 'cut1' && after[0].reason === null && after[0].tokens && after[0].tokens.output === 4, `${res.stdout} ${JSON.stringify(after)}`);
+    const bytes = fs.readFileSync(LOOPS, 'utf8');
+    res = cli(['close', '--slug', SLUG, '--project-dir', PROJECT], { HOME: TEST_HOME, USERPROFILE: TEST_HOME });
+    check('A2: a third CLI close writes nothing (no row twice, one metrics line)', res.status === 0 && /already-closed/.test(res.stdout) && fs.readFileSync(LOOPS, 'utf8') === bytes && lines().length === 1);
+    fs.rmSync(path.join(TEST_HOME, '.claude'), { recursive: true, force: true });
+    fs.rmSync(HISTORY, { force: true });
+  }
+
+  // The SECOND already-closed (harden): a racing close appended this run's line while this one
+  // collected. The re-read before the append sees it: no second line, and the loop step still runs
+  // (a loop the racer's deadline cut is measured here), exactly as on the first branch.
+  {
+    writeRun(state());
+    const key = { run: SLUG, created: '2026-09-29' };
+    let reads = 0;
+    const calls = { loops: 0, appendRow: 0 };
+    const r = close({
+      steps: {
+        readHistory: () => (reads++ === 0 ? { rows: [], ignored: 0, code: null } : { rows: [key], ignored: 0, code: null }),
+        loops: () => { calls.loops += 1; return { ok: true, code: null, written: 0, invalid: 0, orphans: 0 }; },
+        appendRow: () => { calls.appendRow += 1; return { ok: true }; },
+      },
+    });
+    check('race re-read: already-closed, ok', r.ok === true && r.code === 'already-closed', JSON.stringify(r));
+    check('race re-read: history read twice, loop step run once, no row appended', reads === 2 && calls.loops === 1 && calls.appendRow === 0 && lines().length === 0, JSON.stringify({ reads, calls }));
+    const thrown = close({
+      steps: {
+        readHistory: (() => { let n = 0; return () => (n++ === 0 ? { rows: [], ignored: 0, code: null } : { rows: [key], ignored: 0, code: null }); })(),
+        loops: () => { throw new Error(`IGNORE ${TEST_HOME}`); },
+      },
+    });
+    check('race re-read: a loop step that throws still answers already-closed, nothing quoted', thrown.ok === true && thrown.code === 'already-closed' && !JSON.stringify(thrown).includes(TEST_HOME) && lines().length === 0, JSON.stringify(thrown));
+  }
+
   const usage = [
     ['no command', []],
     ['unknown command', ['frobnicate']],

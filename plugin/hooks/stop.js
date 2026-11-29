@@ -25,7 +25,14 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { hasRunningRun, loadConfig, stateDirOf } = require('../scripts/config.js');
+const {
+  crossesLink,
+  hasRunningRun,
+  isNetworkOrDevicePath,
+  loadConfig,
+  readRunState,
+  stateDirOf,
+} = require('../scripts/config.js');
 
 const LET_IT_STOP = 0;
 const KEEP_GOING = 2;
@@ -86,8 +93,10 @@ let stateDir;
 try {
   stateDir = stateDirOf(projectDir);
 } catch (error) {
-  // Fail open, like everything else in this hook.
-  letItStop(`the task-flow configuration is not usable (${error.message}); this turn is not part of a run.`);
+  // Fail open, like everything else in this hook. A fixed text: the message quotes
+  // .claude/task-flow.json (a stateDir value, a JSON parse snippet) - repository data
+  // a cloned repository writes. `config.js check` names the problem to the person.
+  letItStop('the task-flow configuration is not usable (see config.js check); this turn is not part of a run.');
 }
 if (stateDir === null) letItStop();
 
@@ -104,29 +113,53 @@ const shownCursor = (value) =>
   typeof value === 'string' && /^T\d+[a-z]?$/i.test(value) ? value : 'no cursor';
 
 /** Where the loop guards live: the person's own folder, never a shared temp
- *  directory another user could plant a link in. */
+ *  directory another user could plant a link in.
+ *
+ *  The folder itself must be a plain folder, checked by lstat before and after it
+ *  is created. A junction or symlink in its place (dangling or not) would make the
+ *  hook write its guards wherever the link points; a file in its place is no
+ *  folder at all. Either way no guard is written, and the callers already let the
+ *  turn end when a guard cannot be read or written - a hook that cannot count its
+ *  pushes must not push. Only task-flow-guards is checked, not ~/.claude: a person
+ *  may well keep their whole ~/.claude behind a link on purpose.
+ *
+ *  Every error leaves as one Error with a fixed text. A caller prints the message
+ *  of what it catches, and an fs error quotes the path - the person's home folder,
+ *  on the stderr the model reads when the turn is pushed. */
+const GUARDS_REFUSED = 'the loop guards folder is not a plain folder';
+const isPlainFolder = (stats) => stats.isDirectory() && !stats.isSymbolicLink();
 const guardFile = (kind, sessionKey) => {
   const dir = path.join(os.homedir(), '.claude', 'task-flow-guards');
-  fs.mkdirSync(dir, { recursive: true });
+  try {
+    try {
+      fs.lstatSync(dir);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    if (!isPlainFolder(fs.lstatSync(dir))) throw new Error(GUARDS_REFUSED);
+  } catch {
+    throw new Error(GUARDS_REFUSED);
+  }
   return path.join(dir, `${kind}-${sessionKey}.json`);
 };
 
 /** Every run the pipeline currently knows about, each tagged with its folder
- *  name as `$dir`. Any failure here means "no runs". */
+ *  name as `$dir`. Any failure here means "no runs".
+ *
+ *  Each state.json goes through config.js readRunState, the one reader the hooks
+ *  and the renderer share: a file over MAX_STATE_BYTES, a link or junction on the
+ *  way to it, or anything that is not a plain file is not a run, and is not read -
+ *  this hook runs on every turn, and a cloned repository chooses what sits there.
+ *  Any code but a state (missing, refused, unreadable) skips that run only: one bad
+ *  state.json must not hide the others, and must not block. The code is never
+ *  printed, nor anything of the file. */
 function readRuns() {
   const runs = [];
   for (const task of fs.readdirSync(stateDir)) {
     if (!SAFE_SEGMENT.test(task)) continue; // the renderer skips it too
-    const statePath = path.join(stateDir, task, 'state.json');
-    if (!fs.existsSync(statePath)) continue;
-    try {
-      const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-      if (!state || typeof state !== 'object' || Array.isArray(state)) continue;
-      runs.push({ ...state, $dir: task });
-    } catch (error) {
-      // One corrupt state.json must not hide the others, and must not block.
-      continue;
-    }
+    const { state } = readRunState(stateDir, task);
+    if (state) runs.push({ ...state, $dir: task });
   }
   return runs;
 }
@@ -152,7 +185,9 @@ try {
 try {
   require(path.join(__dirname, '..', 'scripts', 'render-run.js')).renderAll({ projectDir });
 } catch (error) {
-  process.stderr.write(`STOP-HOOK: the run view was not refreshed (${error.message}); carrying on.\n`);
+  // A fixed text, like the task-list block: this line is still on stderr when the turn
+  // is pushed below, and an error's message can quote a path under the home folder.
+  process.stderr.write('STOP-HOOK: the run view was not refreshed; carrying on.\n');
 }
 
 // --- the task list must follow every phase change -------------------------
@@ -213,7 +248,9 @@ try {
   }
 } catch (error) {
   // Fail open, like everything else in this hook.
-  process.stderr.write(`STOP-HOOK: the task list was not checked (${error.message}); carrying on.\n`);
+  // A fixed text, like the loops block: an fs error's message quotes the guard
+  // path - the home folder - on the stderr the model reads.
+  process.stderr.write('STOP-HOOK: the task list was not checked; carrying on.\n');
 }
 
 // A run is live when the skill said so. "running" is written when a run starts
@@ -285,7 +322,7 @@ try {
 //
 // What reaches the model: the run's folder, a count, ids in the closed shape of an
 // agent id (the reader drops every other line) and a command naming this plugin's
-// own metrics.js. No other text of state.json or of the events file, and no error
+// own metrics.js and, when it passes the check below, the project folder. No other text of state.json or of the events file, and no error
 // message - stderr is read by the model whenever this turn is pushed, and an error
 // message can carry a path or a quoted value.
 //
@@ -295,16 +332,86 @@ try {
 //
 // Off with TASK_FLOW_METRICS=off: loop-result then records nothing, so asking for
 // it would be two pushes that cannot succeed.
+//
+// Only this session's subagents are asked for (A7). The events file is repository
+// data: a cloned repository can commit one full of ids, and the orchestrator would
+// be pushed to record loops it never ran. Claude Code keeps each subagent's
+// transcript at `<transcript_path minus .jsonl>/subagents/agent-<id>.jsonl`
+// (measured 2026-11-28), so an id counts only when that file exists there as a plain
+// file, by lstat, with no link on the way from the session folder. A subagent
+// launched by another subagent lands in the same folder, so it is still asked for.
+// The transcript_path is payload data too: an own string, absolute, ending in
+// .jsonl, at most 1024 characters, no control characters, never a network or device
+// path (stat-ing one makes Windows contact the host). Without one that passes, no id
+// counts and nothing is asked. At most LOOPS_CHECKED ids are looked at per turn,
+// so a huge events file costs a bounded number of lstat calls: past the cap the ask
+// is smaller, never bigger.
+//
+// The command carries --project-dir (A1): the run this hook found may live under
+// payload.cwd (a worktree) while CLAUDE_PROJECT_DIR, which loop-result falls back
+// to, still names the original checkout - the result would land in the wrong
+// project, or nowhere. The model reads the command as text to run, and payload.cwd
+// is payload data: a path that is not absolute, or holds a control, bidi or format
+// character, a quote, a backtick or a dollar sign, gets no flag at all, and nothing
+// of it is printed. (questions.js's CONTROL lets \t, \n and \r through, so this
+// regex is its own.)
 const LOOPS_MAX_PUSHES = 2;
 const LOOPS_SHOWN = 10;
+const LOOPS_CHECKED = 200;
+const TRANSCRIPT_MAX_CHARS = 1024;
+const CONTROL_CHARS = /[\u0000-\u001F\u007F-\u009F]/;
+// \p{Cf} is every format character (bidi marks, zero-width space/joiners, BOM, soft
+// hyphen), \p{Cc} every control; U+2028/2029 break a line as \n does.
+const UNSAFE_IN_COMMAND = /[\p{Cc}\p{Cf}\u2028\u2029"`$]/u;
+
+/** The session folder (transcript_path minus .jsonl), or null when the payload's
+ *  transcript_path is not one this hook will look beside. */
+function sessionFolder() {
+  if (!payload || typeof payload !== 'object' || !Object.prototype.hasOwnProperty.call(payload, 'transcript_path')) return null;
+  const transcript = payload.transcript_path;
+  if (
+    typeof transcript !== 'string' ||
+    transcript.length > TRANSCRIPT_MAX_CHARS ||
+    !transcript.endsWith('.jsonl') ||
+    CONTROL_CHARS.test(transcript) ||
+    isNetworkOrDevicePath(transcript) ||
+    !path.isAbsolute(transcript)
+  ) {
+    return null;
+  }
+  return transcript.slice(0, -'.jsonl'.length);
+}
+
+/** The ids, of the first LOOPS_CHECKED, whose transcript sits in this session's
+ *  subagents folder as a plain file. The folder is checked for a link once;
+ *  each file then costs one lstat, and a link in its place is not a file. */
+function withSessionTranscript(ids) {
+  const session = sessionFolder();
+  if (session === null) return [];
+  const subagents = path.join(session, 'subagents');
+  if (crossesLink(session, subagents)) return [];
+  return ids.slice(0, LOOPS_CHECKED).filter((id) => {
+    try {
+      return fs.lstatSync(path.join(subagents, `agent-${id}.jsonl`)).isFile();
+    } catch (error) {
+      return false;
+    }
+  });
+}
+
+/** ` --project-dir "<dir>"`, or nothing when the folder is not safe to print. */
+const projectDirFlag = (dir) =>
+  typeof dir === 'string' && path.isAbsolute(dir) && !UNSAFE_IN_COMMAND.test(dir)
+    ? ` --project-dir "${dir.replace(/\\/g, '/')}"`
+    : '';
 if (live && String(process.env.TASK_FLOW_METRICS || '').toLowerCase() !== 'off') {
   try {
     const metricsPath = path.join(__dirname, '..', 'scripts', 'metrics.js');
     const owed = require(metricsPath).loopsWithoutResult(projectDir, stateDir, live.$dir, live);
     // the reader only hands back agent ids; checked again here, where the text leaves
-    const ids = Array.isArray(owed)
-      ? owed.filter((id) => typeof id === 'string' && AGENT_ID.test(id) && !runningBackground.has(id))
-      : [];
+    const ids = withSessionTranscript(
+      Array.isArray(owed) ? owed.filter((id) => typeof id === 'string' && AGENT_ID.test(id) && !runningBackground.has(id)) : []
+    );
     if (ids.length > 0) {
       const sessionKey = String(payload.session_id || 'nosession').replace(/[^A-Za-z0-9_-]/g, '');
       const guardPath = guardFile('loops', sessionKey);
@@ -327,7 +434,7 @@ if (live && String(process.env.TASK_FLOW_METRICS || '').toLowerCase() !== 'off')
         const more = ids.length > LOOPS_SHOWN ? ` (the first ${LOOPS_SHOWN} of ${ids.length})` : '';
         keepGoing(
           `run "${live.$dir}" has ${ids.length} subagent ${ids.length === 1 ? 'loop' : 'loops'} with no recorded result: ${shown}${more}.`,
-          `Record each one now: node "${metricsPath.replace(/\\/g, '/')}" loop-result --slug ${live.$dir} ` +
+          `Record each one now: node "${metricsPath.replace(/\\/g, '/')}" loop-result --slug ${live.$dir}${projectDirFlag(projectDir)} ` +
             '--agent <id> --outcome ok|retry|failed|unknown, adding --tests, --critical, --required, --round, ' +
             '--phase and --task when known. Record an id you do not recognise with --outcome unknown. Then carry on.'
         );

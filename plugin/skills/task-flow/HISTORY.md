@@ -761,6 +761,98 @@ meant for a run that stopped working was spent on one that was waiting.
   `tests/metrics.docs.test.js`, which fail when the §5 and §1b sentences or this
   section go.
 
+## The Low findings: accepted limits, and the §4c rule (2026-11-28)
+
+Runs #5, #6 and #7 left 13 Lows, each written only in the `_log.md` of the plan
+whose harden found it. None reached the backlog: no rule sent a Low anywhere else,
+so a Low was found again only by whoever reread an old log. Run
+`corrigir-achados-low` confirmed all 13 in the code, fixed ten (A1-A9, A13) and
+recorded the other three here, where whoever touches the code finds them.
+
+**Accepted limits.** Each stays as it is, for the reason given:
+
+- **A10 · `backfill` also measures sessions that are not task-flow ones, and mixes
+  two projects with the same slug.** By design (RF-050): `backfill` is a manual
+  command for subagent transcripts that have no row yet, and it reads every one in
+  the project's transcript folder, task-flow or not; two projects whose paths
+  encode to the same transcript folder under `~/.claude/projects` (`C:\a-b` and
+  `C:\a\b` both become `C--a-b`) can land in each other's rows. Filtering by `cwd` was weighed and not
+  done. Kept and documented, decided by Telmo.
+- **A11 · The paperclip token goes in clear when the confirmed origin is
+  `http://`.** The user confirms `paperclip.url`, and an `http://` one is their own
+  choice about their own server; `metrics.js paperclip` and `send-to-paperclip.js`
+  send `PAPERCLIP_TOKEN` to that trusted origin only. That is the existing trust
+  model; refusing `http://` was weighed and not done. Kept and documented, decided
+  by Telmo.
+- **A12 · The hook timeouts** (Stop 15 s, SubagentStart 5 s, in
+  `plugin/hooks/hooks.json`). Information, nothing to fix: both hooks are written to
+  fail open, so neither one is a gate a timeout could close.
+
+**A Low left unfixed goes to the `tasksFile` (§4c).** Because the 13 Lows piled up
+in logs, §4c now has the harden close write one `tasksFile` entry per Low it leaves
+unfixed, with the link to the `_log.md` that records it, in the status "to do" of
+the project's language — not `IN PROGRESS`, because nobody is doing it. Only the
+security-harden Lows: the review's optional findings and nits keep §4d's
+`backlogFile` ("Lows only", decided by Telmo). `tests/skill-rules.docs.test.js`
+fails when the rule leaves §4c.
+
+**Why each behaviour changed.** A clone chooses everything under `stateDir`, so:
+
+- **One capped `state.json` reader, no link (A4).** `config.js` `readRunState` is
+  the only reader for `runningRuns`, the Stop hook's `readRuns` and the renderer
+  (pages and feed): a plain file by `lstat`, no link between `stateDir` and it, at
+  most `MAX_STATE_BYTES`, a plain JSON object, answered with a closed code and never
+  the file's text. Before, the hooks followed a junctioned run folder and the
+  renderer put the parser's message, which quotes the file, in its skipped list.
+- **A guards folder that is a link is refused (A8).** `~/.claude/task-flow-guards`
+  is `lstat`-ed before and after it is made; anything but a plain folder throws one
+  fixed text and the turn ends without a push. A junction used to send the guards
+  to its target, and a dangling one put the home path on the stderr the model
+  reads. The probe's `unguard.js` deletes nothing through a linked folder.
+- **Ids only from this session's transcripts (A7, Q1).** `loop-events.jsonl` is
+  repository data, so a clone could commit ids and have the Stop hook push the
+  orchestrator to record loops it never ran. An id now counts only when
+  `agent-<id>.jsonl` is a plain file in the session's own `subagents/` folder beside
+  the payload's `transcript_path`; no valid path, no id. At most 200 are checked per
+  turn, so the ask can only shrink.
+- **`--project-dir` in the printed command, with refused characters (A1).** Without
+  it `loop-result` fell back to `CLAUDE_PROJECT_DIR`, which in a worktree session
+  names the original checkout. The flag carries the folder the hook chose, and is
+  left out, with nothing of the path printed, when the path is relative or holds a
+  control, format or bidi character, a line or paragraph separator, a quote, a
+  backtick or a dollar sign: the model reads the command as text to run.
+- **A loop cut by the close's deadline is not written as `timeout` (A2, Q2).** The
+  first row of a loop key wins and is never written twice, so a `timeout` row
+  written only because one close ran out of time hid the loop's numbers for ever.
+  A cut loop gets no row; `close --slug` on an already-closed run measures the
+  loops with no row yet, and the page says how many are left. A `timeout` from a
+  fixed ceiling with time left keeps its row: repeating would not change it.
+- **The append lock, and a cap that counts the write (A9, A13, Q3).** `appendLine`
+  refused only a file already past its cap, and nothing serialised writers, so N
+  SubagentStart hooks at once could each see room and all write. The cap now counts
+  the bytes about to be written, and a capped file is written under `<file>.lock`
+  (`O_EXCL`, a random token, `busy` after 250 ms). `loops.jsonl` got a cap, the
+  4 MiB tail its reader sees. A lock untouched for 10 s is stale and taken away, and
+  the age is an absolute difference, so a lock planted with a future mtime counts
+  as stale too instead of answering `busy` for ever. The ceiling left (a holder
+  suspended past the stale age) is named in a `ponytail:` comment at `takeLock`.
+- **`read-failed` instead of partial hours (A3).** A listing that threw half-way
+  returned the files seen so far, and `time` printed fewer hours as if measured. It
+  is now the closed code `read-failed`.
+- **One run window (A6).** The page and the summary filtered loop rows only by the
+  run's start, so a planted row with a later `startedAt` counted. `runWindowOf` and
+  `inRunWindow` are the one window — `startedAt` to `phaseChangedAt` once done, else
+  to now — for the summary, the page and the count of loops still to measure.
+- **The page note without the plugin path.** The note first printed the absolute
+  `metrics.js` path; the page lives in a synced, shared docs folder, so that put the
+  local user name in it and went stale on the next plugin update. It prints
+  `metrics.js close --slug <run>`.
+- **`writeAtomic` keeps the mode, on POSIX only (A5).** The rename put a fresh file
+  over the old one, so a trust list tightened to `0600` became readable again on
+  the next write. The old file's permission bits go onto the temp file first, from
+  a plain file only; on Windows `chmod` touches only the read-only bit, so nothing
+  is copied there.
+
 ## The viewer's components, CSS and icon vendoring, decoupled from FluidPlan (2026-10-15)
 
 - **`js/dom.js`, `i18n.js`, `icons.js`'s wrapper functions, `ui.js`, `css/tokens.css`,

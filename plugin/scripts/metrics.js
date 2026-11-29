@@ -32,6 +32,7 @@
 // require THIS module lazily inside renderAll's try, because we import it at the
 // top: a top-level require in both directions would hand back partial exports.
 
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
@@ -74,8 +75,15 @@ const CONSTANTS = Object.freeze({
 
   /** One line of a run's loop-events.jsonl. A start event is about 150 bytes; a ceiling. */
   LOOP_EVENT_MAX_BYTES: 512,
-  /** A loop-events.jsonl already past this gets no more lines (thousands of loops). */
+  /** A loop-events.jsonl gets no line that would take it past this (thousands of loops). */
   LOOP_EVENTS_MAX_FILE_BYTES: 1024 * 1024,
+
+  /** appendLine's lock beside a capped file (corrigir-achados-low A13). Unmeasured guesses: the
+   *  lock is held for microseconds, so 250 ms of waiting is far inside the SubagentStart hook's
+   *  5 s, and a lock untouched for 10 s belonged to a writer that died. */
+  LOCK_WAIT_MS: 250,
+  LOCK_RETRY_MS: 5,
+  LOCK_STALE_MS: 10000,
 
   /** One request to paperclip's API (plan T11, RF-042): the whole exchange, connect to last byte. */
   PAPERCLIP_TIMEOUT_MS: 10000,
@@ -485,20 +493,164 @@ function appendRow(projectDir, stateDir, row) {
   }
 }
 
+/** Sleeps `ms` without the event loop: appendLine and every caller of it are synchronous. */
+function pause(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function unlinkQuietly(file) {
+  try {
+    fs.unlinkSync(file);
+  } catch {
+    // nothing to do: it is gone already, or it is not ours to remove
+  }
+}
+
+/**
+ * Takes `<file>.lock` for appendLine (corrigir-achados-low A13): `{ token }`, or `{ code }` with
+ * `busy` (somebody holds it for longer than LOCK_WAIT_MS, or the lock is not a plain file) or
+ * `write-failed` (no folder to put it in, or the token could not be written). Never throws.
+ *
+ * WHY a lock at all: without one, N writers can each fstat the file, each see room for its line,
+ * and all write - the file ends N-1 lines past its cap. O_EXCL makes the creation of the lock
+ * the one atomic step; the random token inside says whose it is, so a release never removes
+ * somebody else's. A `.lock` that is a folder, a symlink or a junction (a clone may carry one)
+ * fails isSafeHistoryPath or the isFile check: it is never followed, written or removed - the
+ * write is refused (`busy`), which for a measurement is a gap, never a failure of the run.
+ *
+ * ponytail: the lock has two known ceilings, each one extra line once, never a lost or torn one:
+ * a holder suspended for more than LOCK_STALE_MS between taking and releasing it has its lock
+ * taken away as abandoned; and a steal whose rename lands on a lock created in the microseconds
+ * after another writer removed the dead one moves that live lock aside (it is linked back as
+ * soon as it is seen to be fresh, but a third writer may have got in meanwhile). Closing them
+ * needs a lock the OS drops when its process dies (flock/LockFileEx), which the stdlib does not
+ * offer. metrics.jsonl has no cap (Infinity) and takes no lock: there is no cap to pass.
+ */
+function takeLock(projectDir, stateDir, lock) {
+  if (!isSafeHistoryPath(projectDir, stateDir, lock)) return { code: 'busy' };
+  try {
+    if (!fs.lstatSync(path.dirname(lock)).isDirectory()) return { code: 'write-failed' };
+  } catch {
+    return { code: 'write-failed' }; // no run folder: as the open of the file itself would fail
+  }
+  const token = crypto.randomBytes(16).toString('hex');
+  const deadline = Date.now() + CONSTANTS.LOCK_WAIT_MS;
+  for (;;) {
+    let fd = null;
+    try {
+      fd = fs.openSync(lock, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | NOFOLLOW, 0o644);
+    } catch {
+      fd = null; // held by somebody (looked at below), or not creatable (then it times out: busy)
+    }
+    if (fd !== null) {
+      let wrote = false;
+      try {
+        fs.writeSync(fd, token);
+        wrote = true;
+      } catch {
+        // below: the lock just created is removed again
+      }
+      closeQuietly(fd);
+      if (wrote) return { token };
+      unlinkQuietly(lock);
+      return { code: 'write-failed' };
+    }
+
+    let held = null;
+    try {
+      held = fs.lstatSync(lock);
+    } catch {
+      held = null; // released between our open and this lstat: try again
+    }
+    if (held && !held.isFile()) return { code: 'busy' };
+    if (Date.now() >= deadline) return { code: 'busy' };
+    if (held && Math.abs(Date.now() - held.mtimeMs) > CONSTANTS.LOCK_STALE_MS) { // abs: a planted future mtime would otherwise never age
+      if (stealStaleLock(lock)) continue;
+      return { code: 'busy' };
+    }
+    if (held) pause(Math.min(CONSTANTS.LOCK_RETRY_MS, Math.max(1, deadline - Date.now())));
+  }
+}
+
+/**
+ * Removes an abandoned lock. Rename first, to a name only this call uses, then look again: the
+ * lstat that found it old and the rename are two steps, and in between its writer may have
+ * finished and a new writer taken a fresh lock - which the rename then moved. That one is put
+ * back (linkSync: refused when yet another lock is in place, so it never overwrites one) and the
+ * write is `busy`. true: an old lock was removed (or another writer moved it first), try again.
+ */
+function stealStaleLock(lock) {
+  const aside = `${lock}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.stale`;
+  try {
+    fs.renameSync(lock, aside);
+  } catch {
+    return true; // another writer moved it first, or it was released: try again
+  }
+  let moved = null;
+  try {
+    moved = fs.lstatSync(aside);
+  } catch {
+    return true;
+  }
+  if (!moved.isFile()) {
+    try {
+      fs.renameSync(aside, lock); // not a lock this code judges: back where it was
+    } catch {
+      // nothing more to do
+    }
+    return false;
+  }
+  if (Math.abs(Date.now() - moved.mtimeMs) > CONSTANTS.LOCK_STALE_MS) {
+    unlinkQuietly(aside);
+    return true;
+  }
+  try {
+    fs.linkSync(aside, lock);
+  } catch {
+    // a newer lock is in place already: that one is left alone
+  }
+  unlinkQuietly(aside);
+  return false;
+}
+
+/** Releases a lock taken by takeLock: removed only while it still holds our token (a lock taken
+ *  away from us as abandoned belongs to somebody else now). Never throws. */
+function releaseLock(lock, token) {
+  let fd = null;
+  try {
+    if (!fs.lstatSync(lock).isFile()) return;
+    fd = fs.openSync(lock, fs.constants.O_RDONLY | NOFOLLOW);
+    const buffer = Buffer.alloc(token.length + 1);
+    const n = fs.readSync(fd, buffer, 0, buffer.length, 0);
+    closeQuietly(fd);
+    fd = null;
+    if (buffer.toString('utf8', 0, n) === token) fs.unlinkSync(lock);
+  } catch {
+    // gone already, or unreadable: not ours to remove
+  } finally {
+    closeQuietly(fd);
+  }
+}
+
 /**
  * Appends `body` and a newline to `file`: the one write path of this module's line
  * files. `{ ok: true }` or `{ ok: false, code }` with code `unsafe-path`, `full`
- * (the file is already over `maxFileBytes`; nothing written) or `write-failed`.
- * Never throws, never creates a folder (no state folder means nothing to measure).
- * Validating `body` is the caller's job: each file has its own closed shape.
+ * (the line would take the file past `maxFileBytes`; nothing written), `busy` (the
+ * file's lock is held by another writer, or is not a plain file; nothing written) or
+ * `write-failed`. Never throws, never creates a folder (no state folder means nothing
+ * to measure). Validating `body` is the caller's job: each file has its own closed shape.
  *
- * If the last byte on disk is not a newline (a crash cut the previous line) a
+ * The cap counts the bytes about to be written (the newline prefix included), so a
+ * capped file never ends above its cap; with a finite cap the fstat -> cap -> write
+ * runs under takeLock's `<file>.lock`, so concurrent writers cannot all pass the check
+ * at once. If the last byte on disk is not a newline (a crash cut the previous line) a
  * newline is written first, so the new line is never glued to the fragment. The
  * write is one append-mode write on a descriptor we fstat'ed (the same effect as
  * fs.appendFileSync with flag 'a', but the file we checked is the file we wrote).
  */
 function appendLine(projectDir, stateDir, file, body, maxFileBytes) {
   let fd = null;
+  let lock = null;
   try {
     if (!isSafeHistoryPath(projectDir, stateDir, file)) return { ok: false, code: 'unsafe-path' };
     try {
@@ -506,23 +658,30 @@ function appendLine(projectDir, stateDir, file, body, maxFileBytes) {
     } catch {
       // does not exist yet: it is created below
     }
+    if (Number.isFinite(maxFileBytes)) {
+      const taken = takeLock(projectDir, stateDir, `${file}.lock`);
+      if (!taken.token) return { ok: false, code: taken.code };
+      lock = { file: `${file}.lock`, token: taken.token };
+    }
 
     fd = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_APPEND | fs.constants.O_CREAT | NOFOLLOW, 0o644);
     const stats = fs.fstatSync(fd);
     if (!stats.isFile()) return { ok: false, code: 'unsafe-path' };
-    if (stats.size > maxFileBytes) return { ok: false, code: 'full' };
     let prefix = '';
     if (stats.size > 0) {
       const last = Buffer.alloc(1);
       fs.readSync(fd, last, 0, 1, stats.size - 1);
       if (last[0] !== 0x0a) prefix = '\n';
     }
-    fs.writeSync(fd, `${prefix}${body}\n`);
+    const text = `${prefix}${body}\n`;
+    if (stats.size + Buffer.byteLength(text, 'utf8') > maxFileBytes) return { ok: false, code: 'full' };
+    fs.writeSync(fd, text);
     return { ok: true };
   } catch {
     return { ok: false, code: 'write-failed' };
   } finally {
     closeQuietly(fd);
+    if (lock) releaseLock(lock.file, lock.token);
   }
 }
 
@@ -1455,7 +1614,7 @@ function whereNow(state) {
  * run, whose folder is a safe segment (two live runs: no way to tell which one the
  * subagent serves, so none); the payload's two values in shape. Returns `{ ok, code }`:
  * `written`, `disabled` (ok), or `bad-input`, `bad-config`, `no-single-run`, `bad-payload`,
- * `bad-state`, `too-long`, `unsafe-path`, `full`, `write-failed`, `internal`. Never throws.
+ * `bad-state`, `too-long`, `unsafe-path`, `full`, `busy`, `write-failed`, `internal`. Never throws.
  */
 function appendLoopEvent(options) {
   try {
@@ -1611,7 +1770,9 @@ const LOOP_REASONS = ['no-transcript', 'unreadable-format', 'timeout'];
 const LOOP_ROW_MAX_BYTES = 1024;
 /** Only the tail is read. Bigger than the metrics.jsonl tail on purpose: the writer checks it
  *  for keys already present, and a backfill must still see the rows it wrote earlier (about
- *  5 000 rows fit). More lines than LOOPS_MAX_LINES in it: only the newest are parsed. */
+ *  5 000 rows fit). More lines than LOOPS_MAX_LINES in it: only the newest are parsed. It is
+ *  also the file's cap (appendLoopRows): a file the writer cannot see whole could get a key
+ *  twice. A full loops.jsonl is the user's to rotate; nothing here deletes history. */
 const LOOPS_TAIL_BYTES = 4 * 1024 * 1024;
 const LOOPS_MAX_LINES = 20000;
 /** A paperclip id: a lower-case UUID, the form its API uses in paths. One spelling only, so
@@ -1724,7 +1885,9 @@ function readLoops(projectDir, stateDir) {
  * the history yet (nor earlier in the same batch), each serialised from its validated object,
  * all in ONE append (appendLine: contained, no link, no folder created). Returns
  * `{ ok, code, written, invalid }`: code null on success (`written` 0 means nothing new, and
- * then no file is created), or `bad-input`, `unsafe-path`, `read-failed`, `write-failed`.
+ * then no file is created), or `bad-input`, `unsafe-path`, `read-failed`, `full` (the batch
+ * would take the file past LOOPS_TAIL_BYTES, the window readLoops reads - past it the writer
+ * could no longer see every key already there), `busy`, `write-failed`.
  * A history that cannot be read is not written either: without it the keys already there are
  * unknown, and a blind append would duplicate them. Never throws.
  */
@@ -1749,7 +1912,7 @@ function appendLoopRows(projectDir, stateDir, rows) {
       lines.push(JSON.stringify(checked.row));
     }
     if (lines.length === 0) return outcome(true, null, 0, invalid);
-    const written = appendLine(projectDir, stateDir, path.join(stateDir, LOOPS_FILE), lines.join('\n'), Infinity);
+    const written = appendLine(projectDir, stateDir, path.join(stateDir, LOOPS_FILE), lines.join('\n'), LOOPS_TAIL_BYTES);
     return written.ok ? outcome(true, null, lines.length, invalid) : outcome(false, written.code, 0, invalid);
   } catch {
     return outcome(false, 'write-failed', 0, 0);
@@ -1919,6 +2082,16 @@ function readLoopTranscript(file, deadline) {
  * moved on is put right by its result); round comes only from a result (RF-023). A result with
  * no start adds no row (RF-005: one row per start event). `deadline` (ms since the epoch) can
  * only tighten the BUDGET_MS from now. Every row passes validateLoopRow; a start that would not is dropped.
+ *
+ * `dropCut: true` (recordLoops only) gives NO row to a loop the DEADLINE cut - spent before the
+ * listing, during it, before the loop's turn or inside its transcript - instead of a `timeout`
+ * row. WHY (run corrigir-achados-low, A2/Q2): the first row of a key wins forever, so a
+ * `timeout` row written because this close ran out of time would hide the loop's real numbers
+ * from every later close; with no row the next close measures it. A `timeout` that is a fixed
+ * ceiling (a listing past maxFiles/maxTotalBytes, a transcript past MAX_REQUESTS) with time
+ * still left would be the same on every try, so its row is written as before. A ceiling hit in
+ * the very instant the deadline passes counts as a cut (the backfill's rule): it is retried.
+ * Without `dropCut` (the summary, in memory) a cut loop still shows as `timeout`.
  * Never throws.
  */
 function joinLoops(options) {
@@ -1929,6 +2102,7 @@ function joinLoops(options) {
     const given = isObject(opts.events) && Array.isArray(opts.events.starts) ? opts.events.starts : [];
     const deadline = deadlineWithin(opts.deadline, CONSTANTS.BUDGET_MS);
     const expired = () => Date.now() > deadline;
+    const dropCut = opts.dropCut === true;
 
     const starts = [];
     const seen = new Set();
@@ -1965,17 +2139,17 @@ function joinLoops(options) {
         backfill: false,
       };
     };
-    const finish = (rows) => rows.map(validateLoopRow).filter((r) => r.ok).map((r) => r.row);
+    const finish = (rows) => rows.filter((r) => r !== null).map(validateLoopRow).filter((r) => r.ok).map((r) => r.row);
     const all = (reason) => finish(starts.map((s) => row(s, { reason })));
 
     const folder = transcriptFolder(projectDir);
     if (!folder) return all('no-transcript');
     const { projectsRoot, base } = folder;
-    if (expired()) return all('timeout');
+    if (expired()) return dropCut ? [] : all('timeout');
     const startMs = Math.min(...starts.map((s) => Date.parse(s.at))) - LOOP_MTIME_SLACK_MS;
     const limits = { maxFiles: CONSTANTS.MAX_TRANSCRIPT_FILES, maxTotalBytes: CONSTANTS.MAX_TRANSCRIPT_TOTAL_BYTES };
     const listed = listTranscripts(projectsRoot, base, startMs, limits, expired);
-    if (listed.reason) return all('timeout');
+    if (listed.reason) return dropCut && expired() ? [] : all('timeout');
     // name -> file (null: listed but over the size ceiling); the first listed wins
     const byName = new Map();
     for (const entry of listed.files) {
@@ -1984,11 +2158,12 @@ function joinLoops(options) {
     }
 
     return finish(starts.map((s) => {
-      if (expired()) return row(s, { reason: 'timeout' });
+      if (expired()) return dropCut ? null : row(s, { reason: 'timeout' });
       const name = `agent-${s.agent}.jsonl`;
       if (!byName.has(name)) return row(s, { reason: 'no-transcript' });
       const file = byName.get(name);
-      return row(s, file === null ? { reason: 'unreadable-format' } : readLoopTranscript(file, deadline));
+      const read = file === null ? { reason: 'unreadable-format' } : readLoopTranscript(file, deadline);
+      return dropCut && read.reason === 'timeout' && expired() ? null : row(s, read);
     }));
   } catch {
     return [];
@@ -1997,20 +2172,53 @@ function joinLoops(options) {
 
 /** closeRun's loop step: the run's start events joined and appended to loops.jsonl. A run with
  *  no start event reads no transcript and creates no file. The result is information only;
- *  `orphans` counts the result events whose agent has no start (ignored, plan T5). */
+ *  `orphans` counts the result events whose agent has no start (ignored, plan T5).
+ *  Only the starts with no taskflow row of this run yet are joined, with `dropCut`: a loop the
+ *  deadline cut is left for the next close (closeRun runs this step even on already-closed),
+ *  and a loop already measured costs no transcript read. A history that cannot be read joins
+ *  nothing: appendLoopRows would refuse to write anyway, so the reads would be wasted. */
 function recordLoops(projectDir, stateDir, slug, deadline) {
   try {
     const events = readLoopEvents(projectDir, stateDir, slug);
     const started = new Set(events.starts.map((s) => s.agent));
     const orphans = events.results.filter((r) => !started.has(r.agent)).length;
-    if (events.starts.length === 0) return { ok: true, code: null, written: 0, invalid: 0, orphans };
-    return { ...appendLoopRows(projectDir, stateDir, joinLoops({ projectDir, slug, events, deadline })), orphans };
+    const nothing = { ok: true, code: null, written: 0, invalid: 0, orphans };
+    if (events.starts.length === 0) return nothing;
+    const history = readLoops(projectDir, stateDir);
+    if (history.code) return { ...nothing, ok: false, code: history.code };
+    const measured = new Set(history.rows.filter((r) => r.source === 'taskflow' && r.run === slug).map((r) => r.id));
+    const starts = events.starts.filter((s) => !measured.has(s.agent));
+    if (starts.length === 0) return nothing;
+    return { ...appendLoopRows(projectDir, stateDir, joinLoops({ projectDir, slug, events: { ...events, starts }, deadline, dropCut: true })), orphans };
   } catch {
     return { ok: false, code: 'internal', written: 0, invalid: 0, orphans: 0 };
   }
 }
 
-Object.assign(module.exports, { AGENT_EFFORT, joinLoops });
+/**
+ * How many loops of run `slug` have no row yet (run corrigir-achados-low, A2/Q2: a loop the
+ * close's deadline cut gets no row, so the page says how many are still to be measured): the
+ * distinct agents of the run's start events with no taskflow row of this run in `rows` (the
+ * page's rows). Only starts inside the run window count (runWindowOf/inRunWindow, the rows'
+ * window, A6): a folder name reused by a later run does not count the earlier run's loops, and
+ * a start after a done run's phaseChangedAt is not this run's. 0 on any failure: information,
+ * never a gate.
+ */
+function unmeasuredLoops(projectDir, stateDir, slug, state, rows) {
+  try {
+    const window = runWindowOf(state, Date.now());
+    const measured = new Set((Array.isArray(rows) ? rows : []).filter((r) => isObject(r) && r.source === 'taskflow' && r.run === slug).map((r) => r.id));
+    const left = new Set();
+    for (const s of readLoopEvents(projectDir, stateDir, slug).starts) {
+      if (inRunWindow({ startedAt: s.at }, window) && !measured.has(s.agent)) left.add(s.agent);
+    }
+    return left.size;
+  } catch {
+    return 0;
+  }
+}
+
+Object.assign(module.exports, { AGENT_EFFORT, joinLoops, unmeasuredLoops });
 
 // --- the loop result: the loop-result CLI and its event (spec 6.2, RF-020..RF-023; plan T5) -------
 //
@@ -2112,7 +2320,7 @@ function parseResultArgs(args) {
 }
 
 /** loop-result's write: a closed code (`written`, `invalid`, `bad-config`, `too-long`,
- *  appendLine's `unsafe-path` / `full` / `write-failed`, `internal`). Never throws. */
+ *  appendLine's `unsafe-path` / `full` / `busy` / `write-failed`, `internal`). Never throws. */
 function appendLoopResult(projectDir, args) {
   try {
     const parsed = parseResultArgs(args);
@@ -2202,7 +2410,10 @@ const TIME_FLAGS = new Map([
 
 const noMain = (reason) => ({ reason, sessions: [], tokens: null, model: null, effort: null });
 
-/** The main transcripts of `base`, or `{ reason }`: lstat'ed, never a link, inside the root. */
+/** The main transcripts of `base`, or `{ reason }`: lstat'ed, never a link, inside the root.
+ *  An I/O error half-way through the listing is `read-failed`, never the files seen so far: a
+ *  partial list would print fewer hours (and fewer orchestrator tokens) as if they were measured
+ *  (run corrigir-achados-low, A3). */
 function listMainTranscripts(projectsRoot, base, startMs, expired) {
   const files = [];
   let total = 0;
@@ -2230,7 +2441,7 @@ function listMainTranscripts(projectsRoot, base, startMs, expired) {
     }
     return { files };
   } catch {
-    return { files };
+    return { reason: 'read-failed' };
   } finally {
     closeDirQuietly(dir);
   }
@@ -2246,7 +2457,8 @@ function listMainTranscripts(projectsRoot, base, startMs, expired) {
  * in the ps1). `tokens` are the orchestrator's (`assistant`, not sidechain, a usage in shape),
  * deduplicated by requestId with the max of each field; `model`/`effort` the most frequent of
  * those requests, counted once per request (as joinLoops), or null. `deadline` (ms since the
- * epoch) can only tighten BUDGET_MS from now. Reasons: `no-window`, `no-transcripts`, `timeout`.
+ * epoch) can only tighten BUDGET_MS from now. Reasons: `no-window`, `no-transcripts`, `timeout`,
+ * `read-failed` (the listing of the transcript folder failed half-way).
  */
 function readMainTranscripts(options) {
   try {
@@ -2334,17 +2546,53 @@ function localDate(ms) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-/** The run's window `{ startedAt, closedAt }` from its state.json, or `{ code }` (`bad-state`,
- *  `no-window`, `unsafe-path`). Open run: until now; phase `done`: until phaseChangedAt. */
+/**
+ * THE run window, one definition for every reader of loop rows (run corrigir-achados-low, A6:
+ * the summary and the page filtered only by the start, so a row planted with a later startedAt
+ * counted in a closed run). Pure, never throws: `{ startMs, endMs }`, each null when unknown.
+ * `startMs` is the state's valid startedAt (parseHealth); `endMs` is its valid phaseChangedAt
+ * once phase is `done` (a repeated close must not count later loops), else `nowMs` - an open
+ * run's phase in progress is after its phaseChangedAt and still counts.
+ */
+function runWindowOf(state, nowMs) {
+  try {
+    const own = (key) => (isObject(state) ? ownValue(state, key) : undefined);
+    const startedAt = parseHealth(state).startedAt;
+    const changed = own('phaseChangedAt');
+    const endMs = own('phase') === 'done' ? (isInstant(changed) ? Date.parse(changed) : null) : Number.isFinite(nowMs) ? nowMs : null;
+    return { startMs: startedAt === null ? null : Date.parse(startedAt), endMs };
+  } catch {
+    return { startMs: null, endMs: null };
+  }
+}
+
+/** Does loop row `row` (or a start event given as `{ startedAt: at }`) fall in `window`
+ *  (runWindowOf)? Inclusive at both ends; an unknown end is no upper limit, an unknown start no
+ *  lower one. A row without a valid startedAt counts only when the run has no start either (as
+ *  before: nothing to compare it with). Anything out of shape is false; never throws. */
+function inRunWindow(row, window) {
+  try {
+    if (!isObject(row) || !isObject(window)) return false;
+    const { startMs, endMs } = window;
+    const startedAt = ownValue(row, 'startedAt');
+    if (!isInstant(startedAt)) return startMs === null;
+    const ms = Date.parse(startedAt);
+    return (startMs === null || ms >= startMs) && (endMs === null || ms <= endMs);
+  } catch {
+    return false;
+  }
+}
+
+/** The run's window `{ startedAt, closedAt, startMs, endMs }` from its state.json (runWindowOf,
+ *  both ends known), or `{ code }` (`bad-state`, `no-window`, `unsafe-path`). */
 function runWindow(projectDir, stateDir, slug) {
   const statePath = path.join(stateDir, slug, 'state.json');
   if (!isInside(stateDir, statePath) || !isInside(projectDir, statePath) || crossesLink(projectDir, statePath)) return { code: 'unsafe-path' };
   const state = readSmallObject(projectDir, statePath);
   if (!state) return { code: 'bad-state' };
-  const startedAt = parseHealth(state).startedAt;
-  const closedAt = state.phase === 'done' ? ownValue(state, 'phaseChangedAt') : new Date().toISOString();
-  if (!startedAt || !isInstant(closedAt) || Date.parse(startedAt) > Date.parse(closedAt)) return { code: 'no-window' };
-  return { startedAt, closedAt };
+  const { startMs, endMs } = runWindowOf(state, Date.now());
+  if (startMs === null || endMs === null || startMs > endMs) return { code: 'no-window' };
+  return { startedAt: new Date(startMs).toISOString(), closedAt: new Date(endMs).toISOString(), startMs, endMs };
 }
 
 /** The time row, or `{ code }`. Never throws. */
@@ -2384,7 +2632,7 @@ function timeCommand(args, projectDir, exit) {
   return exit(0, process.stdout, row.line || `metrics: ${row.code} time\n`);
 }
 
-Object.assign(module.exports, { readMainTranscripts });
+Object.assign(module.exports, { readMainTranscripts, runWindowOf, inRunWindow });
 
 // --- the PR summary CLI (spec 6.3, RF-033, RF-034; plan T9) ---------------------------------------
 //
@@ -2397,8 +2645,9 @@ Object.assign(module.exports, { readMainTranscripts });
 // therefore the run's start events joined to their transcripts in memory (joinLoops, as the close
 // would), plus the rows loops.jsonl already holds for the run (a run summarised after its close,
 // or a paperclip run that has rows and no events) - a recorded row wins over a fresh join of the
-// same loop, so the PR body and the page agree. As on the page, a row counts only when it started
-// at or after the run's startedAt (a folder name can be reused). The orchestrator's own tokens
+// same loop, so the PR body and the page agree. A row counts only when it started inside the run
+// window (inRunWindow: from startedAt, as a folder name can be reused; until phaseChangedAt once
+// the run is done, so a row planted later does not count; run corrigir-achados-low, A6). The orchestrator's own tokens
 // come from the main transcripts in the run window (readMainTranscripts, plan T8) on a line of
 // their own, not as a loop (spec-log decision "Tokens do orquestrador").
 //
@@ -2489,10 +2738,9 @@ function summaryText(projectDir, slug) {
     if (history.code) return { code: history.code };
     const joined = joinLoops({ projectDir, slug, events: readLoopEvents(projectDir, stateDir, slug), deadline });
 
-    const sinceMs = Date.parse(window.startedAt);
     const byKey = new Map();
     for (const row of [...history.rows, ...joined]) { // recorded first: the first of a key wins
-      if (row.run !== slug || row.startedAt === null || Date.parse(row.startedAt) < sinceMs || byKey.has(loopKey(row))) continue;
+      if (row.run !== slug || !inRunWindow(row, window) || byKey.has(loopKey(row))) continue;
       byKey.set(loopKey(row), row);
     }
     if (byKey.size === 0) return { code: 'no-loops' };
@@ -3081,6 +3329,13 @@ function closeRun(options) {
     const config = loaded.config;
     const stateDir = config.stateDir;
 
+    // already-closed still measures the loops left (A2/Q2): a loop the deadline cut has no row,
+    // and `close --slug` is how it gets one. Idempotent by key, inside this close's budget.
+    const alreadyClosed = () => {
+      attempt(() => step('loops', recordLoops)(projectDir, stateDir, slug, deadline));
+      return closeResult(true, 'already-closed');
+    };
+
     // 2. eligible? (only state.json is read)
     const statePath = path.join(stateDir, slug, 'state.json');
     if (!isInside(stateDir, statePath) || !isInside(projectDir, statePath) || crossesLink(projectDir, statePath)) return closeResult(false, 'unsafe-path');
@@ -3095,7 +3350,7 @@ function closeRun(options) {
     const readHist = step('readHistory', readHistory);
     const history = plain(() => readHist(projectDir, stateDir)) || { rows: [], ignored: 0, code: null };
     if (history.code === 'unsafe-path') return closeResult(false, 'unsafe-path');
-    if (hasKey(history, key)) return closeResult(true, 'already-closed');
+    if (hasKey(history, key)) return alreadyClosed();
 
     // 4. collect -> baseline -> append
     const collected = attempt(() => step('collect', collect)({ projectDir, config, slug, readers: opts.readers }));
@@ -3111,7 +3366,7 @@ function closeRun(options) {
     // the window between step 3 and here can be seconds (transcripts): look again
     const again = plain(() => readHist(projectDir, stateDir));
     if (isObject(again) && again.code === 'unsafe-path') return closeResult(false, 'unsafe-path');
-    if (isObject(again) && hasKey(again, key)) return closeResult(true, 'already-closed');
+    if (isObject(again) && hasKey(again, key)) return alreadyClosed();
 
     // 5. the loop rows (plan T4), BEFORE the metrics.jsonl line: a close cut short here is
     // repeated by the next render (no line yet, so not already-closed), and the loop append is

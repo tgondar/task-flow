@@ -308,7 +308,116 @@ process.exit(bad?3:0);`;
     check('S race: three processes x 60 appends all report ok', codes.every((c) => c === 0), codes.join());
     check('S race: every line is a complete valid row (no interleaving, no glued lines)', lines.length === 180 && h.ignored === 0 && h.rows.length === 180, `${lines.length} lines, ${h.rows.length} rows, ${h.ignored} ignored`);
     check('S race: file ends with a newline, nothing lost or duplicated', text.endsWith('\n') && new Set(h.rows.map((r) => r.run)).size === 180);
-    finish();
+  }).then(capRace).catch((error) => check('S cap race ran', false, String(error && error.message)))
+    .then(stealRace).catch((error) => check('S steal race ran', false, String(error && error.message))).then(finish);
+}
+
+// --- corrigir-achados-low T4 (A13, FR-011b, FR-009): concurrent writers near a cap -----------------
+// Eight processes append at once to a capped file a few lines short of its cap. Before the lock
+// each of them could pass the size check before any wrote; now the file never ends above the cap,
+// a writer that does not fit gets `full` (or `busy` when it waited too long), and every line that
+// is in the file was reported `written` by somebody - nothing written by a refused call.
+function capRace() {
+  const { appendLoopEvent, readLoopEvents, readLoops, validateLoopRow } = require(METRICS);
+  const f = fixture();
+  const slug = 'cap-run';
+  fs.writeFileSync(path.join(f.project, '.claude', 'task-flow.json'), JSON.stringify({ docsDir: 'docs', language: 'EN', tasksFile: 'tasks.md' }));
+  fs.mkdirSync(path.join(f.project, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(f.project, 'docs', 'tasks.md'), '# tasks\n');
+  fs.mkdirSync(path.join(f.stateDir, slug), { recursive: true });
+  fs.writeFileSync(path.join(f.stateDir, slug, 'state.json'), JSON.stringify({ task: slug, phase: 'plan', status: 'running', buildCursor: 'T3' }));
+  const events = path.join(f.stateDir, slug, 'loop-events.jsonl');
+  const loops = path.join(f.stateDir, 'loops.jsonl');
+  const EVENTS_CAP = CONSTANTS.LOOP_EVENTS_MAX_FILE_BYTES;
+  const LOOPS_CAP = 4 * 1024 * 1024;
+  const ROW_L = {
+    v: 1, source: 'taskflow', run: slug, id: 'x', agentType: 'general-purpose', phase: 'build', task: 'T3',
+    round: null, model: 'claude-opus-5-5', effort: 'high', startedAt: '2026-11-27T10:00:00.123Z', durationS: 312,
+    tokens: { input: 10, cacheCreate: 2000, cacheRead: 50000, output: 900 }, costCents: null,
+    outcome: 'ok', tests: 'green', critical: 0, required: 1, reason: null, backfill: false,
+  };
+  // one line of each, measured; every id below has the same length (6 characters)
+  const first = appendLoopEvent({ projectDir: f.project, payload: { agent_id: 'm00000', agent_type: 'general-purpose' }, env: {} });
+  if (!first.ok) { check('S cap race: the fixture writes a start event', false, JSON.stringify(first)); return Promise.resolve(); }
+  const eventBytes = fs.statSync(events).size;
+  const rowBytes = Buffer.byteLength(`${JSON.stringify(validateLoopRow({ ...ROW_L, id: 'm00000' }).row)}\n`);
+  // room for 5 lines (and 7 bytes) in each file; 8 writers x 6 tries each
+  fs.writeFileSync(events, `${'x'.repeat(EVENTS_CAP - 5 * eventBytes - 7 - 1)}\n`);
+  fs.writeFileSync(loops, `${'x'.repeat(LOOPS_CAP - 5 * rowBytes - 7 - 1)}\n`);
+
+  const worker = `const m=require(${JSON.stringify(METRICS)});
+const row=${JSON.stringify(ROW_L)};const codes=[];
+for(let i=0;i<6;i++){const id=process.argv[1]+i;
+codes.push('e:'+m.appendLoopEvent({projectDir:${JSON.stringify(f.project)},payload:{agent_id:id,agent_type:'general-purpose'},env:{}}).code);
+const w=m.appendLoopRows(${JSON.stringify(f.project)},${JSON.stringify(f.stateDir)},[Object.assign({},row,{id})]);codes.push('r:'+(w.ok?(w.written?'written':'none'):w.code));}
+process.stdout.write(codes.join(','));`;
+  const start = (id) => new Promise((resolve) => {
+    const child = spawn(process.execPath, ['-e', worker, id], { stdio: ['ignore', 'pipe', 'ignore'], env: process.env });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.on('exit', (code) => resolve({ code, codes: out.split(',').filter(Boolean) }));
+  });
+  const ids = ['wa', 'wb', 'wc', 'wd', 'we', 'wf', 'wg', 'wh'].map((p) => `${p}000`);
+  return Promise.all(ids.map(start)).then((results) => {
+    const all = results.flatMap((r) => r.codes);
+    const count = (code) => all.filter((c) => c === code).length;
+    check('S cap race: 8 writers ran to the end, 96 calls answered', results.every((r) => r.code === 0) && all.length === 96, JSON.stringify(results.map((r) => r.code)));
+    check('S cap race: every answer is written, full or busy', all.every((c) => /^[er]:(written|full|busy)$/.test(c)), all.filter((c) => !/^[er]:(written|full|busy)$/.test(c)).join());
+    const eventsSize = fs.statSync(events).size;
+    const loopsSize = fs.statSync(loops).size;
+    check('S cap race: loop-events.jsonl never ends above its cap', eventsSize <= EVENTS_CAP, `${eventsSize} > ${EVENTS_CAP}`);
+    check('S cap race: loops.jsonl never ends above 4 MiB', loopsSize <= LOOPS_CAP, `${loopsSize} > ${LOOPS_CAP}`);
+    const starts = readLoopEvents(f.project, f.stateDir, slug).starts;
+    const rowsIn = readLoops(f.project, f.stateDir).rows;
+    check('S cap race: exactly the starts reported written are in the file (at most 5 fit)', starts.length === count('e:written') && starts.length >= 1 && starts.length <= 5, `${starts.length} lines, ${count('e:written')} written`);
+    check('S cap race: exactly the rows reported written are in loops.jsonl (at most 5 fit)', rowsIn.length === count('r:written') && rowsIn.length >= 1 && rowsIn.length <= 5, `${rowsIn.length} rows, ${count('r:written')} written`);
+    check('S cap race: no lock left behind', fs.readdirSync(path.join(f.stateDir, slug)).concat(fs.readdirSync(f.stateDir)).every((n) => !n.includes('.lock')));
+  });
+}
+
+// --- harden: several writers find the same ABANDONED lock at once ---------------------------------
+// The per-task tests drive stealStaleLock in one process. Here six processes start together on a
+// loop-events.jsonl whose lock is a plain file 60 s old: each may judge it stale and try to steal it.
+// Whoever loses a rename starts over; a lock moved aside that turned out fresh is linked back. What
+// must hold whatever the interleaving: every call answers written or busy, every line in the file
+// is whole and was reported written, and neither the lock nor a .stale name is left behind.
+function stealRace() {
+  const { appendLoopEvent, readLoopEvents } = require(METRICS);
+  const f = fixture();
+  const slug = 'steal-run';
+  fs.writeFileSync(path.join(f.project, '.claude', 'task-flow.json'), JSON.stringify({ docsDir: 'docs', language: 'EN', tasksFile: 'tasks.md' }));
+  fs.mkdirSync(path.join(f.project, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(f.project, 'docs', 'tasks.md'), '# tasks\n');
+  const runDir = path.join(f.stateDir, slug);
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, 'state.json'), JSON.stringify({ task: slug, phase: 'plan', status: 'running', buildCursor: 'T3' }));
+  const events = path.join(runDir, 'loop-events.jsonl');
+  const lock = `${events}.lock`;
+  fs.writeFileSync(lock, 'a-dead-writer');
+  const old = new Date(Date.now() - 60000);
+  fs.utimesSync(lock, old, old);
+
+  const worker = `const m=require(${JSON.stringify(METRICS)});const codes=[];
+for(let i=0;i<4;i++)codes.push(m.appendLoopEvent({projectDir:${JSON.stringify(f.project)},payload:{agent_id:process.argv[1]+i,agent_type:'general-purpose'},env:{}}).code);
+process.stdout.write(codes.join(','));`;
+  const start = (id) => new Promise((resolve) => {
+    const child = spawn(process.execPath, ['-e', worker, id], { stdio: ['ignore', 'pipe', 'ignore'], env: process.env });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.on('exit', (code) => resolve({ code, codes: out.split(',').filter(Boolean) }));
+  });
+  return Promise.all(['sa', 'sb', 'sc', 'sd', 'se', 'sf'].map((p) => start(`${p}000`))).then((results) => {
+    const all = results.flatMap((r) => r.codes);
+    const written = all.filter((c) => c === 'written').length;
+    check('S steal race: 6 writers ran to the end, 24 calls answered', results.every((r) => r.code === 0) && all.length === 24, JSON.stringify(results));
+    check('S steal race: every answer is written or busy', all.every((c) => c === 'written' || c === 'busy'), all.join());
+    check('S steal race: the dead lock was taken over (some line written)', written >= 1, all.join());
+    const raw = fs.existsSync(events) ? fs.readFileSync(events, 'utf8') : '';
+    const starts = readLoopEvents(f.project, f.stateDir, slug).starts;
+    check('S steal race: every line is whole and was reported written',
+      raw.split('\n').filter(Boolean).length === written && starts.length === written && (raw === '' || raw.endsWith('\n')),
+      `${starts.length} starts, ${written} written`);
+    check('S steal race: no lock and no .stale name left behind', fs.readdirSync(runDir).every((n) => !n.includes('.lock')), fs.readdirSync(runDir).join());
   });
 }
 

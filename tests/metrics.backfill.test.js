@@ -202,6 +202,14 @@ function setup() {
   check('without --project-dir: CLAUDE_PROJECT_DIR is the project', byEnv.status === 0 && byEnv.stdout === 'metrics: up-to-date backfill\n', JSON.stringify(byEnv));
   const usage2 = cli(['frobnicate']);
   check('the usage text names backfill; an unknown command is still exit 2', usage2.status === 2 && /^usage: metrics\.js close/.test(usage2.stderr) && usage2.stderr.includes('metrics.js backfill [--project-dir <dir>]'), usage2.stderr);
+
+  // corrigir-achados-low T4 (FR-009): a loops.jsonl with no room for the batch is not written
+  setup();
+  loop('fff1', [asst('2026-01-01T10:30:00Z', 'req_1', usage(1, 1))], 'general-purpose');
+  put(LOOPS, `${'x'.repeat(4 * 1024 * 1024 - 100 - 1)}\n`);
+  const before = fs.readFileSync(LOOPS);
+  const full = cli(['backfill', '--project-dir', PROJECT]);
+  check('loops.jsonl without room for the batch: exit 0, metrics: full backfill, file unchanged', full.status === 0 && full.stdout === 'metrics: full backfill\n' && fs.readFileSync(LOOPS).equals(before), JSON.stringify({ status: full.status, stdout: full.stdout }));
 }
 
 fs.rmSync(TEST_HOME, { recursive: true, force: true });

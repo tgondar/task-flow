@@ -5,6 +5,51 @@ Every change to `plugin/` raises the `version` in
 (`scripts/check-version.js` checks both in CI). Compare the version `/plugin`
 shows with the top entry to know whether your install is current.
 
+## 2.4.3 — 2026-11-29
+
+- **One capped `state.json` reader, `config.js` `readRunState`**, used by both
+  hooks and the renderer: no link between `stateDir` and the file, a plain file
+  by lstat, at most 1 MiB checked before reading, a plain JSON object. A refused
+  or unreadable run is skipped with a closed code (never the file's text or an
+  error message) and listed as unreadable in the viewer feed; the runs next to
+  it are read as before. The renderer no longer checks for a run's `state.json`
+  with a call that follows links first, so a run folder linked to a network share
+  is refused without being touched; a link named like `*.jsonl` is not a run.
+- **The Stop hook refuses a guards folder that is a link**:
+  `~/.claude/task-flow-guards` is lstat-ed before and after it is made, and
+  anything but a plain folder is refused with a fixed text. The task-list
+  check's error, the unusable-configuration message and the failed-render
+  message also print fixed text, so no fs error quoting the home path and no
+  text of the repository's configuration reaches the stderr the model reads.
+- **The Stop hook's `loop-result` ask carries `--project-dir`** (the folder the
+  hook chose, left out when the path is not absolute or holds a control, format,
+  quote, backtick or dollar character), so a worktree session records results in
+  the right project. It names only this session's subagents: an id counts only
+  when `agent-<id>.jsonl` is a plain file in the session's `subagents` folder,
+  at most 200 ids checked per turn.
+- **Capped line files take a lock and count the write against the cap**:
+  `appendLine` refuses (`full`) when size plus the new line would pass the cap,
+  and runs under `<file>.lock` (O_EXCL, random token, `busy` after 250 ms, a lock
+  untouched for 10 s taken away, a linked lock never followed). `loops.jsonl` is
+  now capped at 4 MiB.
+- **A loop cut by the close deadline is measured later**: it gets no `timeout`
+  row, and `metrics.js close --slug <run>` measures the loops left, also on an
+  already-closed run. A finished run's page says how many loops are still to be
+  measured and prints that command (en and pt-PT, no plugin path).
+- **`metrics.js time` prints `read-failed` instead of partial hours** when the
+  transcript listing fails half-way; the summary's orchestrator line shows a
+  dash.
+- **One run window for loop rows** (`runWindowOf`/`inRunWindow`: `startedAt` to
+  `phaseChangedAt` once done, else to now), used by the summary, the
+  unmeasured-loops count and the page, so a planted row outside the run never
+  counts.
+- **`writeAtomic` keeps the old file's mode on POSIX**: a trust list tightened
+  to 0600 stays 0600 after the next write (copied from a plain file only; not
+  on Windows).
+- **SKILL.md §4c: every Low the security-harden step leaves unfixed becomes one
+  `tasksFile` entry** at phase close, linking the plan's `_log.md`. HISTORY.md
+  records the accepted limits A10-A12 and the reason for each change.
+
 ## 2.4.2 — 2026-11-28
 
 - **The Stop hook waits in silence while a background task is running**: when
