@@ -25,7 +25,14 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { hasRunningRun, loadConfig, readRunState, stateDirOf } = require('../scripts/config.js');
+const {
+  crossesLink,
+  hasRunningRun,
+  isNetworkOrDevicePath,
+  loadConfig,
+  readRunState,
+  stateDirOf,
+} = require('../scripts/config.js');
 
 const LET_IT_STOP = 0;
 const KEEP_GOING = 2;
@@ -313,7 +320,7 @@ try {
 //
 // What reaches the model: the run's folder, a count, ids in the closed shape of an
 // agent id (the reader drops every other line) and a command naming this plugin's
-// own metrics.js. No other text of state.json or of the events file, and no error
+// own metrics.js and, when it passes the check below, the project folder. No other text of state.json or of the events file, and no error
 // message - stderr is read by the model whenever this turn is pushed, and an error
 // message can carry a path or a quoted value.
 //
@@ -323,16 +330,84 @@ try {
 //
 // Off with TASK_FLOW_METRICS=off: loop-result then records nothing, so asking for
 // it would be two pushes that cannot succeed.
+//
+// Only this session's subagents are asked for (A7). The events file is repository
+// data: a cloned repository can commit one full of ids, and the orchestrator would
+// be pushed to record loops it never ran. Claude Code keeps each subagent's
+// transcript at `<transcript_path minus .jsonl>/subagents/agent-<id>.jsonl`
+// (measured 2026-11-28), so an id counts only when that file exists there as a plain
+// file, by lstat, with no link on the way from the session folder. A subagent
+// launched by another subagent lands in the same folder, so it is still asked for.
+// The transcript_path is payload data too: an own string, absolute, ending in
+// .jsonl, at most 1024 characters, no control characters, never a network or device
+// path (stat-ing one makes Windows contact the host). Without one that passes, no id
+// counts and nothing is asked. At most LOOPS_CHECKED ids are looked at per turn,
+// so a huge events file costs a bounded number of lstat calls: past the cap the ask
+// is smaller, never bigger.
+//
+// The command carries --project-dir (A1): the run this hook found may live under
+// payload.cwd (a worktree) while CLAUDE_PROJECT_DIR, which loop-result falls back
+// to, still names the original checkout - the result would land in the wrong
+// project, or nowhere. The model reads the command as text to run, and payload.cwd
+// is payload data: a path that is not absolute, or holds a control, bidi or format
+// character, a quote, a backtick or a dollar sign, gets no flag at all, and nothing
+// of it is printed. (questions.js's CONTROL lets \t, \n and \r through, so this
+// regex is its own.)
 const LOOPS_MAX_PUSHES = 2;
 const LOOPS_SHOWN = 10;
+const LOOPS_CHECKED = 200;
+const TRANSCRIPT_MAX_CHARS = 1024;
+const CONTROL_CHARS = /[\u0000-\u001F\u007F-\u009F]/;
+const UNSAFE_IN_COMMAND = /[\u0000-\u001F\u007F-\u009F؜‎‏‧-‮⁦-⁩"`$]/;
+
+/** The session folder (transcript_path minus .jsonl), or null when the payload's
+ *  transcript_path is not one this hook will look beside. */
+function sessionFolder() {
+  if (!payload || typeof payload !== 'object' || !Object.prototype.hasOwnProperty.call(payload, 'transcript_path')) return null;
+  const transcript = payload.transcript_path;
+  if (
+    typeof transcript !== 'string' ||
+    transcript.length > TRANSCRIPT_MAX_CHARS ||
+    !transcript.endsWith('.jsonl') ||
+    CONTROL_CHARS.test(transcript) ||
+    isNetworkOrDevicePath(transcript) ||
+    !path.isAbsolute(transcript)
+  ) {
+    return null;
+  }
+  return transcript.slice(0, -'.jsonl'.length);
+}
+
+/** The ids, of the first LOOPS_CHECKED, whose transcript sits in this session's
+ *  subagents folder as a plain file. The folder is checked for a link once;
+ *  each file then costs one lstat, and a link in its place is not a file. */
+function withSessionTranscript(ids) {
+  const session = sessionFolder();
+  if (session === null) return [];
+  const subagents = path.join(session, 'subagents');
+  if (crossesLink(session, subagents)) return [];
+  return ids.slice(0, LOOPS_CHECKED).filter((id) => {
+    try {
+      return fs.lstatSync(path.join(subagents, `agent-${id}.jsonl`)).isFile();
+    } catch (error) {
+      return false;
+    }
+  });
+}
+
+/** ` --project-dir "<dir>"`, or nothing when the folder is not safe to print. */
+const projectDirFlag = (dir) =>
+  typeof dir === 'string' && path.isAbsolute(dir) && !UNSAFE_IN_COMMAND.test(dir)
+    ? ` --project-dir "${dir.replace(/\\/g, '/')}"`
+    : '';
 if (live && String(process.env.TASK_FLOW_METRICS || '').toLowerCase() !== 'off') {
   try {
     const metricsPath = path.join(__dirname, '..', 'scripts', 'metrics.js');
     const owed = require(metricsPath).loopsWithoutResult(projectDir, stateDir, live.$dir, live);
     // the reader only hands back agent ids; checked again here, where the text leaves
-    const ids = Array.isArray(owed)
-      ? owed.filter((id) => typeof id === 'string' && AGENT_ID.test(id) && !runningBackground.has(id))
-      : [];
+    const ids = withSessionTranscript(
+      Array.isArray(owed) ? owed.filter((id) => typeof id === 'string' && AGENT_ID.test(id) && !runningBackground.has(id)) : []
+    );
     if (ids.length > 0) {
       const sessionKey = String(payload.session_id || 'nosession').replace(/[^A-Za-z0-9_-]/g, '');
       const guardPath = guardFile('loops', sessionKey);
@@ -355,7 +430,7 @@ if (live && String(process.env.TASK_FLOW_METRICS || '').toLowerCase() !== 'off')
         const more = ids.length > LOOPS_SHOWN ? ` (the first ${LOOPS_SHOWN} of ${ids.length})` : '';
         keepGoing(
           `run "${live.$dir}" has ${ids.length} subagent ${ids.length === 1 ? 'loop' : 'loops'} with no recorded result: ${shown}${more}.`,
-          `Record each one now: node "${metricsPath.replace(/\\/g, '/')}" loop-result --slug ${live.$dir} ` +
+          `Record each one now: node "${metricsPath.replace(/\\/g, '/')}" loop-result --slug ${live.$dir}${projectDirFlag(projectDir)} ` +
             '--agent <id> --outcome ok|retry|failed|unknown, adding --tests, --critical, --required, --round, ' +
             '--phase and --task when known. Record an id you do not recognise with --outcome unknown. Then carry on.'
         );

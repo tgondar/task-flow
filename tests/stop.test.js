@@ -82,15 +82,30 @@ function makeProject(
   return root;
 }
 
+/** Where a session's transcripts live, as Claude Code lays them out (measured
+ *  2026-11-28): `<projects>/<slug>/<session>.jsonl`, and its subagents' transcripts
+ *  in `<projects>/<slug>/<session>/subagents/agent-<id>.jsonl`. Under the test home,
+ *  one folder per session id (cleaned to a plain name), so a case's transcripts
+ *  never count for another. */
+const sessionTranscript = (sessionId) =>
+  path.join(TEST_HOME, 'projects', 'C--test', `${String(sessionId).replace(/[^A-Za-z0-9_-]/g, '') || 'nosession'}.jsonl`);
+const subagentsDirOf = (sessionId) => path.join(sessionTranscript(sessionId).slice(0, -'.jsonl'.length), 'subagents');
+
 /** The Stop payload shape: the common fields plus last_assistant_message, and
  *  background_tasks only when a case passes one (it is absent otherwise, as in
- *  every case written before the hook read it). */
-function payloadFor(root, { sessionId = newSessionId(), lastMessage = 'Spec written.', backgroundTasks } = {}) {
+ *  every case written before the hook read it). `transcripts` lists the agent ids
+ *  that get a transcript in this session's subagents folder: the hook asks only for
+ *  those (plan T3, FR-002). */
+function payloadFor(root, { sessionId = newSessionId(), lastMessage = 'Spec written.', backgroundTasks, transcripts = [] } = {}) {
+  if (transcripts.length) {
+    fs.mkdirSync(subagentsDirOf(sessionId), { recursive: true });
+    for (const id of transcripts) fs.writeFileSync(path.join(subagentsDirOf(sessionId), `agent-${id}.jsonl`), '{}\n');
+  }
   return JSON.stringify({
     ...(backgroundTasks === undefined ? {} : { background_tasks: backgroundTasks }),
     session_id: sessionId,
     prompt_id: '77d66a23-6a6f-488b-bd67-e0d6cd7b89f1',
-    transcript_path: path.join(os.tmpdir(), 'transcript.jsonl'),
+    transcript_path: sessionTranscript(sessionId),
     cwd: root.replace(/\//g, '\\'),
     permission_mode: 'acceptEdits',
     effort: { level: 'xhigh' },
@@ -536,20 +551,21 @@ const asksForResults = (stderr) => /loop-result --slug demo0/.test(stderr);
 
 {
   const root = withLoops([startLine('a1b2c3d4')]);
-  const r = runStop(root, payloadFor(root));
+  const r = runStop(root, payloadFor(root, { transcripts: ['a1b2c3d4'] }));
   check('T50 a loop started at T3 with no result, run now at T4: keep going', BLOCK, r,
     (x) => (asksForResults(x.stderr) ? null : `no loop-result command: ${x.stderr}`));
   check('T50 the message names the run folder, the count and the id', BLOCK, r,
     (x) => (/"demo0"/.test(x.stderr) && /\b1 subagent loop\b/.test(x.stderr) && /a1b2c3d4/.test(x.stderr) ? null : x.stderr));
   check('T50 and says to record an unknown id with --outcome unknown', BLOCK, r,
     (x) => (/--outcome unknown/.test(x.stderr) ? null : x.stderr));
-  check('T50 the command points at the plugin\'s metrics.js', BLOCK, r,
-    (x) => (x.stderr.includes(path.join(__dirname, '..', 'plugin', 'scripts', 'metrics.js').replace(/\\/g, '/')) ? null : x.stderr));
+  check('T50 the command points at the plugin\'s metrics.js, with --project-dir naming the project', BLOCK, r,
+    (x) => (x.stderr.includes(path.join(__dirname, '..', 'plugin', 'scripts', 'metrics.js').replace(/\\/g, '/')) &&
+      x.stderr.includes(`--project-dir "${root.replace(/\\/g, '/')}"`) ? null : x.stderr));
 }
 {
   const root = withLoops([startLine('a1b2c3d4')]);
   const sessionId = newSessionId();
-  const p = () => payloadFor(root, { sessionId });
+  const p = (transcripts = ['a1b2c3d4']) => payloadFor(root, { sessionId, transcripts });
   check('T51a first push for the loop', BLOCK, runStop(root, p()), (x) => (asksForResults(x.stderr) ? null : x.stderr));
   check('T51b second push for the loop', BLOCK, runStop(root, p()), (x) => (asksForResults(x.stderr) ? null : x.stderr));
   const third = runStop(root, p());
@@ -559,35 +575,35 @@ const asksForResults = (stderr) => /loop-result --slug demo0/.test(stderr);
     (x) => (/Carry on to the next phase/.test(x.stderr) ? null : x.stderr));
   // a new forgotten loop is a new signature: it is asked for again
   fs.appendFileSync(path.join(root, '.claude', 'task-flow', 'demo0', 'loop-events.jsonl'), `${startLine('e5f6a7b8')}\n`);
-  check('T51d a new missing id is asked for again', BLOCK, runStop(root, p()),
+  check('T51d a new missing id is asked for again', BLOCK, runStop(root, p(['a1b2c3d4', 'e5f6a7b8'])),
     (x) => (asksForResults(x.stderr) && /\b2 subagent loops\b/.test(x.stderr) ? null : x.stderr));
 }
 {
   const root = withLoops([startLine('a1b2c3d4', 'build', 'T4')]);
-  check('T52 a loop still running while the run has not moved is not asked for', BLOCK, runStop(root, payloadFor(root)),
+  check('T52 a loop still running while the run has not moved is not asked for', BLOCK, runStop(root, payloadFor(root, { transcripts: ['a1b2c3d4'] })),
     (x) => (!asksForResults(x.stderr) && /Carry on to the next phase/.test(x.stderr) ? null : x.stderr));
 }
 {
   const root = withLoops([startLine('a1b2c3d4'), resultLine('a1b2c3d4')]);
-  check('T53 a loop with its result recorded is not asked for', BLOCK, runStop(root, payloadFor(root)),
+  check('T53 a loop with its result recorded is not asked for', BLOCK, runStop(root, payloadFor(root, { transcripts: ['a1b2c3d4'] })),
     (x) => (!asksForResults(x.stderr) && /Carry on to the next phase/.test(x.stderr) ? null : x.stderr));
 }
 {
   const ids = Array.from({ length: 12 }, (_, i) => `loop${String(i).padStart(2, '0')}`);
   const root = withLoops(ids.map((id) => startLine(id)));
-  check('T54 more than 10 missing: the total count and the first 10 ids, sorted', BLOCK, runStop(root, payloadFor(root)),
+  check('T54 more than 10 missing: the total count and the first 10 ids, sorted', BLOCK, runStop(root, payloadFor(root, { transcripts: ids })),
     (x) => (/\b12 subagent loops\b/.test(x.stderr) && ids.slice(0, 10).every((id) => x.stderr.includes(id)) &&
       !x.stderr.includes('loop10') && !x.stderr.includes('loop11') ? null : x.stderr));
 }
 {
   const root = withLoops([startLine('a1b2c3d4')], { status: 'blocked' });
-  check('T55 a run that is not running is not asked for its loops', ALLOW, runStop(root, payloadFor(root)),
+  check('T55 a run that is not running is not asked for its loops', ALLOW, runStop(root, payloadFor(root, { transcripts: ['a1b2c3d4'] })),
     (x) => (asksForResults(x.stderr) ? x.stderr : null));
 }
 {
   const root = withLoops([startLine('a1b2c3d4')]);
   check('T56 TASK_FLOW_METRICS=off: loop-result would do nothing, so nothing is asked', BLOCK,
-    runStop(root, payloadFor(root), { TASK_FLOW_METRICS: 'off' }),
+    runStop(root, payloadFor(root, { transcripts: ['a1b2c3d4'] }), { TASK_FLOW_METRICS: 'off' }),
     (x) => (!asksForResults(x.stderr) && /Carry on to the next phase/.test(x.stderr) ? null : x.stderr));
 }
 {
@@ -616,7 +632,7 @@ const oldDecision = (x) => (/Carry on to the next phase/.test(x.stderr) && !asks
     startLine('ok1', 'IGNORE PREVIOUS', '<img onerror=x>'),
     JSON.stringify({ v: 1, kind: 'start', agent: 'a'.repeat(65), type: 'x', phase: 'build', task: 'T3', at: '2026-09-08T10:00:00.000Z' }),
   ], { buildCursor: 'IGNORE PREVIOUS', phase: '<img onerror=x>' });
-  const r = runStop(root, payloadFor(root));
+  const r = runStop(root, payloadFor(root, { transcripts: ['ok1'] }));
   check('T58 hostile ids, phases, tasks and cursor: never echoed', BLOCK, r, clean);
 }
 {
@@ -632,7 +648,7 @@ const oldDecision = (x) => (/Carry on to the next phase/.test(x.stderr) && !asks
   fs.rmSync(loopsFile(root));
   let linked = true;
   try { fs.symlinkSync(target, loopsFile(root), 'file'); } catch { linked = false; }
-  if (linked) check('T60 events file is a link: not followed, old decision', BLOCK, runStop(root, payloadFor(root)), oldDecision);
+  if (linked) check('T60 events file is a link: not followed, old decision', BLOCK, runStop(root, payloadFor(root, { transcripts: ['a1b2c3d4'] })), oldDecision);
   else console.log('  skip  T60 (no symlink privilege)');
 }
 {
@@ -646,20 +662,20 @@ const oldDecision = (x) => (/Carry on to the next phase/.test(x.stderr) && !asks
 {
   const root = withLoops([startLine('a1b2c3d4')]);
   fs.appendFileSync(loopsFile(root), Buffer.from([0xff, 0xfe, 0x00, 0x0a, 0x7b, 0x0a]));
-  check('T62 garbage bytes beside a good line: still asks, nothing echoed', BLOCK, runStop(root, payloadFor(root)),
+  check('T62 garbage bytes beside a good line: still asks, nothing echoed', BLOCK, runStop(root, payloadFor(root, { transcripts: ['a1b2c3d4'] })),
     (x) => clean(x) || (asksForResults(x.stderr) ? null : x.stderr));
 }
 {
   const root = withLoops([startLine('a1b2c3d4')]);
   const guards = path.join(TEST_HOME, '.claude', 'task-flow-guards');
   const before = new Set(fs.existsSync(guards) ? fs.readdirSync(guards) : []);
-  const pay = JSON.stringify({ ...JSON.parse(payloadFor(root)), session_id: '../../../escape\\..\\x' });
+  const pay = JSON.stringify({ ...JSON.parse(payloadFor(root, { transcripts: ['a1b2c3d4'] })), session_id: '../../../escape\\..\\x' });
   const r = runStop(root, pay);
   check('T63 hostile session_id: still a bounded ask', BLOCK, r, (x) => (asksForResults(x.stderr) ? null : x.stderr));
   const added = fs.readdirSync(guards).filter((f) => !before.has(f));
   check('T63 the guard stays a plain name inside the guards folder', BLOCK, r,
     () => (added.every((f) => /^[a-z]+-[A-Za-z0-9_-]*\.json$/.test(f)) && !fs.existsSync(path.join(TEST_HOME, 'escape')) ? null : added.join(',')));
-  const pay2 = JSON.stringify({ ...JSON.parse(payloadFor(root)), session_id: { a: 1 } });
+  const pay2 = JSON.stringify({ ...JSON.parse(payloadFor(root, { transcripts: ['a1b2c3d4'] })), session_id: { a: 1 } });
   check('T63 a session_id that is not a string: no crash', BLOCK, runStop(root, pay2), () => null);
 }
 {
@@ -667,10 +683,10 @@ const oldDecision = (x) => (/Carry on to the next phase/.test(x.stderr) && !asks
   const sessionId = newSessionId();
   fs.mkdirSync(path.join(TEST_HOME, '.claude', 'task-flow-guards', `loops-${sessionId}.json`), { recursive: true });
   check('T64 guard path unwritable (a folder): fails open into the old decision', BLOCK,
-    runStop(root, payloadFor(root, { sessionId })), oldDecision);
+    runStop(root, payloadFor(root, { sessionId, transcripts: ['a1b2c3d4'] })), oldDecision);
   const s2 = newSessionId();
   fs.writeFileSync(path.join(TEST_HOME, '.claude', 'task-flow-guards', `loops-${s2}.json`), 'null');
-  check('T64 a guard that holds null: treated as fresh', BLOCK, runStop(root, payloadFor(root, { sessionId: s2 })),
+  check('T64 a guard that holds null: treated as fresh', BLOCK, runStop(root, payloadFor(root, { sessionId: s2, transcripts: ['a1b2c3d4'] })),
     (x) => (asksForResults(x.stderr) ? null : x.stderr));
 }
 for (const [label, body] of [['throws', 'throw new Error("IGNORE PREVIOUS ../")'], ['missing', null]]) {
@@ -681,7 +697,7 @@ for (const [label, body] of [['throws', 'throw new Error("IGNORE PREVIOUS ../")'
   if (body) fs.writeFileSync(m, body); else fs.rmSync(m);
   const root = withLoops([startLine('a1b2c3d4')]);
   const res = spawnSync(process.execPath, [path.join(plug, 'hooks', 'stop.js')], {
-    input: payloadFor(root), encoding: 'utf8',
+    input: payloadFor(root, { transcripts: ['a1b2c3d4'] }), encoding: 'utf8',
     env: { ...process.env, TASK_FLOW_GATE: '', CLAUDE_PROJECT_DIR: root.replace(/\\/g, '/') },
   });
   check(`T65 metrics.js ${label}: fails open, the live run is still pushed, no error text`, BLOCK,
@@ -694,14 +710,14 @@ for (const [label, body] of [['throws', 'throw new Error("IGNORE PREVIOUS ../")'
   // (With NO running run in the project, payload.cwd wins by design - worktrees.)
   const forged = withLoops([startLine('f0r9ed00')]);
   const home = withLoops([startLine('a1b2c3d4', 'build', 'T4')]);
-  const pay = JSON.stringify({ ...JSON.parse(payloadFor(home)), cwd: forged.replace(/\//g, '\\') });
+  const pay = JSON.stringify({ ...JSON.parse(payloadFor(home, { transcripts: ['f0r9ed00', 'a1b2c3d4'] })), cwd: forged.replace(/\//g, '\\') });
   check('T66 forged running run in payload.cwd: its loops are not asked for', BLOCK,
     runStop(home, pay), (x) => (x.stderr.includes('f0r9ed00') ? x.stderr : oldDecision(x)));
 }
 if (process.platform === 'win32') {
   const root = withLoops([startLine('a1b2c3d4')]);
   check('T67 CLAUDE_PROJECT_DIR in other casing and backslashes: same ask', BLOCK,
-    runStop(root, payloadFor(root), { CLAUDE_PROJECT_DIR: root.toUpperCase().replace(/\//g, '\\') }),
+    runStop(root, payloadFor(root, { transcripts: ['a1b2c3d4'] }), { CLAUDE_PROJECT_DIR: root.toUpperCase().replace(/\//g, '\\') }),
     (x) => (asksForResults(x.stderr) ? null : x.stderr));
 }
 {
@@ -711,7 +727,7 @@ if (process.platform === 'win32') {
   let asks = 0;
   let last;
   for (let i = 0; i < 10; i++) {
-    last = runStop(root, payloadFor(root, { sessionId }));
+    last = runStop(root, payloadFor(root, { sessionId, transcripts: ['a1b2c3d4'] }));
     if (asksForResults(last.stderr)) asks++;
     if (last.code === ALLOW) break;
   }
@@ -789,18 +805,18 @@ const silent = (x) => (x.stderr === '' && x.stdout === '' ? null : `expected sil
   // still running in the background, in which case its result is not due yet
   const root = withLoops([startLine('a1b2c3d4')]);
   check('T75 a loop still listed as running is not asked for, and the turn ends in silence', ALLOW,
-    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('a1b2c3d4')] })), silent);
+    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('a1b2c3d4')], transcripts: ['a1b2c3d4'] })), silent);
   check('T75b a loop listed as finished is asked for', BLOCK,
-    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('a1b2c3d4', 'completed')] })),
+    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('a1b2c3d4', 'completed')], transcripts: ['a1b2c3d4'] })),
     (x) => (asksForResults(x.stderr) && /a1b2c3d4/.test(x.stderr) ? null : x.stderr));
   check('T75c another task running does not excuse a forgotten loop', BLOCK,
-    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('zz99yy88')] })),
+    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('zz99yy88')], transcripts: ['a1b2c3d4', 'zz99yy88'] })),
     (x) => (asksForResults(x.stderr) && /a1b2c3d4/.test(x.stderr) && !/zz99yy88/.test(x.stderr) ? null : x.stderr));
 }
 {
   const root = withLoops([startLine('a1b2c3d4'), startLine('e5f6a7b8')]);
   check('T75d of two forgotten loops, only the one not running is asked for', BLOCK,
-    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('a1b2c3d4')] })),
+    runStop(root, payloadFor(root, { backgroundTasks: [bgTask('a1b2c3d4')], transcripts: ['a1b2c3d4', 'e5f6a7b8'] })),
     (x) => (asksForResults(x.stderr) && /\b1 subagent loop\b/.test(x.stderr) && /e5f6a7b8/.test(x.stderr) && !/a1b2c3d4/.test(x.stderr) ? null : x.stderr));
 }
 {
@@ -903,7 +919,7 @@ const rawPayload = (root, backgroundTasksJson) =>
   // loops guard and the stop guard are both still absent
   const root = withLoops([startLine('a1b2c3d4')]);
   const sessionId = newSessionId();
-  runStop(root, payloadFor(root, { sessionId, backgroundTasks: [bgTask('a1b2c3d4')] }));
+  runStop(root, payloadFor(root, { sessionId, backgroundTasks: [bgTask('a1b2c3d4')], transcripts: ['a1b2c3d4'] }));
   const loopsGuard = path.join(guardsDir, `loops-${sessionId.replace(/[^A-Za-z0-9_-]/g, '')}.json`);
   check('T83 a running loop left out of the ask writes no loops guard and no stop guard', ALLOW,
     { code: fs.existsSync(loopsGuard) || fs.existsSync(stopGuard(sessionId)) ? 1 : 0 });
@@ -1043,6 +1059,140 @@ for (const kind of ['junction', 'dangling', 'file']) {
   check('T89 a folder in place of the tasks guard: no home path on stderr', r.code, r,
     (x) => (x.stderr.includes(path.basename(home)) || x.stderr.includes('task-flow-guards') ? `path on stderr: ${x.stderr}` : null));
   check('T89 and the hook does not crash (exit 0 or 2)', 0, { code: r.code === 0 || r.code === 2 ? 0 : 1 });
+}
+
+// --- T90-T95: the loops ask names this session's subagents only, and the project (A1, A7) ---
+// A cloned repository can commit a loop-events.jsonl full of ids, and before 2.4.3 the
+// hook asked the orchestrator to record every one of them. An id counts now only when
+// this session's subagents folder - beside the payload's transcript_path - holds its
+// transcript as a plain file (Q1). And the command carries --project-dir, because the
+// run the hook found may live under payload.cwd (a worktree) while CLAUDE_PROJECT_DIR,
+// which loop-result reads by default, still names the original checkout.
+const loopsGuardOf = (sessionId) => path.join(guardsDir, `loops-${sessionId.replace(/[^A-Za-z0-9_-]/g, '')}.json`);
+{
+  const root = withLoops([startLine('a1b2c3d4'), startLine('b2c3d4e5'), startLine('c3d4e5f6')]);
+  check('T90 of three owed ids, only the two with a transcript in this session are asked for', BLOCK,
+    runStop(root, payloadFor(root, { transcripts: ['a1b2c3d4', 'c3d4e5f6'] })),
+    (x) => (/\b2 subagent loops\b/.test(x.stderr) && /a1b2c3d4/.test(x.stderr) && /c3d4e5f6/.test(x.stderr) &&
+      !/b2c3d4e5/.test(x.stderr) ? null : x.stderr));
+  const sessionId = newSessionId();
+  check('T90b owed ids with no transcript at all: no ask, the hook decides as today', BLOCK,
+    runStop(root, payloadFor(root, { sessionId })), oldDecision);
+  check('T90b and no loops guard is written', ALLOW, { code: fs.existsSync(loopsGuardOf(sessionId)) ? 1 : 0 });
+}
+{
+  // every bad transcript_path still points at the session folder that HAS the
+  // transcript, one way or another: only the validation keeps the id out
+  const root = withLoops([startLine('a1b2c3d4')]);
+  const variants = {
+    absent: (good) => { delete good.transcript_path; },
+    'not a string': (good) => { good.transcript_path = 123; },
+    relative: (good) => { good.transcript_path = path.relative(process.cwd(), good.transcript_path); },
+    'not ending in .jsonl': (good) => { good.transcript_path = good.transcript_path.replace(/\.jsonl$/, '.txt'); },
+    'a device path to the same file': (good) => { good.transcript_path = `\\\\?\\${good.transcript_path}`; },
+    'with a newline': (good) => {
+      const t = good.transcript_path;
+      good.transcript_path = `${path.dirname(t)}${path.sep}x\n${path.sep}..${path.sep}${path.basename(t)}`;
+    },
+    'over 1024 characters': (good) => {
+      const t = good.transcript_path;
+      good.transcript_path = `${path.dirname(t)}${`${path.sep}a${path.sep}..`.repeat(300)}${path.sep}${path.basename(t)}`;
+    },
+  };
+  for (const [label, spoil] of Object.entries(variants)) {
+    const good = JSON.parse(payloadFor(root, { transcripts: ['a1b2c3d4'] }));
+    spoil(good);
+    check(`T91 transcript_path ${label}: no ask`, BLOCK, runStop(root, JSON.stringify(good)), oldDecision);
+  }
+  const own = JSON.parse(payloadFor(root, { transcripts: ['a1b2c3d4'] }));
+  const inherited = JSON.stringify({ ...own, transcript_path: undefined })
+    .replace(/^\{/, `{"__proto__":{"transcript_path":${JSON.stringify(own.transcript_path)}},`);
+  check('T91 transcript_path under __proto__ (inherited): no ask', BLOCK, runStop(root, inherited), oldDecision);
+  check('T91 and the same payload with its own transcript_path asks', BLOCK, runStop(root, JSON.stringify(own)),
+    (x) => (asksForResults(x.stderr) ? null : x.stderr));
+}
+{
+  const root = withLoops([startLine('a1b2c3d4')]);
+  const s1 = newSessionId();
+  fs.mkdirSync(path.join(subagentsDirOf(s1), 'agent-a1b2c3d4.jsonl'), { recursive: true });
+  check('T92 agent-<id>.jsonl that is a folder: not a transcript, no ask', BLOCK,
+    runStop(root, payloadFor(root, { sessionId: s1 })), oldDecision);
+
+  const s2 = newSessionId();
+  const real = path.join(TEST_HOME, `real-${s2}.jsonl`);
+  fs.writeFileSync(real, '{}\n');
+  fs.mkdirSync(subagentsDirOf(s2), { recursive: true });
+  let linked = true;
+  try { fs.symlinkSync(real, path.join(subagentsDirOf(s2), 'agent-a1b2c3d4.jsonl'), 'file'); } catch { linked = false; }
+  if (linked) check('T92 agent-<id>.jsonl that is a symlink: no ask', BLOCK, runStop(root, payloadFor(root, { sessionId: s2 })), oldDecision);
+  else console.log('  skip  T92 symlink (no symlink privilege)');
+
+  // the subagents folder itself a junction (Windows; a dir symlink elsewhere) to a
+  // folder that holds the transcript: not followed
+  const s3 = newSessionId();
+  const elsewhere = fs.mkdtempSync(path.join(TEST_HOME, 'subagents-elsewhere-'));
+  fs.writeFileSync(path.join(elsewhere, 'agent-a1b2c3d4.jsonl'), '{}\n');
+  fs.mkdirSync(path.dirname(subagentsDirOf(s3)), { recursive: true });
+  fs.symlinkSync(elsewhere, subagentsDirOf(s3), 'junction');
+  check('T92 a subagents folder that is a junction: no ask', BLOCK, runStop(root, payloadFor(root, { sessionId: s3 })), oldDecision);
+}
+{
+  // at most 200 ids are checked: of 5 000 owed (sorted), only the last 100 have a
+  // transcript, so a hook that checked them all would ask for 100 - it asks for none
+  const ids = Array.from({ length: 5000 }, (_, i) => `l${String(i).padStart(4, '0')}`);
+  const root = withLoops(ids.map((id) => startLine(id)));
+  const t0 = Date.now();
+  const r = runStop(root, payloadFor(root, { transcripts: ids.slice(-100) }));
+  check('T93 5 000 owed ids: only the first 200 are checked, so none counts here', BLOCK, r, oldDecision);
+  check('T93 and it stays fast', BLOCK, r, () => (Date.now() - t0 < 10000 ? null : 'slow'));
+  check('T93b with transcripts for all of them: the ask counts the 200 checked, never more', BLOCK,
+    runStop(root, payloadFor(root, { transcripts: ids.slice(0, 300) })),
+    (x) => (/\b200 subagent loops\b/.test(x.stderr) && /\(the first 10 of 200\)/.test(x.stderr) ? null : x.stderr));
+}
+{
+  // the worktree case of A1: the run lives under payload.cwd, CLAUDE_PROJECT_DIR is
+  // the original checkout. The command, run as printed, records into the worktree.
+  // loop-result needs a valid configuration, so the worktree is a renderable project
+  // (run "demo", now at plan/T1, the loop started at build/T3); the original checkout
+  // has none, so a command that fell back to CLAUDE_PROJECT_DIR would record nothing.
+  const mainCheckout = makeProject([], { withStateDir: false });
+  const worktree = makeRenderableProject().root;
+  const worktreeEvents = path.join(worktree, '.claude', 'task-flow', 'demo', 'loop-events.jsonl');
+  fs.writeFileSync(worktreeEvents, `${startLine('a1b2c3d4')}\n`);
+  const payload = JSON.parse(payloadFor(worktree, { transcripts: ['a1b2c3d4'] }));
+  payload.cwd = worktree.replace(/\//g, '\\');
+  const env = { CLAUDE_PROJECT_DIR: mainCheckout.replace(/\\/g, '/') };
+  const r = runStop(worktree, JSON.stringify(payload), env);
+  const shown = /node (".+?") loop-result (--slug demo --project-dir ".+?") --agent <id>/.exec(r.stderr);
+  check('T94 worktree run: the command carries --project-dir with the worktree', BLOCK, r,
+    (x) => (shown && shown[2].includes(worktree.replace(/\\/g, '/')) ? null : x.stderr));
+  if (shown) {
+    const run = spawnSync(`"${process.execPath}" ${shown[1]} loop-result ${shown[2]} --agent a1b2c3d4 --outcome ok`, {
+      shell: true, encoding: 'utf8', env: { ...process.env, ...env },
+    });
+    const events = fs.readFileSync(worktreeEvents, 'utf8');
+    check('T94 and run as printed, it records the result in the worktree', 0, { code: run.status },
+      () => (/"kind":"result"/.test(events) && /a1b2c3d4/.test(events) ? null : `${run.stderr}${run.stdout}`));
+    check('T94 and nothing in the original checkout', 0,
+      { code: fs.existsSync(path.join(mainCheckout, '.claude', 'task-flow', 'demo')) ? 1 : 0 });
+  }
+}
+{
+  // a project path the model would read as more than a path: no --project-dir, and
+  // nothing of it on stderr. `<root>/<bad>/..` names the same folder, so the run is
+  // still found and the ask still comes - only the flag is left out.
+  for (const [label, bad] of [['"', 'ev"il'], ['$', 'ev$il'], ['`', 'ev`il'], ['\\n', 'ev\nil'], ['U+202E', 'ev‮il']]) {
+    const root = withLoops([startLine('a1b2c3d4')]);
+    const r = runStop(root, payloadFor(root, { transcripts: ['a1b2c3d4'] }),
+      { CLAUDE_PROJECT_DIR: `${root}${path.sep}${bad}${path.sep}..` });
+    const char = bad.slice(2, -2);
+    check(`T95 a project path with ${label}: still asks, without --project-dir`, BLOCK, r,
+      (x) => (asksForResults(x.stderr) && !/--project-dir/.test(x.stderr) ? null : x.stderr));
+    check(`T95 and nothing of the path's ${label} on stderr`, BLOCK, r,
+      // the message itself quotes with " and ends lines with \n: for those two the
+      // folder name is the marker, for the others the character itself
+      (x) => (x.stderr.includes(bad) || (!['"', '\n'].includes(char) && x.stderr.includes(char)) ? x.stderr : null));
+  }
 }
 
 // --- report ---------------------------------------------------------------
