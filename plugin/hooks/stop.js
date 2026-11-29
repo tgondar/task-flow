@@ -129,16 +129,14 @@ const isPlainFolder = (stats) => stats.isDirectory() && !stats.isSymbolicLink();
 const guardFile = (kind, sessionKey) => {
   const dir = path.join(os.homedir(), '.claude', 'task-flow-guards');
   try {
-    let stats = null;
     try {
-      stats = fs.lstatSync(dir);
+      fs.lstatSync(dir);
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
+      fs.mkdirSync(dir, { recursive: true });
     }
-    if (stats && !isPlainFolder(stats)) throw new Error(GUARDS_REFUSED);
-    if (!stats) fs.mkdirSync(dir, { recursive: true });
     if (!isPlainFolder(fs.lstatSync(dir))) throw new Error(GUARDS_REFUSED);
-  } catch (error) {
+  } catch {
     throw new Error(GUARDS_REFUSED);
   }
   return path.join(dir, `${kind}-${sessionKey}.json`);
