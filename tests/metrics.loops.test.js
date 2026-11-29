@@ -490,12 +490,17 @@ const byId = (rows, id) => rows.find((row) => row.id === id);
   check('T5: loops.jsonl unreadable -> the close goes on, no transcript read, nothing written there', blocked.code === 'closed' && opensUnreadable === 0 && fs.statSync(LOOPS).isDirectory() && fs.readdirSync(LOOPS).length === 0, `${blocked.code} ${opensUnreadable}`);
   fs.rmSync(LOOPS, { recursive: true, force: true });
 
-  // a `timeout` with the deadline unspent is a fixed ceiling, not a cut: its row is written as before
+  // a `timeout` with the deadline unspent is a fixed ceiling, not a cut: its row is written as before.
+  // "Deadline unspent" must hold whatever the machine's load: closeRun's 5 s budget runs on
+  // Date.now, and under parallel test load the 200 001-line read below can pass it, which turns
+  // the ceiling into a cut (no row, correctly) and fails the premise. So the clock stands still for
+  // these two closes - a lock is never held here, so nothing waits on the frozen clock.
+  const frozen = (fn) => { const at = realNow(); Date.now = () => at; try { return fn(); } finally { Date.now = realNow; } };
   doneRun();
   writeEvents(start('aaa1', 'task-flow:code-reviewer'));
   const many = transcriptFile('aaa1').replace('sess1', 'sess9');
   for (let i = 0; i <= metrics.CONSTANTS.MAX_TRANSCRIPT_FILES; i += 1) put(many.replace('aaa1', `pad${i}`), '\n');
-  const ceilinged = closeRun({ projectDir: PROJECT, slug: SLUG, env: {} });
+  const ceilinged = frozen(() => closeRun({ projectDir: PROJECT, slug: SLUG, env: {} }));
   const ceilRows = rowsOf(LOOPS);
   check('T5: a listing past MAX_TRANSCRIPT_FILES with time left -> the timeout row is written (fixed ceiling)', ceilinged.code === 'closed' && ceilRows.length === 1 && ceilRows[0].reason === 'timeout', JSON.stringify(ceilRows));
   fs.rmSync(path.dirname(path.dirname(many)), { recursive: true, force: true });
@@ -504,7 +509,7 @@ const byId = (rows, id) => rows.find((row) => row.id === id);
   writeEvents(start('fff6', 'general-purpose'));
   const req = (i) => `{"type":"assistant","requestId":"r${i}","message":{"usage":{"input_tokens":1,"output_tokens":1}}}`;
   put(transcriptFile('fff6'), `${Array.from({ length: 200001 }, (_, i) => req(i)).join('\n')}\n`);
-  const overflowed = closeRun({ projectDir: PROJECT, slug: SLUG, env: {} });
+  const overflowed = frozen(() => closeRun({ projectDir: PROJECT, slug: SLUG, env: {} }));
   const overRows = rowsOf(LOOPS);
   check('T5: a transcript past the request ceiling with time left -> the timeout row is written', overflowed.code === 'closed' && overRows.length === 1 && overRows[0].id === 'fff6' && overRows[0].reason === 'timeout', JSON.stringify(overRows));
   fs.rmSync(transcriptFile('fff6'), { force: true });
