@@ -796,6 +796,14 @@ security-harden Lows: the review's optional findings and nits keep §4d's
 `backlogFile` ("Lows only", decided by Telmo). `tests/skill-rules.docs.test.js`
 fails when the rule leaves §4c.
 
+**The `*.jsonl` name exception holds only for a link (2026-11-29).** Task #9, the
+first Low the §4c rule sent to the task list: the renderer dropped every refused
+`stateDir` entry named like `metrics.jsonl`/`loops.jsonl` or their `.lock`, so a
+real run folder called `x.jsonl` whose `state.json` was refused vanished from the
+skipped list and the feed instead of showing as broken. The exception now also
+needs the entry itself to be a link (`crossesLink`, one `lstat`, an error counting
+as not a link), so a real run is never hidden; run `achado-9-pasta-jsonl`.
+
 **Why each behaviour changed.** A clone chooses everything under `stateDir`, so:
 
 - **One capped `state.json` reader, no link (A4).** `config.js` `readRunState` is
