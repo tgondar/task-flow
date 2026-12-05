@@ -143,6 +143,10 @@ check('section 3 (security): only a source this run did not write closes a quest
   /Only\s+a\s+passage\s+from\s+a\s+source\s+this\s+run\s+did\s+not\s+write\s+closes\s+it\s+this\s+way/.test(docPath));
 check('section 3 (security): the sources that close it are the ones the run did not write',
   /task's\s+entry\s+in\s+the\s+task\s+list[^]*the\s+idea[^]*answered\s+decisions[^]*artifacts\s+of\s+earlier\s+runs/.test(docPath));
+// task #12 (Q16, auditor D1 Low): an earlier run's artifact counts only while this run left it alone
+check('section 3 (security): an earlier run\'s artifact this run changed does not close a question',
+  /artifacts\s+of\s+earlier\s+runs\s+that\s+this\s+run\s+has\s+not\s+changed/.test(docPath)
+  && /`git\s+log`\s+does\s+not\s+touch\s+the\s+file/.test(docPath));
 check('section 3 (security): this run\'s own spec or plan leaves it a decision in questions.json',
   /this\s+run's\s+own\s+spec\s+or\s+plan[^]*`questions\.json`\s+as\s+a\s+`decision`/.test(docPath));
 

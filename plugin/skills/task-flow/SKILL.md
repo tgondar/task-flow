@@ -871,7 +871,10 @@ the task list, sees or gets, it is a business rule; otherwise it is code.
   from a source this run did not write closes it this way: a valid entry of the
   standing answers page, the task's entry in
   the task list, the idea, the answered decisions in the questions files and
-  decision logs, and the artifacts of earlier runs. A passage from this run's own
+  decision logs, and the artifacts of earlier runs that this run has not changed
+  (this branch's `git log` does not touch the file, and the working tree has no
+  change to it): an older file the run edited or re-created could hold the answer
+  the run wrote there itself. A passage from this run's own
   spec or plan may still support the answer, but the item then goes into
   `questions.json` as a `decision`, as below: the run writes those two itself,
   and could write its answer there and quote it. For a standing answer, cite its
