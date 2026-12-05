@@ -192,11 +192,20 @@ check('C12 a language that is not a tag is refused', () => {
 // --- security: values that try to go somewhere else ---------------------------
 
 check('C13 SECURITY a task list climbing out of docsDir is refused', () => {
-  for (const escape of ['../outside.md', 'tasks/../../outside.md', '..\\outside.md']) {
+  // A backslash is a separator only on Windows; on POSIX '..\outside.md' is one file name, inside docsDir.
+  const escapes = ['../outside.md', 'tasks/../../outside.md', ...(process.platform === 'win32' ? ['..\\outside.md'] : [])];
+  for (const escape of escapes) {
     const { project } = makeProject((d) => ({ ...valid(d), tasksFile: escape }));
     const outcome = loadConfig(project, { requireExisting: false });
     assert(!outcome.ok, `${escape} accepted`);
     assert(outcome.errors.some((line) => line.startsWith('tasksFile')), outcome.errors.join('; '));
+  }
+  if (process.platform !== 'win32') {
+    // the same text on POSIX: accepted only as a file that stays inside docsDir
+    const { project, docs } = makeProject((d) => ({ ...valid(d), tasksFile: '..\\outside.md' }));
+    const outcome = loadConfig(project, { requireExisting: false });
+    assert(outcome.ok && path.dirname(outcome.config.tasksFile) === fs.realpathSync(docs),
+      `..\\outside.md on POSIX: ${outcome.ok ? outcome.config.tasksFile : outcome.errors.join('; ')}`);
   }
 });
 

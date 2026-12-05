@@ -69,8 +69,12 @@ const touched = [];
 const spied = {};
 for (const name of ['openSync', 'opendirSync', 'lstatSync', 'statSync', 'readFileSync', 'readdirSync', 'realpathSync']) {
   spied[name] = fs[name];
-  fs[name] = function spy(p, ...rest) { touched.push(typeof p === 'string' ? p : String(p)); return spied[name].call(fs, p, ...rest); };
+  fs[name] = function spy(p, ...rest) { if (!cleaning) touched.push(typeof p === 'string' ? p : String(p)); return spied[name].call(fs, p, ...rest); };
 }
+// The test's own cleanup is not the reader: on POSIX, Node 22's fs.rmSync walks a folder through the
+// public fs.lstatSync/readdirSync (Windows and newer Node use a native path), so it would be recorded.
+let cleaning = false;
+const cleanup = (p) => { cleaning = true; try { fs.rmSync(p, { recursive: true, force: true }); } finally { cleaning = false; } };
 const under = (p) => { const rel = path.relative(ROOT, path.resolve(p)); return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)); };
 
 // --- 1. projectDir hostility: always ONE folder name, never opens outside -------------
@@ -135,7 +139,7 @@ check('projectDir/cwd of the wrong type do not throw', closedShape(safe(() => re
     check('a linked projects root never throws and stays closed', closedShape(r), JSON.stringify(r));
     fs.rmSync(ROOT, { recursive: true, force: true });
   } else skip('cannot create a junction (projects root)');
-  fs.rmSync(out, { recursive: true, force: true });
+  cleanup(out);
 }
 
 // --- 3. hostile directory shapes -----------------------------------------------------------

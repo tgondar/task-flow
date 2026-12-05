@@ -96,6 +96,9 @@ const subagentsDirOf = (sessionId) => path.join(sessionTranscript(sessionId).sli
  *  every case written before the hook read it). `transcripts` lists the agent ids
  *  that get a transcript in this session's subagents folder: the hook asks only for
  *  those (plan T3, FR-002). */
+/** The cwd as Claude Code would send it on this OS: backslashes on Windows only.
+ *  On POSIX a backslash is part of a name, so '/tmp/x' -> '\tmp\x' would be no folder. */
+const nativeSeparators = (p) => (process.platform === 'win32' ? p.replace(/\//g, '\\') : p);
 function payloadFor(root, { sessionId = newSessionId(), lastMessage = 'Spec written.', backgroundTasks, transcripts = [] } = {}) {
   if (transcripts.length) {
     fs.mkdirSync(subagentsDirOf(sessionId), { recursive: true });
@@ -515,7 +518,7 @@ function withTaskList({ phaseChangedAt, tasksTime, status = 'blocked' }) {
   const mainCheckout = makeProject([], { withStateDir: false }); // opted in, no runs
   const worktree = makeProject([{ status: 'running', phase: 'build' }]);
   const payload = JSON.parse(payloadFor(worktree));
-  payload.cwd = worktree.replace(/\//g, '\\');
+  payload.cwd = nativeSeparators(worktree);
   check('T42a a running run in the worktree is still pushed despite a stale CLAUDE_PROJECT_DIR', BLOCK,
     runStop(worktree, JSON.stringify(payload), { CLAUDE_PROJECT_DIR: mainCheckout.replace(/\\/g, '/') }));
 }
@@ -1160,7 +1163,7 @@ const loopsGuardOf = (sessionId) => path.join(guardsDir, `loops-${sessionId.repl
   const worktreeEvents = path.join(worktree, '.claude', 'task-flow', 'demo', 'loop-events.jsonl');
   fs.writeFileSync(worktreeEvents, `${startLine('a1b2c3d4')}\n`);
   const payload = JSON.parse(payloadFor(worktree, { transcripts: ['a1b2c3d4'] }));
-  payload.cwd = worktree.replace(/\//g, '\\');
+  payload.cwd = nativeSeparators(worktree);
   const env = { CLAUDE_PROJECT_DIR: mainCheckout.replace(/\\/g, '/') };
   const r = runStop(worktree, JSON.stringify(payload), env);
   const shown = /node (".+?") loop-result (--slug demo --project-dir ".+?") --agent <id>/.exec(r.stderr);
