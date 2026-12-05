@@ -83,13 +83,34 @@ const LIMITS = { pageBytes: 64 * 1024, entries: 100, fieldChars: 400 };
 
 const DOCS_REFUSED = 'docsDir is not accepted by .claude/task-flow.json (see: config.js check)';
 
-// - **R3** · <rule> · «<the person's words>» · <run slug> · 2026-11-20 [· substitui R1]
+// - **R3** · <rule> · «<the person's words, with \« \» \·>» · <run slug> · 2026-11-20 [· substitui R1]
 const ENTRY_START = '- **R';
 const ENTRY_HEAD = /^- \*\*R([1-9][0-9]{0,3})\*\* · (.*)$/;
 const SEPARATOR = ' · ';
 const REPLACES = /^(?:substitui|replaces) R([1-9][0-9]{0,3})$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const RESERVED = /[·«»]/;
+/** The person's words keep their «, » and ·, escaped with one backslash (\«, \», \·):
+ *  a PT-PT answer quotes with «» all the time, and words that were refused for it
+ *  never became a standing answer. An escaped · has no space right before it, so it
+ *  never makes " · " and the split into fields stays as it was; a backslash before
+ *  anything else is an ordinary character. Only in the words: the rule is the
+ *  orchestrator's text and can be written without them. */
+const WORDS = /^«((?:[^·«»\\]|\\[·«»]|\\(?![·«»]))+)»$/;
+const escapeWords = (words) => words.replace(/[·«»]/g, (c) => `\\${c}`);
+const unescapeWords = (words) => words.replace(/\\([·«»])/g, '$1');
+
+/** A word that mixes Latin letters with Cyrillic, Greek or Armenian ones: it reads as
+ *  Latin to a model, but "ԝԝԝ.evil.com" (Cyrillic ԝ) or "mаilto:" (Cyrillic а) passes
+ *  every ASCII pattern below, and NFKD does not fold a letter of another script. A
+ *  word, not the field: "Alteração — значение" is two scripts in two words, and no
+ *  address. On the text as written, never the NFKD form, which turns a micro sign µ
+ *  (Common) into a Greek μ. Not caught: an address written wholly in look-alikes,
+ *  with no Latin letter in the word - as a plain "evil.com" is not caught either.
+ *  ponytail: three scripts, the ones with Latin look-alikes in common fonts; a UTS #39
+ *  confusables table if a whole-look-alike address ever matters. */
+const OTHER_SCRIPTS = /[\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Armenian}]/u;
+const mixesAlphabets = (text) => text.split(/\s+/).some((word) => /\p{Script=Latin}/u.test(word) && OTHER_SCRIPTS.test(word));
 
 /** Invisible characters questions.js CONTROL lets through. Here they matter
  *  more than in a questions file: one inside "https://" or "standing-answers"
@@ -153,11 +174,11 @@ function parseLine(line) {
     if (value !== undefined && value.length > LIMITS.fieldChars) return { why: `${field} is longer than ${LIMITS.fieldChars} characters` };
   }
   if (!rule.trim() || RESERVED.test(rule)) return { why: 'rule is empty or contains ·, « or »' };
-  const words = /^«([^·«»]+)»$/.exec(quoted);
-  if (!words || !words[1].trim()) return { why: 'words are not one non-empty «…» without ·, « or » inside' };
+  const words = WORDS.exec(quoted);
+  if (!words || !words[1].trim()) return { why: 'words are not one non-empty «…» with ·, « and » inside written as \\·, \\« and \\»' };
   if (!SAFE_SEGMENT.test(run)) return { why: 'run is not a run folder name' };
   if (!isRealDate(date)) return { why: 'date is not a real yyyy-MM-dd date' };
-  const entry = { id: `R${head[1]}`, rule, words: words[1], run, date };
+  const entry = { id: `R${head[1]}`, rule, words: unescapeWords(words[1]), run, date };
   if (tail !== undefined) {
     const replaces = REPLACES.exec(tail);
     if (!replaces) return { why: 'the last field is not "substitui R<m>" or "replaces R<m>"' };
@@ -190,11 +211,19 @@ function parsePage(text) {
       // mark; NFKC composed it back and the mark stayed, Security D4). Only for
       // this check: the entry keeps its own text, a line is never rejected just
       // because the form differs, and parsing never sees it (a fullwidth digit
-      // in "substitui R1" stays a rejected line, D2).
-      const field = ['rule', 'words'].find((name) => pattern.test(entry[name])
-        || pattern.test(entry[name].normalize('NFKD').replace(/\p{M}/gu, '')));
+      // in "substitui R1" stays a rejected line, D2). Backslashes are dropped from
+      // the check form too: one between ':' and '//' ("https:\//"), in "www\." or
+      // in "standing\-answers" split the pattern while the model still reads it,
+      // and the words now carry escapes. A form of its own, after the one without
+      // marks: that one is what catches a UNC "\\" with a mark between.
+      const field = ['rule', 'words'].find((name) => {
+        const unmarked = entry[name].normalize('NFKD').replace(/\p{M}/gu, '');
+        return pattern.test(entry[name]) || pattern.test(unmarked) || pattern.test(unmarked.replace(/\\/g, ''));
+      });
       if (field) return result.suspicious.push({ id: entry.id, why: `${field} ${why}` });
     }
+    const mixed = ['rule', 'words'].find((name) => mixesAlphabets(entry[name]));
+    if (mixed) return result.suspicious.push({ id: entry.id, why: `${mixed} mixes Latin letters with Cyrillic, Greek or Armenian ones in one word` });
     accepted.push(entry);
   });
   // The first accepted entry on the page that replaces an id is the one named.
@@ -386,7 +415,7 @@ function nextPage(text, { rule, words, slug, date, replaces, strings }) {
   if (body && !body.endsWith('\n')) body += eol;
   if (!marker) body += markerLine + eol;
   const tail = replaces ? `${SEPARATOR}${strings.replaces} ${replaces}` : '';
-  body += `- **R${n}** · ${rule} · «${words}» · ${slug} · ${date}${tail}${eol}`;
+  body += `- **R${n}** · ${rule} · «${escapeWords(words)}» · ${slug} · ${date}${tail}${eol}`;
   return { text: bom + body, id: `R${n}`, created, markerMissing: !created && !marker };
 }
 
@@ -443,7 +472,7 @@ function promote({ projectDir, slug, item, rule, replaces }) {
   const date = localDate();
 
   // Each field through the reader on its own, so the refusal can name it.
-  const probe = (r, w) => parsePage(`- **R1** · ${r} · «${w}» · ${slug} · ${date}`);
+  const probe = (r, w) => parsePage(`- **R1** · ${r} · «${escapeWords(w)}» · ${slug} · ${date}`);
   for (const [field, result] of [['The rule', probe(cleanRule, 'x')], [`The words from ${item}'s answer`, probe('x', words)]]) {
     const bad = result.rejected[0] || result.suspicious[0];
     if (bad) throw new Error(`${field} would not be accepted by the reader: ${bad.why}`);
