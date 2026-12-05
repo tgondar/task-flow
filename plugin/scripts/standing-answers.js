@@ -95,8 +95,12 @@ const RESERVED = /[·«»]/;
  *  never became a standing answer. An escaped · has no space right before it, so it
  *  never makes " · " and the split into fields stays as it was; a backslash before
  *  anything else is an ordinary character. Only in the words: the rule is the
- *  orchestrator's text and can be written without them. */
-const WORDS = /^«((?:[^·«»\\]|\\[·«»]|\\(?![·«»]))+)»$/;
+ *  orchestrator's text and can be written without them. A backslash right before
+ *  the closing » is read as itself when nothing else fits: a page written before
+ *  the escapes could end the words with one («C:\temp\»), and the writer leaves a
+ *  trailing backslash as it is. The three branches never overlap: no backtracking
+ *  blow-up on a 400-character field. */
+const WORDS = /^«((?:[^·«»\\]|\\[·«»]|\\(?![·«»]))*\\?)»$/;
 const escapeWords = (words) => words.replace(/[·«»]/g, (c) => `\\${c}`);
 const unescapeWords = (words) => words.replace(/\\([·«»])/g, '$1');
 
@@ -105,12 +109,16 @@ const unescapeWords = (words) => words.replace(/\\([·«»])/g, '$1');
  *  every ASCII pattern below, and NFKD does not fold a letter of another script. A
  *  word, not the field: "Alteração — значение" is two scripts in two words, and no
  *  address. On the text as written, never the NFKD form, which turns a micro sign µ
- *  (Common) into a Greek μ. Not caught: an address written wholly in look-alikes,
- *  with no Latin letter in the word - as a plain "evil.com" is not caught either.
- *  ponytail: three scripts, the ones with Latin look-alikes in common fonts; a UTS #39
- *  confusables table if a whole-look-alike address ever matters. */
+ *  (Common) into a Greek μ - so the other scripts are looked for as written, while
+ *  the Latin side is looked for after NFKD too: math-alphabet and fullwidth letters
+ *  ("𝐦а𝐢𝐥𝐭𝐨:", "ｍаilto:") are Common as written and Latin once folded. Not caught: an
+ *  address written wholly in look-alikes, with no Latin letter in the word - as a
+ *  plain "evil.com" is not caught either. ponytail: three scripts, the ones with
+ *  Latin look-alikes in common fonts; a UTS #39 confusables table if a
+ *  whole-look-alike address ever matters. */
 const OTHER_SCRIPTS = /[\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Armenian}]/u;
-const mixesAlphabets = (text) => text.split(/\s+/).some((word) => /\p{Script=Latin}/u.test(word) && OTHER_SCRIPTS.test(word));
+const mixesAlphabets = (text) => text.split(/\s+/).some((word) => OTHER_SCRIPTS.test(word)
+  && /\p{Script=Latin}/u.test(word.normalize('NFKD')));
 
 /** Invisible characters questions.js CONTROL lets through. Here they matter
  *  more than in a questions file: one inside "https://" or "standing-answers"

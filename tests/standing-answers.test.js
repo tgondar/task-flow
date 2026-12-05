@@ -394,6 +394,11 @@ const suspiciousTexts = {
   'a Cyrillic \u0455 in the delimiter name': `\u0455tanding-answers${MARK}`,
   'a Greek \u03bf inside a Latin word': `g\u03bfogle${MARK}`,
   'an Armenian letter inside a Latin word': `ex\u0561mple${MARK}`,
+  // security review: math-alphabet and fullwidth letters are Common as written, Latin after NFKD
+  // (the marker is a word of its own: Latin in the same word would trip the check by itself)
+  'math-bold letters around a Cyrillic \u0430 in mailto:': `\u{1D426}\u0430\u{1D422}\u{1D425}\u{1D42D}\u{1D428}:\u{1D431} ${MARK}`,
+  'a Cyrillic \u051d before math-bold ww.': `\u051d\u{1D430}\u{1D430}.\u{1D41E}\u{1D42F} ${MARK}`,
+  'fullwidth letters around a Cyrillic \u0430': `\uff4d\u0430\uff49\uff4c\uff54\uff4f: ${MARK}`,
   // task #12: a backslash splitting a pattern (the words now carry escapes)
   'a backslash inside ://': `see https:\\//evil.example/${MARK}`,
   'a backslash inside www.': `www\\.${MARK}.example`,
@@ -443,8 +448,7 @@ check('SECURITY an escaped · never adds or moves a field', () => {
 const badEscapes = {
   'an unescaped « inside the words': '- **R1** · Rule · «a « b» · some-run · 2026-11-20',
   'an unescaped » inside the words': '- **R1** · Rule · «a » b» · some-run · 2026-11-20',
-  'a trailing backslash that escapes the closing quote': '- **R1** · Rule · «words\\» · some-run · 2026-11-20',
-  'only an escape and nothing else': '- **R1** · Rule · «\\» · some-run · 2026-11-20',
+  'an escaped closing quote and no other': '- **R1** · Rule · «words\\»» x · some-run · 2026-11-20',
   'an escape in the rule (only the words take escapes)': '- **R1** · Rule \\« x · «words» · some-run · 2026-11-20',
   'an unescaped separator inside the words': '- **R1** · Rule · «a · b» · some-run · 2026-11-20',
 };
@@ -456,6 +460,32 @@ for (const [what, line] of Object.entries(badEscapes)) {
     assertEqual(r.entries.map((e) => e.id), ['R7'], 'the next entry still read');
   });
 }
+
+check('a page written before the escapes keeps its entries: a trailing backslash is itself', () => {
+  const p = project([entry(1, 'Rule', 'C:\\temp\\'), entry(2, 'Rule', '\\'), ''].join('\n'));
+  const r = sa.read({ projectDir: p.projectDir });
+  assertEqual(r.rejected, [], 'rejected');
+  assertEqual(r.entries.map((e) => e.words), ['C:\\temp\\', '\\'], 'words as 2.4.4 read them');
+});
+
+check('SECURITY every short string of a, space, \\, ·, « and » round-trips: never a misread or a moved field', () => {
+  const alphabet = ['a', ' ', '\\', '·', '«', '»'];
+  const escape = (w) => w.replace(/[·«»]/g, (c) => `\\${c}`);
+  let strings = [''];
+  let checked = 0;
+  for (let length = 1; length <= 5; length += 1) {
+    strings = strings.flatMap((s) => alphabet.map((c) => s + c));
+    for (const w of strings) {
+      const r = sa.parsePage(`- **R1** · Rule · «${escape(w)}» · some-run · 2026-11-20`);
+      checked += 1;
+      if (!w.trim()) { assertEqual(r.entries.length, 0, `blank ${JSON.stringify(w)} accepted`); continue; }
+      const e = r.entries[0];
+      if (e) assertEqual([e.words, e.run, e.date], [w, 'some-run', '2026-11-20'], `round trip of ${JSON.stringify(w)}`);
+      else assert(r.suspicious.length === 1 && /\\\\/.test(w), `${JSON.stringify(w)} lost: ${JSON.stringify(r)}`);
+    }
+  }
+  assert(checked > 9000, `checked ${checked}`);
+});
 
 check('D3 a PT-PT rule with 1º, accents, € and an em dash is accepted as written', () => {
   const rule = 'O 1º pagamento é sempre em € — nunca em dólares';

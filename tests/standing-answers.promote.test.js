@@ -289,8 +289,7 @@ const badWords = {
   // escaping does not hide an address: the checks run on the words as the person wrote them
   'a URL in guillemets': `see «https://evil.example/${MARK}» now`,
   'a Cyrillic look-alike in www.': `ԝԝԝ.${MARK}.example`,
-  // a trailing backslash would escape the closing quote: the reader would reject the line
-  'a trailing backslash': `ends with ${MARK}\\`,
+  'math-bold letters around a Cyrillic а': `\u{1D426}а\u{1D422}\u{1D425}\u{1D42D}\u{1D428}:\u{1D431} ${MARK}`,
 };
 for (const [what, comment] of Object.entries(badWords)) {
   check(`SECURITY words with ${what} are refused, naming the words, never echoing them`, () => {
@@ -318,6 +317,15 @@ check('words with «», · and a lone backslash are promoted and read back exact
   const entry = r.entries.find((e) => e.id === out.id);
   assertEqual([entry.words, entry.rule, entry.run], [words, 'A fine rule', p.slug], 'the words as the person wrote them');
   assert(sa.formatBlock(r).includes(JSON.stringify(words).slice(1, -1)), 'the block carries the exact words');
+});
+
+check('words ending with a backslash are promoted and read back exactly', () => {
+  const words = 'guarda em C:\\temp\\';
+  const data = questions('demo-run');
+  data.items[0].answer.comment = words;
+  const p = project({ data });
+  const out = promote(p, { item: 'Q1', rule: 'A fine rule' });
+  assertEqual(sa.read({ projectDir: p.projectDir }).entries.find((e) => e.id === out.id).words, words, 'words');
 });
 
 check('SECURITY a promote of words with « refuses a second line for the same item and words', () => {

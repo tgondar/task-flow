@@ -871,15 +871,21 @@ other three, decided by Telmo where there was a choice:
   `\·`, and the reader gives back the exact words. An escaped `·` has no space right
   before it, so it never forms the `" · "` the fields are split on; an escape cannot
   add or move a field. Only the words take escapes: the rule is the orchestrator's
-  text and is written without them. A backslash right before the closing quote
-  would escape it, so `promote` refuses such words (its probe already runs the
-  reader). Swapping the characters for look-alikes was the other option: simpler,
-  but the words would no longer be the user's.
+  text and is written without them. A backslash right before the closing quote is
+  read as itself when nothing else fits, because a page written before the escapes
+  could end the words with one (`«C:\temp\»`) and would otherwise lose that entry on
+  the upgrade (found by the security review). An exhaustive test runs every string
+  of up to five characters of `a`, space, `\`, `·`, `«` and `»` through the writer's
+  escaping and the reader: none is misread or moves a field. Swapping the characters
+  for look-alikes was the other option: simpler, but the words would no longer be
+  the user's.
 - **A word that mixes alphabets is suspicious.** `ԝԝԝ.evil.com` (Cyrillic ԝ) or
   `mаilto:` (Cyrillic а) passed every ASCII pattern, and NFKD does not fold a letter
   of another script. A word, not a field, with Latin letters and Cyrillic, Greek or
-  Armenian ones now marks the entry suspicious. On the text as written, since NFKD
-  turns the micro sign µ into a Greek μ. Not caught: an address written wholly in
+  Armenian ones now marks the entry suspicious. The other scripts are looked for
+  on the text as written, since NFKD turns the micro sign µ into a Greek μ; the
+  Latin side also after NFKD, since math-alphabet and fullwidth letters
+  (`𝐦а𝐢𝐥𝐭𝐨:`) are Common as written (found by the security review). Not caught: an address written wholly in
   look-alikes, as a plain `evil.com` is not caught either; a UTS #39 confusables
   table was weighed and not done. The patterns' check form now also drops
   backslashes, so `https:\//` or `standing\-answers` no longer splits a pattern.

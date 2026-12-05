@@ -10,10 +10,11 @@ shows with the top entry to know whether your install is current.
 - **Standing answers keep the user's «, » and ·**: `promote` writes them escaped
   (`\«`, `\»`, `\·`) and the reader gives back the exact words. Before, an answer
   that quoted with «» was refused and never became a standing answer. An escape
-  never adds or moves a field.
+  never adds or moves a field, and a page written by 2.4.4 reads as before (a
+  backslash right before the closing » is itself).
 - **A word mixing alphabets makes an entry suspicious**: Latin letters with
-  Cyrillic, Greek or Armenian ones in one word (`ԝԝԝ.evil.com`, `mаilto:`) no
-  longer slip past the address checks, and a backslash inside `https:\//`,
+  Cyrillic, Greek or Armenian ones in one word (`ԝԝԝ.evil.com`, `mаilto:`, also
+  with math-alphabet or fullwidth Latin) no longer slip past the address checks, and a backslash inside `https:\//`,
   `www\.` or `standing\-answers` no longer splits a pattern.
 - **§3: an earlier run's artifact closes a question only if this run left it
   alone** (no change on the branch or in the working tree), so a run cannot write
