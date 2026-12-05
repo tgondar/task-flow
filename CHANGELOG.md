@@ -5,6 +5,20 @@ Every change to `plugin/` raises the `version` in
 (`scripts/check-version.js` checks both in CI). Compare the version `/plugin`
 shows with the top entry to know whether your install is current.
 
+## 2.4.5 — 2026-12-05
+
+- **Standing answers keep the user's «, » and ·**: `promote` writes them escaped
+  (`\«`, `\»`, `\·`) and the reader gives back the exact words. Before, an answer
+  that quoted with «» was refused and never became a standing answer. An escape
+  never adds or moves a field.
+- **A word mixing alphabets makes an entry suspicious**: Latin letters with
+  Cyrillic, Greek or Armenian ones in one word (`ԝԝԝ.evil.com`, `mаilto:`) no
+  longer slip past the address checks, and a backslash inside `https:\//`,
+  `www\.` or `standing\-answers` no longer splits a pattern.
+- **§3: an earlier run's artifact closes a question only if this run left it
+  alone** (no change on the branch or in the working tree), so a run cannot write
+  its answer into an older file and quote it.
+
 ## 2.4.4 — 2026-11-29
 
 - **A real run folder named like `*.jsonl` is listed as broken, not hidden**:
