@@ -214,7 +214,12 @@ for (const [i, e] of exotic.entries()) {
   for (let i = 0; i < 9000; i += 1) fs.writeFileSync(path.join(B.dir, `${long}${i}.txt`), 'x\n');
   B.g('add', '.'); B.g('commit', '-q', '-m', 'big');
   const o = run(readCode, { projectDir: B.dir, branch: 'feat/x', base: 'main' });
-  check('output over maxBuffer: too-large, no code, no throw', !o.threw && o.r.reason === 'too-large' && o.r.code === null, JSON.stringify(o));
+  // ~1.2 MB of output against the 1 MiB buffer, but git only writes it after ~0.7 s of work on an idle
+  // machine; under load that passes the 3 s GIT_TIMEOUT_MS first, so which bound trips is a race. The
+  // property here is that one of them does: no number, no throw. Which code each bound maps to is
+  // pinned without a race by the stubbed ENOBUFS/ETIMEDOUT cases in (8).
+  check('output over maxBuffer: bounded (too-large, or timeout under load), no code, no throw',
+    !o.threw && (o.r.reason === 'too-large' || o.r.reason === 'timeout') && o.r.code === null, JSON.stringify(o));
 }
 {
   const o = run(readCode, { projectDir: R.dir, branch: 'no-such-branch', base: 'main' });
