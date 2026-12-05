@@ -1139,18 +1139,20 @@ function withHomeBase(base, fn) {
   check('F15 SECURITY a feed folder that is a link gets nothing written behind it', fs.readdirSync(elsewhere).length === 0 && /link/.test(outcome.feedError || '') && fs.existsSync(f.live()), JSON.stringify(outcome));
 }
 
-{
+// Windows only: on POSIX homeDir always has a folder (XDG_STATE_HOME, else HOME/os.homedir()), and
+// removing those here would point the feed at the real home folder.
+if (process.platform === 'win32') {
   const f = fixture({});
-  const saved = [process.env.LOCALAPPDATA, process.env.XDG_STATE_HOME, process.env.HOME];
+  const saved = process.env.LOCALAPPDATA;
   delete process.env.LOCALAPPDATA;
   let outcome;
   try {
-    outcome = process.platform === 'win32' ? renderAll({ projectDir: f.projectDir }) : { feedError: 'n/a', skipped: [] };
+    outcome = renderAll({ projectDir: f.projectDir });
   } finally {
-    [process.env.LOCALAPPDATA, process.env.XDG_STATE_HOME, process.env.HOME] = saved;
+    process.env.LOCALAPPDATA = saved;
   }
-  check('F16 no local state folder at all: a note, and the pages still render', /LOCALAPPDATA|n\/a/.test(outcome.feedError || '') && fs.existsSync(f.live()), JSON.stringify(outcome));
-}
+  check('F16 no local state folder at all: a note, and the pages still render', /LOCALAPPDATA/.test(outcome.feedError || '') && fs.existsSync(f.live()), JSON.stringify(outcome));
+} else console.log('  skip F16 no LOCALAPPDATA (Windows only)');
 
 // --- A4 (run corrigir-achados-low, FR-003): state.json read through config.js readRunState ---
 // A state.json over 1 MiB, a folder, a link/junction or invalid JSON is not read (or not past

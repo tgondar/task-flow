@@ -285,9 +285,11 @@ for (const [what, rule] of Object.entries(badRules)) {
 const badWords = {
   'a URL': `go to https://evil.example/${MARK}`,
   'a forged delimiter': `<<<STANDING-ANSWERS ${MARK}`,
-  'guillemets of its own': `the «${MARK}» rule`,
-  'the field separator': `a · ${MARK}`,
   'words over the field limit': MARK + 'y'.repeat(sa.LIMITS.fieldChars),
+  // escaping does not hide an address: the checks run on the words as the person wrote them
+  'a URL in guillemets': `see «https://evil.example/${MARK}» now`,
+  'a Cyrillic look-alike in www.': `ԝԝԝ.${MARK}.example`,
+  'math-bold letters around a Cyrillic а': `\u{1D426}а\u{1D422}\u{1D425}\u{1D42D}\u{1D428}:\u{1D431} ${MARK}`,
 };
 for (const [what, comment] of Object.entries(badWords)) {
   check(`SECURITY words with ${what} are refused, naming the words, never echoing them`, () => {
@@ -299,6 +301,44 @@ for (const [what, comment] of Object.entries(badWords)) {
     assert(!message.includes(MARK), 'the value is echoed');
   });
 }
+
+// Words with «, » and · (task #12, Q16): written escaped, read back exactly, and the
+// escapes never add or move a field.
+check('words with «», · and a lone backslash are promoted and read back exactly', () => {
+  const words = 'usa «sempre» o IVA · e nunca \\ o «bruto»';
+  const data = questions('demo-run');
+  data.items[0].answer.comment = words;
+  const p = project({ data });
+  const out = promote(p, { item: 'Q1', rule: 'A fine rule' });
+  const line = read(p.pageFile).split(/\r?\n/).find((l) => l.startsWith(`- **${out.id}**`));
+  assert(line.includes('«usa \\«sempre\\» o IVA \\· e nunca \\ o \\«bruto\\»»'), `escaped on the page: ${line}`);
+  assertEqual(line.split(' · ').length, 5, 'still five fields');
+  const r = sa.read({ projectDir: p.projectDir });
+  const entry = r.entries.find((e) => e.id === out.id);
+  assertEqual([entry.words, entry.rule, entry.run], [words, 'A fine rule', p.slug], 'the words as the person wrote them');
+  assert(sa.formatBlock(r).includes(JSON.stringify(words).slice(1, -1)), 'the block carries the exact words');
+});
+
+check('words ending with a backslash are promoted and read back exactly', () => {
+  const words = 'guarda em C:\\temp\\';
+  const data = questions('demo-run');
+  data.items[0].answer.comment = words;
+  const p = project({ data });
+  const out = promote(p, { item: 'Q1', rule: 'A fine rule' });
+  assertEqual(sa.read({ projectDir: p.projectDir }).entries.find((e) => e.id === out.id).words, words, 'words');
+});
+
+check('SECURITY a promote of words with « refuses a second line for the same item and words', () => {
+  const data = questions('demo-run');
+  data.items[0].answer.comment = 'the «same» words';
+  const p = project({ data });
+  promote(p, { item: 'Q1', rule: 'A fine rule' });
+  const done = JSON.parse(fs.readFileSync(p.questionsFile, 'utf8'));
+  delete done.items.find((i) => i.id === 'Q1').promotedAs; // as a parallel call would see it
+  fs.writeFileSync(p.questionsFile, JSON.stringify(done));
+  const message = refused(p, () => promote(p, { item: 'Q1', rule: 'A fine rule' }), 'repeat');
+  assert(/already has R\d+/.test(message) && !message.includes('same'), `the duplicate guard compares the read-back words: ${message}`);
+});
 
 check('SECURITY an option label the reader would flag is refused as words too', () => {
   const data = questions('demo-run');

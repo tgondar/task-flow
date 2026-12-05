@@ -861,6 +861,48 @@ as not a link), so a real run is never hidden; run `achado-9-pasta-jsonl`.
   a plain file only; on Windows `chmod` touches only the read-only bit, so nothing
   is copied there.
 
+**The three Lows of the standing-answers run, closed (task #12, 2026-12-05).** Run
+`respostas-permanentes-por-projeto` (Q16) left six Lows; PR #15 fixed three. The
+other three, decided by Telmo where there was a choice:
+
+- **Words with «, » and · are kept, escaped.** The reader refused them because the
+  three characters delimit an entry's fields, so a PT-PT answer that quoted with «»,
+  as most do, never became a standing answer. The words now carry `\«`, `\»` and
+  `\·`, and the reader gives back the exact words. An escaped `·` has no space right
+  before it, so it never forms the `" · "` the fields are split on; an escape cannot
+  add or move a field. Only the words take escapes: the rule is the orchestrator's
+  text and is written without them. A backslash right before the closing quote is
+  read as itself when nothing else fits, because a page written before the escapes
+  could end the words with one (`«C:\temp\»`) and would otherwise lose that entry on
+  the upgrade (found by the security review). An exhaustive test runs every string
+  of up to five characters of `a`, space, `\`, `·`, `«` and `»` through the writer's
+  escaping and the reader: none is misread or moves a field. Swapping the characters
+  for look-alikes was the other option: simpler, but the words would no longer be
+  the user's.
+- **A word that mixes alphabets is suspicious.** `ԝԝԝ.evil.com` (Cyrillic ԝ) or
+  `mаilto:` (Cyrillic а) passed every ASCII pattern, and NFKD does not fold a letter
+  of another script. A word, not a field, with Latin letters and Cyrillic, Greek or
+  Armenian ones now marks the entry suspicious. The other scripts are looked for
+  on the text as written, since NFKD turns the micro sign µ into a Greek μ; the
+  Latin side also after NFKD, since math-alphabet and fullwidth letters
+  (`𝐦а𝐢𝐥𝐭𝐨:`) are Common as written (found by the security review). Not caught: an address written wholly in
+  look-alikes, as a plain `evil.com` is not caught either; a UTS #39 confusables
+  table was weighed and not done. The patterns' check form now also drops
+  backslashes, so `https:\//` or `standing\-answers` no longer splits a pattern.
+- **An earlier run's artifact counts only if this run left it alone (§3).** A run
+  could write its answer into an older file and quote it as a source it did not
+  write. Only files this branch's `git log` and the working tree leave untouched
+  count; `tests/skill-rules.docs.test.js` fails without the sentence.
+
+The same task fixed five tests that failed only on POSIX, all in the tests, none in
+the code (a backslash is a name character there; Node 22's `rmSync` walks folders
+through the public `fs`), and the `maxBuffer` case of `metrics.git.security`, which
+raced the 3 s git timeout on a busy machine. The full runs on POSIX also turned up
+a race in the code, not the test: `paperclipGet` with a deadline already past still
+made the request, carrying the token, behind a 0 ms timer, and a fast local server
+could answer first. A past deadline now returns `timeout` before any request; the
+test counts calls at `http.request`, since a server-side count passed by luck.
+
 ## The viewer's components, CSS and icon vendoring, decoupled from FluidPlan (2026-10-15)
 
 - **`js/dom.js`, `i18n.js`, `icons.js`'s wrapper functions, `ui.js`, `css/tokens.css`,
