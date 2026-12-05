@@ -897,7 +897,11 @@ other three, decided by Telmo where there was a choice:
 The same task fixed five tests that failed only on POSIX, all in the tests, none in
 the code (a backslash is a name character there; Node 22's `rmSync` walks folders
 through the public `fs`), and the `maxBuffer` case of `metrics.git.security`, which
-raced the 3 s git timeout on a busy machine.
+raced the 3 s git timeout on a busy machine. The full runs on POSIX also turned up
+a race in the code, not the test: `paperclipGet` with a deadline already past still
+made the request, carrying the token, behind a 0 ms timer, and a fast local server
+could answer first. A past deadline now returns `timeout` before any request; the
+test counts calls at `http.request`, since a server-side count passed by luck.
 
 ## The viewer's components, CSS and icon vendoring, decoupled from FluidPlan (2026-10-15)
 

@@ -16,6 +16,9 @@ shows with the top entry to know whether your install is current.
   Cyrillic, Greek or Armenian ones in one word (`ԝԝԝ.evil.com`, `mаilto:`, also
   with math-alphabet or fullwidth Latin) no longer slip past the address checks, and a backslash inside `https:\//`,
   `www\.` or `standing\-answers` no longer splits a pattern.
+- **`metrics.js paperclip` sends nothing once its deadline has passed**: before,
+  a 0 ms timer raced the request, so a fast server could still get the token and
+  answer.
 - **§3: an earlier run's artifact closes a question only if this run left it
   alone** (no change on the branch or in the working tree), so a run cannot write
   its answer into an older file and quote it.

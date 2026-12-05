@@ -2825,6 +2825,9 @@ function paperclipGet(options) {
       const token = hasOwn(env, 'PAPERCLIP_TOKEN') ? env.PAPERCLIP_TOKEN : undefined;
       if (typeof token !== 'string' || !HEADER_TOKEN.test(token)) return finish(paperclipFailure('no-token'));
       const deadline = deadlineWithin(opts.deadline, CONSTANTS.PAPERCLIP_TIMEOUT_MS);
+      // A deadline already past sends nothing: a 0 ms timer raced a fast server's
+      // answer (and the request carried the token for a result nobody would wait for).
+      if (deadline <= Date.now()) return finish(paperclipFailure('timeout'));
       timer = setTimeout(() => finish(paperclipFailure('timeout')), Math.max(0, deadline - Date.now()));
       const client = target.protocol === 'https:' ? https : http;
       req = client.request(target, {

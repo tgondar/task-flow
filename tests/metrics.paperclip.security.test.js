@@ -141,8 +141,14 @@ async function main() {
   r = await get({ deadline: Date.now() + 150 });
   check('slow drip with near deadline: timeout, quickly', r.code === 'timeout' && Date.now() - t0 < 2000, `${r.code} ${Date.now() - t0}ms`);
   s.handle((req, res) => res.end('{}'));
-  r = await get({ deadline: Date.now() - 1000 });
+  // counted at http.request, not at the server: a request the 0 ms timer destroyed
+  // before it connected never reaches the server, so a server count would pass by luck
+  const realRequest = http.request;
+  let requests = 0;
+  http.request = (...a) => { requests += 1; return realRequest(...a); };
+  try { r = await get({ deadline: Date.now() - 1000 }); } finally { http.request = realRequest; }
   check('deadline already past: timeout', r.code === 'timeout');
+  check('deadline already past: no request made, so no token leaves', requests === 0, `${requests} request(s)`);
   for (const d of [NaN, Infinity, '1', -Infinity]) {
     r = await get({ deadline: d });
     check(`deadline ${String(d)}: closed result, no crash`, closed(r));
