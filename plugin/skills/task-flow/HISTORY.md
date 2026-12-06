@@ -912,8 +912,8 @@ measured, not guessed: in #20, taking the fix out by hand showed a test that pas
 by luck (the "deadline already past" case of `metrics.paperclip.security`, which
 counted requests on the server side; see the section above). The task was split into
 three parts for one run: a planted bug per task (A), a detector for tests that shrink
-(B) and invariants tested with generated inputs (C). This part is A, the guard check
-of SKILL.md §4a and §1b.
+(B) and invariants tested with generated inputs (C). A, the guard check of SKILL.md
+§4a and §1b, comes first; C, the invariants of §6 and §4b, after it.
 
 - **The security auditor runs it** — the user's answer in the idea. It already runs
   on every task, on that task's diff, right after the build; it is not the agent that
@@ -993,6 +993,68 @@ of SKILL.md §4a and §1b.
   (the script) and by `tests/skill-rules.docs.test.js` and `tests/metrics.docs.test.js`
   (the prose: the 5, git only, the clean tree, no auditor commit outside the tests, the
   check before the task moves on, no planting in parallel).
+
+C, the invariants. The idea came from a LinkedIn post arguing that AI-written code
+should be proved, not trusted. Read critically (the idea's own reading), the title
+says formal verification, but nearly every practical tip in it is cheaper than a
+proof: people write the rules (invariants) and agents write the code and the checks;
+property tests on money, parsers and encoders; boundary values; a planted bug. Those
+fit task-flow; proofs and TLA+ do not, and are on the idea's "do not" list. So A took
+the planted bug, and C takes the invariants and the generated inputs.
+
+- **Every spec has the section, and every line names its origin.** The post's rule is
+  that people write the rules, not agents; task-flow already keeps that line for
+  standing answers (only `promote`, only from an answer the user gave). An invariant
+  is the user's only when it comes from the idea, a standing answer `R<n>` or an
+  answered question `Q<n>`; anything else the spec agent wrote is `proposed`, and the
+  two are counted apart, so a run that proposed all its rules does not read like one
+  where the user gave them.
+- **Proposed only for a calculation, a parser or validator, an encoding or a limit
+  (Q3).** That is where the post points (money, parsers, encoders) and where tests by
+  example miss: the idea found this repository's parsers (`validateQuestions`,
+  `parsePage`, `readRunState`, the viewer's `feed-logic.js`) with example tests only,
+  until #20 added an exhaustive one to `parsePage`. The limit is the spec's addition,
+  not the post's. Proposing anywhere else fills `## Needs you` with decisions worth
+  nothing and writes tests nobody asked for — what "Do not invent corner cases" is
+  there to stop.
+- **A proposed invariant is a decision.** It is a rule of the product the user has
+  not stated, so it goes through the question loop of §3 like any other and reaches
+  `questions.json` as a `decision` they can overrule: never counted as their rule,
+  never promoted to a standing answer without their answer. Rejected after its test
+  exists, it is undone like any rejected decision (§7), and the numbers stay.
+- **The exception to "Do not invent corner cases".** That rule keeps the
+  test-engineer from banking guesses about what the product should do. Generated
+  inputs for an invariant the spec names are not a guess: the rule is already in
+  front of the user, as theirs or as a decision to review, and the generator only
+  tries it on more inputs than an example would. An invariant the spec does not name
+  stays a candidate in the report.
+- **Two forms, and a fixed seed.** A small domain is tested whole; anything else is a
+  bounded loop from a seed that is a constant of the test, so a red run is the same
+  red run on every machine, and the seed and input it prints reproduce it. A seed
+  drawn at each run would make the suite flaky.
+- **The standard library by default; a dependency is the orchestrator's decision.**
+  task-flow itself has no npm dependencies, and the rule has to serve every project,
+  whatever its language. A seeded loop is a few lines anywhere; a library (FsCheck,
+  CsCheck) changes the project's dependencies, so it is a code decision the user
+  reviews in `questions.json`, never one a subagent takes inside the tests phase.
+  Which one a .NET project uses is left, as the idea says, to the first FleetManager
+  run that needs it.
+- **The orchestrator writes `health.invariants`, each number when it happens** —
+  `yours` and `proposed` when the spec closes, `tested` once when the tests phase
+  closes, like `testsGreenFirstRun`. The alternative, `metrics.js` reading the spec's
+  section at the close, was one more parser of untrusted markdown for three counts
+  the orchestrator already has. `tested` is the test-engineer's report about itself,
+  checked against the log; like `caught`, one invariant per run is confirmed by hand
+  in the first two or three runs after this version, before the number is trusted.
+- **Not measured yet:** how many tasks have an invariant at all. The idea leaves it
+  to the last ~10 FleetManager specs; where none has one, C costs one line per spec.
+- **Anchored** by `tests/skill-rules.docs.test.js` and `tests/metrics.docs.test.js`
+  (the §6 section and its origins, the spec agent's four kinds, the §4b forms and the
+  exception beside "Do not invent corner cases", the dependency as the orchestrator's
+  decision, `invariants` in §8), and, for this run's own INV-001 to INV-004, by the
+  generated-input tests in `tests/metrics.assertions.test.js`,
+  `tests/metrics.assertions.security.test.js` and
+  `tests/metrics.health.security.test.js`.
 
 ## The viewer's components, CSS and icon vendoring, decoupled from FluidPlan (2026-10-15)
 

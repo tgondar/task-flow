@@ -1315,15 +1315,40 @@ slice is committed, and give it the branch diff as its subject. It must:
    fails or degrades correctly with invalid input. Its own scenario table — happy
    path, empty input, boundary values, error paths, concurrency — is the checklist.
 3. **Write the tests that are missing**, and run them.
+4. **Write one test per invariant of the spec** (its `### Invariants`, §6), in one
+   of two forms: every input of a small domain; or a bounded number of iterations
+   from a seed fixed in the test — the seed and the ceiling are constants of the
+   test file — that prints the seed and the input that failed. A red one is §7
+   item 1 like any red test, and the printed seed reproduces it. A spec with "No
+   invariants." gets no generated-input test. Its brief carries this part — the
+   absolute path of this file and "§4b, the invariants".
 
 When the persona returns, record it (`loop-result`, §1b) with `--tests` as its last
-run ended.
+run ended. It returns, per invariant, the id, the test's name, the form (the
+domain, or the seed and the ceiling) and the result — or the reason the invariant
+has no test —, and you write that into the plan's `_log.md`. When the phase closes,
+write `health.invariants.tested` (§8) once: the invariants whose generated-input
+test ran green, by that report as you checked it in the log. With "No invariants."
+all three numbers stay 0.
 
 **Do not invent corner cases.** Positive and negative are the bar; the corner
 cases are the user's, added as they show up in real use. Where you can see one and
 it is not covered, **list it in the report** rather than banking a decision about
 it — a list of candidates costs nothing, a guessed test costs a maintenance burden
 nobody asked for.
+
+**Generated inputs for an invariant the spec names are not invented corner
+cases.** The spec already put that rule to the user — as theirs, or as a proposed
+decision they can overrule (§6) —, and the generator only tries it on more inputs
+than a hand-picked example would. An invariant the spec does not name is still only
+a candidate in the report, like any other corner case.
+
+**The standard library by default.** The generator is the language's own seeded
+random, or a few lines of one in the test file where the language has none — no new
+package. Adding a dependency for it (FsCheck, CsCheck, any property-testing library)
+is a code decision of yours (§3), ⚠️, written into `questions.json` as a
+`decision`, never the subagent's alone: the test-engineer names the library and why
+in its report, and writes nothing that needs it until you have decided.
 
 Security tests stay a **primary** requirement, not this phase's leftovers: they
 are written with their slice (§4a). **Check that every task in the plan has either
@@ -1511,6 +1536,10 @@ depend on it: `background_tasks` comes from Claude Code, not from the measuremen
   ### Functional Requirements
   - **FR-001**: System MUST …
   - **FR-002**: System MUST … [NEEDS CLARIFICATION: …]
+  ### Invariants
+  - **INV-001** (yours — idea | R<n> | Q<n>): <a rule that holds for every input, in one sentence>
+  - **INV-002** (proposed): <a rule that holds for every input, in one sentence>
+  (or the one line "No invariants.")
   ### Key Entities
   - **<Entity>**: what it represents, no implementation detail
 
@@ -1525,6 +1554,20 @@ depend on it: `background_tasks` comes from Claude Code, not from the measuremen
   (§3)** — spawn no `/clarify` step and no second clarification pass; the spec
   agent lists them, they go straight into `questions.json` like any other spec-phase
   question.
+
+  **`### Invariants` is in every spec, and each line names where its rule came
+  from.** The user's — `yours` — come from the idea, a standing answer (`R<n>`) or
+  an answered question (`Q<n>`), and say which. The spec agent **proposes one only
+  where the spec has a calculation rule, a parser or validator, an encoding, or a
+  limit** — never one per requirement to fill the section. A proposed invariant is
+  a ⚠️ decision: the spec agent returns it in its report, it goes through the
+  question loop (§3) and reaches `questions.json` as a `decision` (or a `question`,
+  when the loop does not close). It never counts as the user's rule, and it is never
+  promoted to a standing answer (§7) without the user's answer. A spec with none, of
+  either origin, says "No invariants." This paragraph goes into the spec brief with
+  the template. When the spec phase closes, write `health.invariants` into
+  `state.json` (§8) as `{ yours, proposed, tested: 0 }`, counting the section's
+  lines by origin.
 - **Questions and banked decisions to `<stateDir>/<slug>/questions.json`** (§3) —
   one file per run, items only ever added; the renderer makes the page
   `questions/yyMMdd_<slug>_questions.md` in the docs folder from it, and files it
@@ -1574,7 +1617,8 @@ depend on it: `background_tasks` comes from Claude Code, not from the measuremen
 - **Positive and negative, on everything.** Every changed behaviour ships at
   least one test that proves it works and one that proves it refuses or fails
   correctly (§4b). Corner cases beyond that are the user's to add as they appear —
-  list the ones you spot, do not invent them.
+  list the ones you spot, do not invent them (generated inputs for an invariant the
+  spec names are not invented, §4b).
 - **Security tests are a primary requirement**, not an extra. If a change genuinely
   has no security-relevant surface, say so explicitly rather than skipping quietly.
 - **Run `preflightSkill`** before the first command that builds or tests, when the
@@ -1751,12 +1795,17 @@ confident wrong page rather than an error.
   phase change, `phase` one of the table's (§4), at most 16 entries. `health` holds
   only facts the run already knows, each written when it happens: `taskRetries`
   (`{ "T3": 1 }`, a count of at least 1 per retried task), `testsGreenFirstRun`
-  (`true`/`false`), `hardenFindings` (a count, optional) and `review`
+  (`true`/`false`), `hardenFindings` (a count, optional), `review`
   (`{ critical, required, optional, nit }`, plus `notReproduced` when there was one,
-  all counts) and `guards` (`{ checked, caught }`, counts, `caught` never above
+  all counts), `guards` (`{ checked, caught }`, counts, `caught` never above
   `checked`, added to per task each time the guard check's hard check passes,
-  §4a). Any field of another shape is dropped by the measurement, never
-  repaired, so a wrong shape costs one number, not the run.
+  §4a) and `invariants` (`{ yours, proposed, tested }`, counts, `tested` never
+  above `yours + proposed`: `yours` and `proposed` written when the spec phase
+  closes, the lines of the spec's invariants section by origin, with `tested: 0`
+  (§6); `tested` written once, when the tests phase closes (§4b); a proposed
+  invariant the user rejects later is undone like any rejected decision (§7), and
+  the numbers stay as they were). Any field of another shape is dropped by the
+  measurement, never repaired, so a wrong shape costs one number, not the run.
 - **`paperclipIssueId`** — the paperclip issue a paperclip run was handed to, written
   by `send-to-paperclip.js` (§0d). Not read by the renderer.
 
@@ -1860,7 +1909,7 @@ row to `<stateDir>/metrics.jsonl`, appends the run's loop rows to
 when the run has loop rows, a "Loops" section: one line per loop, and the tokens
 and durations per phase. A paperclip run shows it too, from the rows
 `metrics.js paperclip` wrote (§0d). That is code: you do nothing to measure beyond
-the fields §2a, §4a-§4d and the list above already have you write, the
+the fields §2a, §4a-§4d, §6 and the list above already have you write, the
 `loop-result` after each subagent (§1b), and the `summary` and `time` of steps 2
 and 6. The close has a deadline: a loop cut by the close's deadline gets no row
 (never a `timeout` row for ever), and the page's "Loops" section then says how

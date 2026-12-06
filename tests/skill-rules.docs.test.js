@@ -472,6 +472,59 @@ check('HISTORY.md: why caught counts at the first planting, and why a separate l
   /first\s+planting/.test(historyGuards) && /parallel/.test(historyGuards));
 check('CLAUDE.md describes guard-check.js', /\n- `plugin\/scripts\/guard-check\.js`/.test(claudeMd));
 
+// Task #11.3 (run verificacao-formal-invariantes, spec FR-022 to FR-028, FR-034, Q3):
+// invariants tested with generated inputs. All of it is prose: the spec template's
+// invariants section, each line with its origin; the spec agent proposing one only
+// for a calculation, a parser or validator, an encoding or a limit, as a decision
+// that is never the user's rule; the test-engineer's two forms with a fixed seed;
+// the exception to "Do not invent corner cases", with the candidate rule beside it;
+// and a new dependency as the orchestrator's decision, never a subagent's. Drop one
+// and the tests phase either stops writing these tests, or starts writing tests -
+// or adding packages - nobody asked for.
+const s4b = section(skill, '###', '4b. ');
+const s8 = section(skill, '##', '8. ');
+const templateStart = s6.indexOf('```markdown');
+const template = templateStart < 0 ? '' : s6.slice(templateStart, s6.indexOf('```', templateStart + 3));
+check('section 4b exists', s4b.length > 0);
+check('section 6: the spec template has ### Invariants in Requirements, after the FRs and before Key Entities',
+  /### Functional Requirements[^]*### Invariants[^]*### Key Entities/.test(template));
+check('section 6: an invariant line of the user names its origin (idea, R<n> or Q<n>)',
+  /\*\*INV-001\*\* \(yours — idea \| R<n> \| Q<n>\)/.test(template));
+check('section 6: an invariant line can be proposed', /\*\*INV-\d+\*\* \(proposed\)/.test(template));
+check('section 6: a spec with none says "No invariants."', /"No invariants\."/.test(template));
+check('section 6: the spec agent proposes only for a calculation, a parser or validator, an encoding or a limit (Q3)',
+  /proposes\s+one\s+only\s+where\s+the\s+spec\s+has\s+a\s+calculation\s+rule,\s+a\s+parser\s+or\s+validator,\s+an\s+encoding,\s+or\s+a\s+limit/.test(s6));
+check('section 6: a proposed invariant is a decision through section 3, into questions.json as a decision',
+  /proposed\s+invariant\s+is\s+a\s+⚠️\s+decision[^.]*§3[^.]*`questions\.json`\s+as\s+a\s+`decision`/.test(s6));
+check('section 6: a proposed invariant never counts as the user\'s rule, never promoted without the user\'s answer',
+  /never\s+counts\s+as\s+the\s+user's\s+rule/.test(s6) && /never\s+promoted\s+to\s+a\s+standing\s+answer[^.]*without\s+the\s+user's\s+answer/.test(s6));
+check('section 6: the spec close writes health.invariants with tested 0, counted by origin',
+  /spec\s+phase\s+closes,\s+write\s+`health\.invariants`[^]{0,80}`\{ yours, proposed, tested: 0 \}`,\s+counting\s+the\s+section's\s+lines\s+by\s+origin/.test(s6));
+check('section 4b: "Do not invent corner cases" stays', /\*\*Do not invent corner cases\.\*\*/.test(s4b));
+const exceptionAt = s4b.search(/\*\*Generated\s+inputs\s+for\s+an\s+invariant\s+the\s+spec\s+names\s+are\s+not\s+invented\s+corner\s+cases\.\*\*/);
+check('section 4b: the exception - generated inputs for a named invariant are not invented corner cases - right after it',
+  exceptionAt > s4b.indexOf('**Do not invent corner cases.**') && !/\n\*\*/.test(s4b.slice(s4b.indexOf('**Do not invent corner cases.**') + 2, exceptionAt)));
+check('section 4b: an invariant the spec does not name is still only a candidate in the report',
+  /invariant\s+the\s+spec\s+does\s+not\s+name\s+is\s+still\s+only\s+a\s+candidate\s+in\s+the\s+report/.test(s4b));
+check('section 4b: one test per invariant, the whole of a small domain or a seed fixed in the test that prints the seed and the input',
+  /one\s+test\s+per\s+invariant\s+of\s+the\s+spec/.test(s4b) && /every\s+input\s+of\s+a\s+small\s+domain/.test(s4b)
+  && /seed\s+fixed\s+in\s+the\s+test/.test(s4b) && /prints\s+the\s+seed\s+and\s+the\s+input\s+that\s+failed/.test(s4b));
+check('section 4b: "No invariants." means no generated-input test and the three numbers stay 0',
+  /"No\s+invariants\."\s+gets\s+no\s+generated-input\s+test/.test(s4b) && /all\s+three\s+numbers\s+stay\s+0/.test(s4b));
+check('section 4b: per invariant the id, the test, the form and the result, written into the plan\'s _log.md',
+  /per\s+invariant,\s+the\s+id,\s+the\s+test's\s+name,\s+the\s+form[^.]*the\s+result[^.]*`_log\.md`/.test(s4b));
+check('section 4b: health.invariants.tested is written once, when the phase closes',
+  /phase\s+closes,\s+write\s+`health\.invariants\.tested`[^.]*once/.test(s4b));
+check('section 4b: the standard library by default', /\*\*The\s+standard\s+library\s+by\s+default\.\*\*/.test(s4b));
+check('section 4b (security): a new dependency is the orchestrator\'s code decision in questions.json, never the subagent\'s alone',
+  /dependency[^.]*code\s+decision\s+of\s+yours[^.]*`questions\.json`[^.]*never\s+the\s+subagent's\s+alone/.test(s4b));
+check('section 8: health.invariants is { yours, proposed, tested }, tested never above yours + proposed, who writes it and when',
+  /`invariants`\s+\(`\{ yours, proposed, tested \}`[^]*`tested`\s+never\s+above\s+`yours \+ proposed`/.test(s8)
+  && /spec\s+phase\s+closes[^)]*§6/.test(s8) && /tests\s+phase\s+closes[^)]*§4b/.test(s8));
+check('HISTORY.md: part C - the post, why only calculation/parser/encoding/limit, why a proposed one is a decision, why the standard library',
+  /post/.test(historyGuards) && /calculation[^]*parser[^]*encoding[^]*limit/.test(historyGuards)
+  && /proposed\s+invariant\s+is\s+a\s+decision/.test(historyGuards) && /standard\s+library/.test(historyGuards));
+
 console.log(`\n${passed}/${passed + failures.length} passed`);
 if (failures.length) {
   console.log(`${failures.length} failing:`);
