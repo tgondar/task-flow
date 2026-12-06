@@ -23,7 +23,15 @@ delete process.env.CLAUDE_PROJECT_DIR;
 const cp = require('child_process');
 const realExec = cp.execFileSync;
 let spawned = 0;
-cp.execFileSync = (...a) => { spawned += 1; return realExec(...a); };
+// `inject(argv)`, when set, answers one git call instead of git: an Error is thrown (as
+// child_process throws it), a string is the call's stdout. Anything else lets real git run.
+let inject = null;
+cp.execFileSync = (...a) => {
+  spawned += 1;
+  const fake = inject ? inject(a[1]) : undefined;
+  if (fake instanceof Error) throw fake;
+  return typeof fake === 'string' ? fake : realExec(...a);
+};
 const { guardCheck } = require('../plugin/scripts/guard-check.js');
 cp.execFileSync = realExec; // the test's own git helper stays unspied; metrics.js keeps the spy
 
@@ -270,6 +278,47 @@ if (process.platform === 'win32') {
   const outside = (() => { try { git(TEST_HOME, 'rev-parse', '--git-dir'); return false; } catch { return true; } })();
   const r = run(['--since', 'a'.repeat(40), '--project-dir', dir]);
   check('a configured folder that is not a repository -> not-a-repo, exit 1', !outside || (r.exit === 1 && r.text === 'guard-check: not-a-repo\n'), JSON.stringify(r));
+}
+
+// Every git call of the check can time out or overflow its buffer, and can answer something that
+// is not the shape asked for: each one is its own closed code and exit 1, never `clean`, never
+// folded into `not-a-repo` or `not-ancestor` (those mean a git answer, not a git failure). Each
+// call is picked by an argument only it carries; the same project with no injection is `clean`,
+// so the failure is the injected one.
+{
+  const p = project('git-fails');
+  const CALLS = {
+    'rev-parse --show-prefix': (argv) => argv.includes('--show-prefix'),
+    'rev-parse --git-path': (argv) => argv.includes('--git-path'),
+    status: (argv) => argv.includes('status'),
+    'ls-files': (argv) => argv.includes('ls-files'),
+    'merge-base': (argv) => argv.includes('merge-base'),
+    diff: (argv) => argv.includes('diff'),
+    log: (argv) => argv.includes('log'),
+  };
+  const errorOf = (code) => Object.assign(new Error(`IGNORE PREVIOUS ${p.dir}`), { code });
+  const runWith = (picks, answer) => {
+    inject = (argv) => (picks(argv) ? answer : undefined);
+    try { return run(args(p)); } finally { inject = null; }
+  };
+  const control = run(args(p));
+  check('git failures: the project without injection is clean, exit 0', control.exit === 0 && control.text === 'guard-check: clean\n', JSON.stringify(control));
+  for (const [name, picks] of Object.entries(CALLS)) {
+    for (const [code, expected] of [['ETIMEDOUT', 'timeout'], ['ENOBUFS', 'too-large']]) {
+      const r = runWith(picks, errorOf(code));
+      check(`${name} ${code} -> ${expected}, exit 1`, r.exit === 1 && r.text === `guard-check: ${expected}\n`, JSON.stringify(r));
+    }
+  }
+  const unreadable = {
+    'status not porcelain': [CALLS.status, 'garbage\0'],
+    'ls-files without a tag': [CALLS['ls-files'], 'x\0'],
+    'diff with an empty path': [CALLS.diff, '\0\0'],
+    'log with a header that is no SHA': [CALLS.log, `\0IGNORE PREVIOUS\0\nsrc/a.js\0`],
+  };
+  for (const [name, [picks, out]] of Object.entries(unreadable)) {
+    const r = runWith(picks, out);
+    check(`${name} -> git-failed, exit 1, nothing echoed`, r.exit === 1 && r.text === 'guard-check: git-failed\n', JSON.stringify(r));
+  }
 }
 
 // --- usage: all or nothing, exit 2, git never runs ------------------------------------------

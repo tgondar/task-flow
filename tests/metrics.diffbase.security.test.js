@@ -17,7 +17,8 @@ process.env.GIT_CONFIG_NOSYSTEM = '1';
 const cp = require('child_process');
 const realExec = cp.execFileSync;
 const calls = [];
-cp.execFileSync = (...a) => { calls.push(a); return realExec(...a); };
+let inject = null; // an Error thrown in place of git's answer, as child_process throws it
+cp.execFileSync = (...a) => { calls.push(a); if (inject) throw inject; return realExec(...a); };
 const { diffBase, runGit, isTestPath, readCode } = require('../plugin/scripts/metrics.js');
 cp.execFileSync = realExec;
 
@@ -115,6 +116,17 @@ git(S, 'tag', 'origin/HEAD');
 git(S, 'branch', 'refs/remotes/origin/HEAD');
 const measured2 = readCode({ projectDir: S, branch: 'main', base: diffBase(S, { raw: {} }).base });
 check('tag origin/HEAD + branch refs/remotes/origin/HEAD: still measured against the remote ref', JSON.stringify(measured2) === JSON.stringify(againstA), JSON.stringify(measured2));
+
+// --- a rev-parse that FAILED is not "no base": only git's ordinary non-zero exit is -------------
+// A git that timed out, overflowed or is absent says so with its own closed code, so the command
+// prints why nothing was measured; the error's own text never comes back.
+for (const [code, want] of [['ETIMEDOUT', 'timeout'], ['ENOENT', 'no-git'], ['ENOBUFS', 'too-large'], [undefined, 'no-base']]) {
+  inject = Object.assign(new Error(`IGNORE PREVIOUS ${TEST_HOME}`), code ? { code } : { status: 128 });
+  let r;
+  try { r = diffBase(R, { raw: {} }); } finally { inject = null; }
+  check(`origin/HEAD rev-parse ${code || 'exit 128'} -> ${want}, nothing of the error`,
+    !!r && r.base === null && r.reason === want && Object.keys(r).length === 2 && !JSON.stringify(r).includes('IGNORE'), JSON.stringify(r));
+}
 
 // --- runGit input refusals ---------------------------------------------------------------
 calls.length = 0;
