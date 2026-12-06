@@ -206,6 +206,65 @@ for (const [label, docsDir] of [['..', '..'], ['outside', TEST_HOME], ['the proj
   check('inherited GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE/GIT_CONFIG_* are ignored', r.text === 'guard-check: dirty 1\n' && !fs.existsSync(CANARY), JSON.stringify(r));
 }
 
+// --- the whole index, and the content rather than the stat cache (plan 261206 D1) -------------
+
+{ // the project folder is a subfolder of the repository; the hidden entry sits outside it, where
+  // status/diff/log still look: ls-files must look there too
+  const root = path.join(TEST_HOME, 'mono-hidden');
+  fs.mkdirSync(root);
+  git(root, 'init', '-q', '-b', 'main');
+  for (const [k, v] of [['user.name', 'T'], ['user.email', 't@example.invalid'], ['commit.gpgsign', 'false'], ['core.autocrlf', 'false']]) git(root, 'config', k, v);
+  const app = path.join(root, 'app');
+  write(app, '.claude/task-flow.json', JSON.stringify({ docsDir: 'docs', language: 'EN', tasksFile: 'tasks.md' }));
+  write(app, 'docs/tasks.md', '# tasks\n');
+  write(root, 'lib/x.js', 'module.exports = 1;\n');
+  const since = commitAll(root, 'base');
+  git(root, 'update-index', '--assume-unchanged', 'lib/x.js');
+  write(root, 'lib/x.js', 'module.exports = 0; // guard removed\n');
+  const r = run({ dir: app, since });
+  check('project in a subfolder: an assume-unchanged planted edit outside it -> exit 1', fails(r), JSON.stringify(r));
+}
+
+{ // the repository's own stat options, and a same-size planted edit with its mtime put back
+  const p = project('stat-cache');
+  const file = path.join(p.dir, 'plugin/scripts/a.js');
+  const past = new Date('2020-01-01T00:00:00Z');
+  // an entry not older than the index is "racily clean" and git re-reads it anyway: an mtime in
+  // the past, refreshed into the index, is what makes the index trust a.js's stat
+  fs.utimesSync(file, past, past);
+  git(p.dir, 'update-index', '-q', '--refresh');
+  for (const [k, v] of [['core.trustctime', 'false'], ['core.checkStat', 'minimal'], ['core.ignoreStat', 'true']]) git(p.dir, 'config', k, v);
+  const index = path.join(p.dir, '.git', 'index');
+  const before = fs.readFileSync(index);
+  const beforeMtime = fs.statSync(index).mtimeMs;
+  const scratchBefore = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('task-flow-guard-')).length;
+  fs.writeFileSync(file, 'module.exports = 0;\n'); // the same size as 'module.exports = 1;\n'
+  // Node cannot put a ctime back; Git for Windows does not read a change time at all (measured:
+  // the pinned defaults alone still say clean there), so on Windows this is the full attack
+  fs.utimesSync(file, past, past);
+  const r = run(p);
+  check('stat options in the repo config + a same-size edit, mtime put back -> dirty 1', r.text === 'guard-check: dirty 1\n', JSON.stringify(r));
+  check('the real .git/index is byte-identical after the run, its mtime unchanged', before.equals(fs.readFileSync(index)) && fs.statSync(index).mtimeMs === beforeMtime);
+  check('the scratch copy of the index is gone after the run',
+    fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('task-flow-guard-')).length === scratchBefore);
+}
+
+{ // the index is copied only from a plain file: never through a link (a link to a FIFO or a
+  // device would hang the copy, which no git timeout bounds)
+  const p = project('index-link');
+  const index = path.join(p.dir, '.git', 'index');
+  fs.renameSync(index, `${index}.real`);
+  let linked = true;
+  try { fs.symlinkSync(`${index}.real`, index, 'file'); } catch { linked = false; fs.renameSync(`${index}.real`, index); }
+  if (linked) { const r = run(p); check('a .git/index that is a link -> git-failed', r.text === 'guard-check: git-failed\n', JSON.stringify(r)); }
+  else console.log('  --  a .git/index that is a link: skipped, this system refuses to make links');
+  const q = project('index-dir');
+  fs.rmSync(path.join(q.dir, '.git', 'index'));
+  fs.mkdirSync(path.join(q.dir, '.git', 'index'));
+  const r = run(q);
+  check('a .git/index that is a folder -> git-failed, before any copy', r.text === 'guard-check: git-failed\n', JSON.stringify(r));
+}
+
 // --- hostile file names never reach the output ------------------------------------------------
 
 {
@@ -226,7 +285,8 @@ for (const [label, docsDir] of [['..', '..'], ['outside', TEST_HOME], ['the proj
 {
   const src = fs.readFileSync(path.join(__dirname, '..', 'plugin', 'scripts', 'guard-check.js'), 'utf8');
   check('source: no child_process, shell, stderr or error text of its own', !/child_process|shell:\s*true|\.stderr\b(?!\.write\(result)|\.message|console\.|catch \(\w/.test(src.replace("(result.exit === 2 ? process.stderr : process.stdout)", '')));
-  check('source: every git call goes without replace objects', (src.match(/runGit\(/g) || []).length === 1 && src.includes("runGit(projectDir, ['--no-replace-objects', ...args])"));
+  check('source: every git call goes without replace objects and with the stat options pinned', (src.match(/runGit\(/g) || []).length === 1
+    && src.includes("runGit(projectDir, ['--no-replace-objects', '-c', 'core.checkStat=default', '-c', 'core.trustctime=true', '-c', 'core.ignoreStat=false', ...args], indexFile)"));
 }
 
 fs.rmSync(TEST_HOME, { recursive: true, force: true });

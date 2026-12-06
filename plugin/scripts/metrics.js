@@ -782,8 +782,12 @@ function readCode(options) {
  *  diff, a pager) is off on the command line and every inherited GIT_* variable is dropped;
  *  stdin and stderr are ignored (git's messages can quote paths); bounded by a timeout and
  *  maxBuffer. The error itself is never kept, only what kind it was. An empty or NUL dir is
- *  refused before git runs: an empty cwd would silently mean the current folder. */
-function runGit(projectDir, args) {
+ *  refused before git runs: an empty cwd would silently mean the current folder.
+ *  `indexFile`, when a string, is the one GIT_* variable a caller may set (GIT_INDEX_FILE):
+ *  guard-check.js points `status` at a scratch copy of the index so it can compare content
+ *  without trusting, or ever writing, the real one. Every other caller leaves it out, so
+ *  their environment is cleaned exactly as before. */
+function runGit(projectDir, args, indexFile) {
   if (typeof projectDir !== 'string' || projectDir === '' || projectDir.includes('\0')) return { out: null, reason: 'bad-input' };
   try {
     const out = execFileSync(
@@ -792,7 +796,8 @@ function runGit(projectDir, args) {
       {
         cwd: projectDir, shell: false, timeout: CONSTANTS.GIT_TIMEOUT_MS, maxBuffer: CONSTANTS.GIT_MAX_BUFFER,
         stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, encoding: 'utf8',
-        env: { ...cleanEnv(), GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_EXTERNAL_DIFF: '', GIT_PAGER: 'cat' },
+        env: { ...cleanEnv(), ...(typeof indexFile === 'string' ? { GIT_INDEX_FILE: indexFile } : {}),
+          GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_EXTERNAL_DIFF: '', GIT_PAGER: 'cat' },
       },
     );
     return { out, reason: null };

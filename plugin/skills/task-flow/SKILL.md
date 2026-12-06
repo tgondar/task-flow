@@ -1270,7 +1270,10 @@ prints fixed words, counts and SHAs, never a path:
 - `guard-check: dirty <n>` and/or `guard-check: non-test <sha> …`, or one closed
   code — `bad-config`, `not-a-repo`, `not-ancestor`, `timeout`, `too-large`,
   `git-failed`, `internal` —, exit 1: **do not go on**. A code means "I don't
-  know", and here that is a no too.
+  know", and here that is a no too;
+- the usage text on stderr, exit 2 — `--since` missing or not a full SHA, or
+  `--project-dir` not a folder —: not `clean` either, so the task does not go on;
+  run it again with the full `HEAD` from the log.
 
 On exit 1, in this order: put back with git every tracked change `git status` lists,
 except the run's own files below the `docsDir` and `stateDir` (the `_log.md` with the
@@ -1288,7 +1291,13 @@ revert, a `dirty` the restore does not clear, a revert that conflicts — leaves
 task unticked: it is red tests (§7 item 1).
 
 After a compaction or a resume in the middle of a guard check, run the script against
-the `HEAD` in the log before anything else. A run started before this version does
+the `HEAD` in the log before anything else. With no `HEAD` of that task's check in the
+log — the compaction fell between spawning the auditor and writing it down — there is
+no hard check, so the task is not ticked: write into the log, as that check's `HEAD`,
+the last commit from before the auditor started — the task's own last commit (in
+§1b's parallel case, N+1's) —, run the script against it as above, and once it prints
+`clean` spawn a new auditor for that task's guard check, recording the first with
+`loop-result --outcome retry`. A run started before this version does
 not check the tasks it had already ticked: they do not count.
 
 ### 4b. The `tests` phase — positive and negative, on everything

@@ -955,6 +955,23 @@ of SKILL.md §4a and §1b.
   project are excused, because the configuration comes from the tree being audited: a
   configuration rewritten to `"docsDir": "plugin"` must not excuse a planted
   `plugin/*.js`.
+- **Content, not the stat cache, and the whole index (D1, after an automated security
+  review of the first version).** With `core.checkStat=minimal` or `core.trustctime=false`
+  in the repository's config, a same-size edit with its mtime put back read as
+  unchanged; Git for Windows reads no change time, so even git's defaults let it
+  through (measured), and `update-index --really-refresh` only ignores the
+  assume-unchanged bit, it still trusts the stat. So `status` reads a scratch copy of
+  the index dated 1 s after the epoch, which makes every entry "racily clean" and git
+  compares content; the real index is never written. It costs a read of every tracked
+  file, once per task, deliberately. And `ls-files -v` covers the whole index (`:/`),
+  because status, diff and log already see the whole repository while a project folder
+  in a subfolder saw only its own hidden entries.
+- **Exit 2 and a missing `HEAD` are named too.** Only `clean` lets a task go on, so the
+  usage error (exit 2) already stopped it; §4a now says so instead of leaving it to be
+  inferred. With no `HEAD` in the log there is nothing to check against, so the task
+  is not ticked; the commit to check from is the task's own last commit, the one the
+  `HEAD` would have been, so the lost auditor's commits are still judged — recording
+  the current `HEAD` instead would have let them through unchecked.
 - **`caught` counts at the first planting (Q5).** It measures the strength of the
   tests the task brought, which is what #20 lacked. Counted at the end, after the
   auditor's own new tests, it would be close to 100% almost every time and its verdict

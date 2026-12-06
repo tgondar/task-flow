@@ -441,6 +441,10 @@ for (const code of ['bad-config', 'not-a-repo', 'not-ancestor', 'timeout', 'too-
   check(`section 4a names the closed code ${code}, and guard-check.js prints it`, s4a.includes(`\`${code}\``) && guardSource.includes(code));
 }
 check('section 4a: anything but clean means do not go on', /\*\*do\s+not\s+go\s+on\*\*/.test(s4a));
+check('section 4a: exit 2 (the usage) is named, is not clean, and the task does not go on (D1)',
+  /exit\s+2[^;]*not\s+`clean`[^;]*does\s+not\s+go\s+on/.test(s4a) && /process\.exitCode = result\.exit/.test(guardSource) && /exit: 2, text: USAGE/.test(guardSource));
+check('section 4a: no HEAD in the log means no hard check, the task not ticked, the task\'s own last commit recorded (D1)',
+  /no\s+`HEAD`[^.]*in\s+the\s+log[^:]*no\s+hard\s+check,\s+so\s+the\s+task\s+is\s+not\s+ticked/.test(s4a) && /task's\s+own\s+last\s+commit/.test(s4a));
 check('section 4a: recovery reverts with a new commit and never rewrites history',
   /`git\s+revert[^`]*`/.test(s4a) && /never\s+rewrite\s+history/.test(s4a));
 check('section 4a: the failed auditor is a retry, and health.taskRetries does not change',
