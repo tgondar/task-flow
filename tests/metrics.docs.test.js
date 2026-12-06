@@ -44,7 +44,7 @@ const s8 = section(skill, '8. ');
 const s8b = section(skill, '8b. ');
 
 // M-R11.2: the fields and the keys of `health` are in section 8
-for (const term of ['startedAt', 'phaseLog', 'health', 'taskRetries', 'testsGreenFirstRun', 'hardenFindings', 'review']) {
+for (const term of ['startedAt', 'phaseLog', 'health', 'taskRetries', 'testsGreenFirstRun', 'hardenFindings', 'review', 'guards']) {
   check(`section 8 names ${term}`, s8.includes(`\`${term}\``));
 }
 check('section 8 says the renderer ignores the new fields', /ignor/i.test(s8.slice(s8.indexOf('startedAt'))));
@@ -55,7 +55,7 @@ check('section 4 table lists exactly PHASES, in order', JSON.stringify(tablePhas
 
 // the facts are written where they happen (sections 2a, 4a-4d, 8b)
 check('section 2a writes startedAt', section(skill, '2. ').includes('startedAt'));
-for (const [heading, key] of [['4a.', 'taskRetries'], ['4b.', 'testsGreenFirstRun'], ['4c.', 'hardenFindings'], ['4d.', 'review']]) {
+for (const [heading, key] of [['4a.', 'taskRetries'], ['4a.', 'guards'], ['4b.', 'testsGreenFirstRun'], ['4c.', 'hardenFindings'], ['4d.', 'review']]) {
   const at = skill.indexOf(`### ${heading}`);
   const next = skill.indexOf('\n### ', at + 1);
   check(`section ${heading} writes health.${key}`, at > 0 && skill.slice(at, next).includes(`health.${key}`));

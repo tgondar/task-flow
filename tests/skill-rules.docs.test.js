@@ -410,6 +410,64 @@ const claudeStop = (claudeMd.match(/\n- `plugin\/hooks\/stop\.js`[^\n]*/) || [''
 check('CLAUDE.md: the stop.js ask counts only ids with a transcript in the session\'s own subagents/ folder, and prints --project-dir',
   /session's\s+own\s+`subagents\/`/.test(claudeStop) && /`--project-dir`/.test(claudeStop));
 
+// Task #11.1 (run verificacao-formal-invariantes, spec FR-001 to FR-012, FR-034):
+// the guard check. The auditor removes a guard on purpose - a planted bug - to see
+// whether a test fails; the sentences below are what keep that bug from staying:
+// the ceiling of 5, putting it back with git only, the clean tree, no auditor
+// commit outside the tests, the orchestrator's guard-check.js before the task
+// moves on (fails closed), and no planting in a tree another agent works in.
+const s4a = section(skill, '###', '4a. ');
+const guardSource = fs.readFileSync(path.join(ROOT, 'plugin', 'scripts', 'guard-check.js'), 'utf8');
+const auditorMd = fs.readFileSync(path.join(ROOT, 'plugin', 'agents', 'security-auditor.md'), 'utf8');
+check('section 4a exists', s4a.length > 0);
+check('section 4a: at most 5 guards per task', /\*\*At most 5 guards per task\*\*/.test(s4a));
+check('section 4a: the 5 are chosen security, validation, limit, the rest (Q1)', /security\s+surface,\s+validation,\s+limit,\s+the\s+rest/.test(s4a));
+check('section 4a: a removed guard is put back with git, never by hand', /put\s+it\s+back\s+with\s+git,\s+never\s+by\s+hand/.test(s4a));
+check('section 4a: the tree is confirmed clean after each guard', /confirm\s+the\s+tree\s+is\s+clean/.test(s4a));
+check('section 4a: the auditor never commits a file outside the tests', /never\s+commits\s+a\s+file\s+outside\s+the\s+tests/.test(s4a));
+check('section 4a: caught counts at the first planting, among the guards planted (Q5)',
+  /first\s+planting/.test(s4a) && /only\s+among\s+the\s+guards\s+actually\s+planted/.test(s4a));
+check('section 4a: a task with no code gets the "no guards" verdict', /"no guards"/.test(s4a));
+check('section 4a: the HEAD is written into the plan\'s _log.md before the auditor is spawned',
+  /Before\s+you\s+spawn\s+the\s+auditor,\s+write\s+`HEAD`[^.]*`_log\.md`/.test(s4a));
+check('section 4a: guard-check.js runs before the task is ticked or buildCursor moves',
+  /scripts\/guard-check\.js" --since <sha>/.test(s4a) && /before\s+you\s+tick\s+the\s+task\s+or\s+move\s+`buildCursor`/.test(s4a));
+const guardUsage = (guardSource.match(/const USAGE = '([^']*)'/) || [])[1] || '';
+const guardUsageFlags = new Set(guardUsage.match(/--[a-z][a-z-]*/g) || []);
+const skillGuardFlags = [...skill.matchAll(/scripts\/guard-check\.js" ([^\n`]*)/g)].flatMap((m) => m[1].match(/--[a-z][a-z-]*/g) || []);
+check('SKILL.md runs guard-check.js only with flags its usage accepts, --since among them',
+  guardUsageFlags.has('--since') && skillGuardFlags.includes('--since') && skillGuardFlags.every((f) => guardUsageFlags.has(f)));
+for (const code of ['bad-config', 'not-a-repo', 'not-ancestor', 'timeout', 'too-large', 'git-failed', 'internal']) {
+  check(`section 4a names the closed code ${code}, and guard-check.js prints it`, s4a.includes(`\`${code}\``) && guardSource.includes(code));
+}
+check('section 4a: anything but clean means do not go on', /\*\*do\s+not\s+go\s+on\*\*/.test(s4a));
+check('section 4a: recovery reverts with a new commit and never rewrites history',
+  /`git\s+revert[^`]*`/.test(s4a) && /never\s+rewrite\s+history/.test(s4a));
+check('section 4a: the failed auditor is a retry, and health.taskRetries does not change',
+  /loop-result --outcome retry/.test(s4a) && /`health\.taskRetries`\s+does\s+not\s+change/.test(s4a));
+check('section 4a: the recovery holds in both modes, the draft PR of 8c included', /both\s+modes[^.]*§8c/.test(s4a));
+check('section 4a: after a compaction or a resume the script runs against the HEAD in the log',
+  /compaction\s+or\s+a\s+resume[^.]*`HEAD`\s+in\s+the\s+log/.test(s4a));
+check('section 4a: only a clean check adds checked and caught to health.guards, and only then is the task ticked',
+  /`guard-check: clean`[^;]*`checked`[^;]*`caught`[^;]*`health\.guards`[^;]*only\s+then\s+tick\s+the\s+task/.test(s4a));
+check('section 1b: the auditor row names the guard check', /guard\s+check[^|\n]*\|\s+`task-flow:security-auditor`/.test(s1b));
+check('section 1b: the auditor in parallel does not plant', /does\s+not\s+plant/.test(s1b));
+check('section 1b: a new auditor runs N\'s guard check after both commits, with --task N, before N is ticked',
+  /new\s+`task-flow:security-auditor`\s+only\s+for\s+N's\s+guard\s+check/.test(s1b) && /`--task`\s+N/.test(s1b) && /N\s+is\s+ticked\s+only\s+after/.test(s1b));
+check('section 8b: ## Found names the guards no test can reach and the hard check\'s incidents',
+  /guards?\s+no\s+test\s+can\s+reach/.test(s8bFound) && /hard\s+check/.test(s8bFound));
+check('section 8c: the draft PR\'s commit never carries a file a guard check left', /never\s+a\s+file\s+a\s+guard\s+check\s+left/.test(s8c));
+check('security-auditor.md: the guard check is part of the job, put back by git, rule 7 read for what it is',
+  /guard\s+check/.test(auditorMd) && /SKILL\.md\s+§4a/.test(auditorMd) && /with\s+git/.test(auditorMd) && /rule\s+7/.test(auditorMd));
+check('security-auditor.md: never a commit outside the tests', /never\s+commit\s+a\s+file\s+outside\s+the\s+tests/i.test(auditorMd));
+const historyGuards = section(history, '##', 'Invariants and the planted bug: a green that proves something (2026-12-06)');
+check('HISTORY.md has the dated planted-bug section', historyGuards.length > 0);
+check('HISTORY.md: the #20 test that passed by luck, the auditor, the 5, git and the hard check that fails closed',
+  /#20/.test(historyGuards) && /by\s+luck/.test(historyGuards) && /\b5\b/.test(historyGuards) && /fails\s+closed/.test(historyGuards));
+check('HISTORY.md: why caught counts at the first planting, and why a separate loop in parallel',
+  /first\s+planting/.test(historyGuards) && /parallel/.test(historyGuards));
+check('CLAUDE.md describes guard-check.js', /\n- `plugin\/scripts\/guard-check\.js`/.test(claudeMd));
+
 console.log(`\n${passed}/${passed + failures.length} passed`);
 if (failures.length) {
   console.log(`${failures.length} failing:`);

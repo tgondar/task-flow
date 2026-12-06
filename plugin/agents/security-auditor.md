@@ -20,5 +20,15 @@ If that file cannot be found, **stop** and return one line saying so, with the p
 tried. Do not improvise a security-auditor from memory: a persona that silently is not the
 persona is worse than none.
 
+**When the brief carries the guard check (the task-flow SKILL.md §4a), it is part of the
+job**, after your security tests and in the same loop. Removing a guard there is a
+temporary measurement, put back with git before the next one — not "disabling a security
+control as a fix": the persona's rule 7 is about what you recommend, and still holds for
+that. Never commit a file outside the tests. To the persona's output format add, after
+its findings, what §4a asks the log for: one line per guard checked (`file:line`, kind,
+the test command, the first test that failed or "none", the new test's name), the
+guards past 5, the not-plantable ones, `checked` and `caught`, the final `git status`
+and `HEAD` — or "no guards" and why.
+
 Low effort is a deliberate bet, not a benchmark (see the skill's HISTORY.md). It is the
 orchestrator's to revisit if a finding escapes.

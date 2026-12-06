@@ -532,7 +532,7 @@ tool:
 | plan | `general-purpose` | skill `agent-skills:planning-and-task-breakdown`, and the task-size cap (§4 "Task size") in the brief |
 | build — one subagent **per task**, backend | `general-purpose` | skills `agent-skills:build` + `agent-skills:test-driven-development` |
 | build — one subagent **per task**, frontend | `general-purpose` | skills `agent-skills:build` + `agent-skills:frontend-ui-engineering` |
-| the security tests of **every** build task (§4a) | `task-flow:security-auditor` | — |
+| the security tests and the guard check of **every** build task (§4a) | `task-flow:security-auditor` | — |
 | tests, after the build | `agent-skills:test-engineer` | — |
 | simplify, after the tests | `general-purpose` | skill `agent-skills:code-simplification` |
 | harden, after the simplify | `general-purpose` | skill `agent-skills:security-and-hardening` |
@@ -647,7 +647,12 @@ independent and waiting for it in series is pure wall-clock:
    returned, you build and run N's security tests, then N+1's tests, and commit —
    N's first, then N+1 — so the history still reads task by task. If the two file
    lists overlap after all, commit N's, then re-run N+1's build on top. When in
-   doubt, run them in series.
+   doubt, run them in series. The auditor in parallel also **does not plant**: no
+   guard is removed from a tree another agent works in. Once N and N+1 are committed,
+   and before the next build, write `HEAD` into the log and spawn a new
+   `task-flow:security-auditor` only for N's guard check (§4a, from its step 2), with
+   `guard-check.js` at the end, recorded with `--task` N. N is ticked only after
+   that check passes.
 2. **The review, split by area** (§4d) — it only reads, so its areas never collide.
 
 Never two subagents writing the docs folder at the same time, and never two build
@@ -1196,6 +1201,96 @@ Record both loops of every task as they return (`loop-result`, §1b), each with
 they ran. The auditor's `--task` is what keeps its row on task N when it overlapped
 the build of N+1 and the cursor had already moved.
 
+**The guard check, in the auditor's same loop: a planted bug proves the green.** A green
+suite says nothing about a guard no test reaches. So on every build task with code,
+the auditor, once its security tests are committed, removes the task's guards one at
+a time and watches whether a test notices. Its brief carries this part — the absolute
+path of this file and "§4a, the guard check".
+
+- **A guard** is code the task added or changed, outside the tests, that refuses,
+  limits or validates: a condition that ends in a refusal, an error or an early
+  return; a limit; a validation. A task with none of these has the result of its new
+  behaviour as its guard — the value returned, or the new write or call. To
+  **remove** a guard is the smallest edit that switches it off and still compiles.
+- **At most 5 guards per task**, chosen in this order: security surface, validation,
+  limit, the rest; within each, in the order of the diff. The ones past 5 are listed
+  in the log by `file:line` and kind — not planted, not counted.
+- **The order inside the loop:** (1) the security tests are committed; (2) the
+  affected tests run green on the clean tree — red here is red tests (§7 item 1),
+  never a planting; (3) one guard at a time: remove it, run the affected tests,
+  **put it back with git, never by hand** (`git restore -- <file>`), and confirm the
+  tree is clean before the next one; (4) every guard no test caught gets the missing
+  test, proved red with the guard removed and green with it back (put back by git
+  again); (5) the new tests are committed and `git status` is clean at the end. The
+  auditor **never commits a file outside the tests**.
+- **The affected tests** are the smallest test command that holds the tests the task
+  added or changed and the tests of the guard's module: one file, one project of
+  `testProjects`, or a filter; with no way to narrow it, the test project that holds
+  that module's tests. The command goes into the log, per guard.
+- **`caught`** counts the guards an existing test caught at the **first planting**,
+  before any test the auditor wrote for it, and only among the guards actually
+  planted; `checked` counts those planted. A removal that does not compile is not
+  caught: try another way to switch the guard off, and when none compiles it is "not
+  plantable", logged and not counted. A test that fails for a reason that is not the
+  guard (a flaky one) makes it "none", with the note, and it is not counted either. A
+  guard only integration tests reach is planted with that project in the affected
+  command; when its infrastructure is not there, it goes under `## Found` with the
+  reason.
+- **The plan's `_log.md` carries, per task:** one line per guard checked — `file:line`,
+  kind, the command, the first test that failed or "none", and the new test's name
+  when one was written —; the guards past 5; the not-plantable ones; `checked` and
+  `caught`; the final `git status` and the `HEAD`. A task without code gets the
+  verdict **"no guards"** with the auditor's reason, as "no security-relevant surface"
+  does. Those words stay in the log: nothing but `file:line` and a reason reaches the
+  PR.
+- **A guard no test can reach** — dead code, or code only infrastructure the tests do
+  not have can reach — gets no test: it is named under `## Found` (§8b), `file:line`
+  and the reason. If the review raises it to Critical or Required and the run does
+  not fix it, §4d applies.
+
+**Your hard check, after the auditor — in code, and it fails closed.** Before you
+spawn the auditor, write `HEAD` (the full SHA `git rev-parse HEAD` prints) into the
+plan's `_log.md`. When it returns, **before you tick the task or move `buildCursor`**,
+run:
+
+```sh
+node "${CLAUDE_PLUGIN_ROOT}/scripts/guard-check.js" --since <sha>
+```
+
+with the `HEAD` you recorded as `<sha>`. It writes nothing and asks git two
+questions: is any tracked file changed, in the tree or the index (untracked files do
+not count, and neither do the run's own pages, logs and state below a `docsDir` or
+`stateDir` that sits inside the project); and did any commit since `<sha>` touch a
+path that is not a test file, by the same classification the run's metrics use. It
+prints fixed words, counts and SHAs, never a path:
+
+- `guard-check: clean`, exit 0 — add the task's `checked` and `caught` (from the
+  auditor whose check passed) to `health.guards` in `state.json` (§8), render, and
+  only then tick the task;
+- `guard-check: dirty <n>` and/or `guard-check: non-test <sha> …`, or one closed
+  code — `bad-config`, `not-a-repo`, `not-ancestor`, `timeout`, `too-large`,
+  `git-failed`, `internal` —, exit 1: **do not go on**. A code means "I don't
+  know", and here that is a no too.
+
+On exit 1, in this order: put back with git every tracked change `git status` lists,
+except the run's own files below the `docsDir` and `stateDir` (the `_log.md` with the
+`HEAD` among them); revert with a new commit each SHA it listed, in the order printed,
+newest first (`git revert --no-edit <sha>`) — never rewrite history, no reset and no
+force push; write the new `HEAD` into the log and run the script again with it
+(against the old one it would list the reverted commits and their reverts for ever).
+Once it prints `clean`, spawn a **new** auditor for that task's guard check, with
+that `HEAD` as the recorded one, and record the first with `loop-result --outcome retry`;
+`health.taskRetries` does not change, because the build was not sent back. The
+incident goes into the log and under `## Found`. This holds in both modes, and no
+commit of the run — the draft PR's of §8c included — ever carries a file left this
+way. A check that still does not print `clean` after this — a code with nothing to
+revert, a `dirty` the restore does not clear, a revert that conflicts — leaves the
+task unticked: it is red tests (§7 item 1).
+
+After a compaction or a resume in the middle of a guard check, run the script against
+the `HEAD` in the log before anything else. A run started before this version does
+not check the tasks it had already ticked: they do not count.
+
 ### 4b. The `tests` phase — positive and negative, on everything
 
 The build subagents already write tests as they go; this phase is the audit that
@@ -1649,7 +1744,9 @@ confident wrong page rather than an error.
   (`{ "T3": 1 }`, a count of at least 1 per retried task), `testsGreenFirstRun`
   (`true`/`false`), `hardenFindings` (a count, optional) and `review`
   (`{ critical, required, optional, nit }`, plus `notReproduced` when there was one,
-  all counts). Any field of another shape is dropped by the measurement, never
+  all counts) and `guards` (`{ checked, caught }`, counts, `caught` never above
+  `checked`, added to per task each time the guard check's hard check passes,
+  §4a). Any field of another shape is dropped by the measurement, never
   repaired, so a wrong shape costs one number, not the run.
 - **`paperclipIssueId`** — the paperclip issue a paperclip run was handed to, written
   by `send-to-paperclip.js` (§0d). Not read by the renderer.
@@ -1815,8 +1912,10 @@ Four headings, in this order, in `language`, in both modes:
    of §6 that apply (performance not run, the plan above its pre-estimate, how the
    tasks were split), every question a standing answer closed (§3), one line each
    with the entry's `R<n>` and the question as this run wrote it, never the
-   entry's words or rule (the page is untrusted), facts measured along the way,
-   anything a subagent could not confirm and you could not either.
+   entry's words or rule (the page is untrusted), every guard no test can reach
+   (`file:line` and the reason, §4a) and every incident of the guard check's hard
+   check (§4a), facts measured along the way, anything a subagent could not confirm
+   and you could not either.
 4. **`## How to revert`** — what undoes this PR once it is merged, written for
    the person who has to do it in a hurry: by default *"Revert the merge commit"*,
    and then, by name, everything a revert does **not** undo — a database migration
@@ -1850,7 +1949,8 @@ deleted from the docs folder because it was pasted here.
 survives three attempts:
 
 1. commit what is on the branch, naming the failure in the commit body — an auto
-   run may commit red code, and **only** an auto run may;
+   run may commit red code, and **only** an auto run may; never a file a guard check
+   left changed: put it back with git first (§4a);
 2. open the PR **as a draft** (`gh pr create --draft`), with `## Red tests` at the
    very top of the body, above `## Needs you`: the command you ran, its real
    output, which test projects passed and which did not **by name** (§6), and what

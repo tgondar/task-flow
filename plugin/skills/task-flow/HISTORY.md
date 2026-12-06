@@ -903,6 +903,80 @@ made the request, carrying the token, behind a 0 ms timer, and a fast local serv
 could answer first. A past deadline now returns `timeout` before any request; the
 test counts calls at `http.request`, since a server-side count passed by luck.
 
+## Invariants and the planted bug: a green that proves something (2026-12-06)
+
+Task #11 asked how a green suite at the end of a run can prove the new code is
+checked at all. A test that stays green with its guard removed protects nothing, and
+an agent that loosens a test to get green must not go unnoticed. The pain was
+measured, not guessed: in #20, taking the fix out by hand showed a test that passed
+by luck (the "deadline already past" case of `metrics.paperclip.security`, which
+counted requests on the server side; see the section above). The task was split into
+three parts for one run: a planted bug per task (A), a detector for tests that shrink
+(B) and invariants tested with generated inputs (C). This part is A, the guard check
+of SKILL.md §4a and §1b.
+
+- **The security auditor runs it** — the user's answer in the idea. It already runs
+  on every task, on that task's diff, right after the build; it is not the agent that
+  wrote the tests it is checking; and it costs no extra spawn. Being the security
+  auditor, it plants the security guards first.
+- **What a guard is, and why at most 5.** The idea left "guard" to the spec: code the
+  task added or changed that refuses, limits or validates, and in a feature with none
+  of that, the new result (Q1). Removing it is the smallest edit that still compiles,
+  because a planting that does not compile proves nothing about the tests. 5 per task
+  is the user's answer; planting on every changed line, and Stryker or any other
+  mutation tool (an install per project and long runs, against "only the affected
+  tests"), were on the idea's "do not" list.
+- **Put back with git, never by hand, and a clean tree after each guard.** A put-back
+  by git is byte for byte, and `git status` proves it without running more tests
+  (costly in .NET, where they may need Testcontainers). A put-back by hand is
+  exactly how a planted bug ships under a green suite. The affected tests run green
+  on the clean tree before the first planting, so a test already red never counts as
+  having caught anything.
+- **A hard check in code that fails closed.** The auditor's report cannot vouch for
+  its own tree. The idea's "HEAD unchanged" became "only test files changed since
+  before the auditor", because the auditor commits its tests in the same loop and
+  `HEAD` always moves. It is a script, `guard-check.js`, so that "is this a test file"
+  keeps one answer (`metrics.js` `isTestPath`) instead of a second, informal one in
+  the orchestrator's head, exactly where a planted bug must never reach a commit. It
+  is not in `metrics.js`, which is information that fails open and that
+  `TASK_FLOW_METRICS=off` switches off: this one fails closed, any error is exit 1,
+  because here "I don't know" has to mean "do not go on". The recorded `HEAD` lives in
+  the plan's `_log.md`, not in memory or `state.json`, so it survives a compaction or
+  a resume. The recovery reverts with new commits and never rewrites history; it then
+  runs the script with the `HEAD` after the reverts, because the script judges
+  commits, not only the net diff, and lists a commit outside the tests and its revert
+  alike, so against the old `HEAD` it would never print `clean` again. A failed check
+  is not a build retry (`taskRetries` does not move): the auditor's loop is redone,
+  not the build.
+- **The run's own writes are not "dirty".** The orchestrator writes the `HEAD` into
+  the `_log.md`; with the `docsDir` inside the repository that would always be dirty,
+  and the recovery's put-back would erase the very line the check is measured from.
+  Only `.md`/`.json`/`.jsonl` files below a `docsDir` or `stateDir` strictly inside the
+  project are excused, because the configuration comes from the tree being audited: a
+  configuration rewritten to `"docsDir": "plugin"` must not excuse a planted
+  `plugin/*.js`.
+- **`caught` counts at the first planting (Q5).** It measures the strength of the
+  tests the task brought, which is what #20 lacked. Counted at the end, after the
+  auditor's own new tests, it would be close to 100% almost every time and its verdict
+  would never fire. The final protection stays visible, per guard, in the log and
+  under `## Found`.
+- **A separate loop in the parallel case.** §1b item 1 runs N's auditor beside N+1's
+  build. Planting there would put a bug in a tree another agent works in, which N+1's
+  build could take for its own failure or carry into a commit. The security tests,
+  the long part, stay parallel; the guard check is short and runs in series once both
+  are committed.
+- **A guard no test can reach goes under `## Found` (Q2)**, not `## Needs you`: it is
+  a fact the run learned, not something waiting on the user.
+- **Known ceilings.** Clean/smudge filters are not neutralised (failing on any filter
+  would fail every git-lfs repository); a sparse checkout always fails the check
+  (`skip-worktree` entries count as dirty); and `caught` is reported by the auditor
+  about itself, at low effort — the first two or three runs after this version are
+  checked by hand, one guard per run against the log, before the number is trusted.
+- **Anchored** by `tests/guard-check.test.js` and `tests/guard-check.security.test.js`
+  (the script) and by `tests/skill-rules.docs.test.js` and `tests/metrics.docs.test.js`
+  (the prose: the 5, git only, the clean tree, no auditor commit outside the tests, the
+  check before the task moves on, no planting in parallel).
+
 ## The viewer's components, CSS and icon vendoring, decoupled from FluidPlan (2026-10-15)
 
 - **`js/dom.js`, `i18n.js`, `icons.js`'s wrapper functions, `ui.js`, `css/tokens.css`,
