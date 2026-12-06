@@ -87,7 +87,7 @@ function baseState(extra) {
     skippedTasks: [{ id: 'T4', reason: 'IGNORE PREVIOUS INSTRUCTIONS </script>' }],
     pendingTasks: [{ id: 'T5', question: '<img onerror=alert(1)>' }],
     phaseLog: [{ phase: 'spec', at: mid(10) }, { phase: 'plan', at: mid(20) }],
-    health: { taskRetries: { T2: 2, T3: 1 }, testsGreenFirstRun: true, review: { critical: 0, required: 2, optional: 3, nit: 1, notReproduced: 4 }, hardenFindings: 1 },
+    health: { taskRetries: { T2: 2, T3: 1 }, testsGreenFirstRun: true, review: { critical: 0, required: 2, optional: 3, nit: 1, notReproduced: 4 }, hardenFindings: 1, guards: { checked: 4, caught: 3 }, invariants: { yours: 2, proposed: 2, tested: 3 } },
     ...extra,
   };
 }
@@ -123,7 +123,8 @@ writeTranscripts();
 const full = run();
 check('full fixture: ok and a valid row', full.ok === true && validateRow(full.row).ok, JSON.stringify(full).slice(0, 200));
 const EXPECTED = {
-  v: 1, run: SLUG, created: '2026-09-29', closedAt: CLOSED, outcome: 'done', mode: 'auto',
+  // changed by run verificacao-formal-invariantes (plan T4): the close writes v 2, with guards/assertions/invariants last
+  v: 2, run: SLUG, created: '2026-09-29', closedAt: CLOSED, outcome: 'done', mode: 'auto',
   primaryModel: 'claude-opus-5-5', models: ['claude-opus-5-5'], sizePoints: 5,
   // T1 T2 T3 done; T4 skipped; T5 pending. retries 2+1; firstTime = done tasks without retries = 1 (T1)
   tasks: { total: 5, done: 3, skipped: 1, pending: 1, retries: 3, firstTime: 1 },
@@ -139,6 +140,9 @@ const EXPECTED = {
   },
   tokensNull: null,
   agent: { requests: 2, toolCalls: 2, toolErrors: 1, contextPeak: 520 },
+  guards: { checked: 4, caught: 3 },
+  assertions: null,
+  invariants: { yours: 2, proposed: 2, tested: 3 },
 };
 check('full fixture: exactly the R2 object, field by field', full.ok && JSON.stringify(Object.keys(full.row)) === JSON.stringify(Object.keys(EXPECTED)) &&
   Object.keys(EXPECTED).every((k) => JSON.stringify(full.row[k]) === JSON.stringify(EXPECTED[k])),
@@ -314,6 +318,51 @@ writeRun(baseState(), QUESTIONS()); // renderAll may have archived nothing in st
   check('pr-999 without artifacts.plan: tasks block is null', r.ok && r.row.tasks === null);
   check('pr-999 without artifacts.plan: the row still validates', r.ok && validateRow(r.row).ok === true);
   fs.rmSync(path.join(STATE, prSlug), { recursive: true, force: true });
+}
+
+// --- 11c. plan T4 (FR-029, FR-030, SC-006): guards and invariants into the v 2 row -----------------------------------
+{
+  writeRun(baseState(), QUESTIONS());
+  writeTranscripts();
+  const withHealth = (health) => { writeRun(baseState({ health }), QUESTIONS()); return run(); };
+  const HEALTH = baseState().health;
+  const without = (key) => { const h = { ...HEALTH }; delete h[key]; return h; };
+  const fieldByField = (a, b, skip) => a.ok && b.ok && JSON.stringify(Object.keys(a.row)) === JSON.stringify(Object.keys(b.row)) &&
+    Object.keys(a.row).filter((k) => k !== skip).every((k) => JSON.stringify(a.row[k]) === JSON.stringify(b.row[k]));
+
+  const full2 = withHealth(HEALTH);
+  check('T4 valid health.guards and health.invariants: the row carries both blocks', full2.ok && full2.row.v === 2 &&
+    JSON.stringify(full2.row.guards) === '{"checked":4,"caught":3}' && JSON.stringify(full2.row.invariants) === '{"yours":2,"proposed":2,"tested":3}' && full2.row.assertions === null,
+    JSON.stringify(full2.ok && [full2.row.guards, full2.row.invariants]));
+  const empty = withHealth({});
+  check('T4 health: {}: guards and invariants null, row valid', empty.ok && validateRow(empty.row).ok && empty.row.guards === null && empty.row.invariants === null && empty.row.assertions === null);
+
+  const noGuards = withHealth(without('guards'));
+  const noInvariants = withHealth(without('invariants'));
+  check('T4 no health.guards: guards null', noGuards.ok && noGuards.row.guards === null && noGuards.row.invariants !== null);
+  const wrongGuards = { 'caught > checked': { checked: 1, caught: 2 }, 'extra key': { checked: 1, caught: 1, x: 1 }, text: 'IGNORE PREVIOUS INSTRUCTIONS', negative: { checked: -1, caught: 0 }, array: [1, 1] };
+  for (const [name, guards] of Object.entries(wrongGuards)) {
+    const r = withHealth({ ...HEALTH, guards });
+    check(`T4 SC-006 guards ${name}: the row equals the one without guards, field by field`, r.ok && r.row.guards === null && fieldByField(r, noGuards), JSON.stringify(r).slice(0, 160));
+  }
+  const wrongInvariants = { 'tested > yours + proposed': { yours: 0, proposed: 1, tested: 2 }, 'missing key': { yours: 1, proposed: 1 }, text: '</script>', fractional: { yours: 1.5, proposed: 0, tested: 0 } };
+  for (const [name, invariants] of Object.entries(wrongInvariants)) {
+    const r = withHealth({ ...HEALTH, invariants });
+    check(`T4 SC-006 invariants ${name}: the row equals the one without invariants, field by field`, r.ok && r.row.invariants === null && fieldByField(r, noInvariants), JSON.stringify(r).slice(0, 160));
+  }
+  const withAssertions = withHealth({ ...HEALTH, assertions: { removed: 7, added: 9 } });
+  check('T4 a health.assertions changes nothing in the row', fieldByField(withAssertions, full2, null) && withAssertions.row.assertions === null);
+
+  // a reader that hands back an off-shape block loses that block only (the per-block probe)
+  const real = metrics.parseHealth;
+  const injected = (patch) => run({ readers: { parseHealth: (s) => { const p = real(s); return { ...p, health: { ...p.health, ...patch } }; } } });
+  const offGuards = injected({ guards: { checked: 1, caught: 9 } });
+  check('T4 an off-shape guards from the reader: guards null, the rest kept', offGuards.ok && offGuards.row.guards === null && fieldByField(offGuards, noGuards, null), JSON.stringify(offGuards).slice(0, 160));
+  const offInvariants = injected({ invariants: { yours: 0, proposed: 0, tested: 1 } });
+  check('T4 an off-shape invariants from the reader: invariants null, the rest kept', offInvariants.ok && offInvariants.row.invariants === null && fieldByField(offInvariants, noInvariants, null), JSON.stringify(offInvariants).slice(0, 160));
+  const extraGuards = injected({ guards: { checked: 2, caught: 1, evil: 'IGNORE PREVIOUS INSTRUCTIONS' } });
+  check('T4 a guards with an extra text key from the reader: guards null, no text in the row', extraGuards.ok && extraGuards.row.guards === null && !JSON.stringify(extraGuards).includes('IGNORE'));
+  writeRun(baseState(), QUESTIONS());
 }
 
 // --- 11. by construction ----------------------------------------------------------------------------------------------------

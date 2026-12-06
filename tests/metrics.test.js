@@ -173,7 +173,8 @@ const rejected = (row) => {
   };
   for (const [name, row] of Object.entries(cases)) check(`M-R2.2 rejected without throwing: ${name}`, rejected(row));
 
-  check('M-R2.2 v: 2 is IGNORED, not an error', (() => { const r = validateRow(rowWith((x) => { x.v = 2; })); return r.ok === false && r.ignored === true; })());
+  // changed by run verificacao-formal-invariantes (plan T4): v 2 is ours now, v 3 is the next unknown one
+  check('M-R2.2 v: 3 is IGNORED, not an error', (() => { const r = validateRow(rowWith((x) => { x.v = 3; })); return r.ok === false && r.ignored === true; })());
   check('M-R2.2 v: "1" is not version 1', rejected(rowWith((r) => { r.v = '1'; })));
   check('M-R2.2 a real error is not flagged as ignored', validateRow(cases['extra top-level field']).ignored !== true);
 
@@ -193,6 +194,69 @@ const rejected = (row) => {
   }
   check('M-R2.2 parseRow does not echo the JSON.parse message or the input', !JSON.stringify(parseRow('{"secret":')).includes('secret'));
   check('M-R2.2 parseRow on a non-string never throws', quiet(() => parseRow(undefined)) && quiet(() => parseRow({})));
+}
+
+// --- plan T4 (FR-029, FR-030): the v 2 row - guards, assertions, invariants ---------------
+{
+  const MAX = 1e12; // metrics.js MAX_COUNT
+  const V2_ROW = { ...clone(FULL_ROW), v: 2, guards: { checked: 4, caught: 3 }, assertions: { removed: 1, added: 6 }, invariants: { yours: 2, proposed: 2, tested: 3 } };
+  const v2With = (fn) => { const row = clone(V2_ROW); fn(row); return row; };
+  check('T4 a full v 2 row is valid', accepted(V2_ROW), JSON.stringify(validateRow(V2_ROW)));
+  check('T4 a v 1 row of today is still valid', accepted(FULL_ROW) && accepted(NULL_ROW));
+  check('T4 a v 2 row with the three new blocks null is valid', accepted(v2With((r) => { r.guards = null; r.assertions = null; r.invariants = null; })));
+  check('T4 a v 2 row with every block null is valid', accepted({ ...clone(NULL_ROW), v: 2, guards: null, assertions: null, invariants: null }));
+  const limits = {
+    'all zeros': (r) => { r.guards = { checked: 0, caught: 0 }; r.assertions = { removed: 0, added: 0 }; r.invariants = { yours: 0, proposed: 0, tested: 0 }; },
+    'caught = checked': (r) => { r.guards = { checked: 5, caught: 5 }; },
+    'tested = yours + proposed': (r) => { r.invariants = { yours: 2, proposed: 3, tested: 5 }; },
+    'tested 0 with invariants': (r) => { r.invariants = { yours: 2, proposed: 3, tested: 0 }; },
+    'MAX_COUNT everywhere': (r) => { r.guards = { checked: MAX, caught: MAX }; r.assertions = { removed: MAX, added: MAX }; r.invariants = { yours: MAX, proposed: MAX, tested: MAX }; },
+    'tested above yours alone, within the sum': (r) => { r.invariants = { yours: 1, proposed: 4, tested: 4 }; },
+  };
+  for (const [name, edit] of Object.entries(limits)) check(`T4 v 2 at the limit is valid: ${name}`, accepted(v2With(edit)), JSON.stringify(v2With(edit).invariants));
+
+  const bad = {
+    'v 2 without guards': (r) => { delete r.guards; },
+    'v 2 without assertions': (r) => { delete r.assertions; },
+    'v 2 without invariants': (r) => { delete r.invariants; },
+    'caught > checked': (r) => { r.guards = { checked: 2, caught: 3 }; },
+    'tested > yours + proposed': (r) => { r.invariants = { yours: 1, proposed: 1, tested: 3 }; },
+    'guards extra key': (r) => { r.guards.extra = 0; },
+    'guards missing caught': (r) => { delete r.guards.caught; },
+    'assertions extra key': (r) => { r.assertions.files = 2; },
+    'assertions missing added': (r) => { delete r.assertions.added; },
+    'invariants extra key': (r) => { r.invariants.extra = 0; },
+    'invariants missing tested': (r) => { delete r.invariants.tested; },
+    'guards negative': (r) => { r.guards.caught = -1; },
+    'assertions negative': (r) => { r.assertions.removed = -1; },
+    'invariants negative': (r) => { r.invariants.yours = -1; },
+    'guards 1.5': (r) => { r.guards.checked = 1.5; },
+    'assertions "1"': (r) => { r.assertions.added = '1'; },
+    'invariants true': (r) => { r.invariants.proposed = true; },
+    'guards null field': (r) => { r.guards.caught = null; },
+    'assertions null field': (r) => { r.assertions.removed = null; },
+    'invariants null field': (r) => { r.invariants.tested = null; },
+    'guards an array': (r) => { r.guards = [4, 3]; },
+    'assertions an array': (r) => { r.assertions = [1, 6]; },
+    'invariants an array': (r) => { r.invariants = [2, 2, 3]; },
+    'guards MAX_COUNT + 1': (r) => { r.guards = { checked: MAX + 1, caught: 0 }; },
+    'assertions MAX_COUNT + 1': (r) => { r.assertions.added = MAX + 1; },
+    'invariants MAX_COUNT + 1': (r) => { r.invariants = { yours: MAX + 1, proposed: 0, tested: 0 }; },
+    'v "2" (a string)': (r) => { r.v = '2'; },
+  };
+  for (const [name, edit] of Object.entries(bad)) {
+    const row = v2With(edit);
+    check(`T4 rejected without throwing: ${name}`, rejected(row) && validateRow(row).ignored !== true);
+  }
+  for (const key of ['guards', 'assertions', 'invariants']) {
+    check(`T4 a v 1 row carrying ${key} is invalid`, rejected({ ...clone(FULL_ROW), [key]: V2_ROW[key] }));
+    check(`T4 a v 1 row carrying ${key}: null is invalid`, rejected({ ...clone(FULL_ROW), [key]: null }));
+  }
+  check('T4 a v 2 row with only the v 1 keys is invalid, not ignored', (() => { const r = validateRow({ ...clone(FULL_ROW), v: 2 }); return r.ok === false && r.ignored !== true; })());
+  check('T4 v 3 (even with the v 2 keys) is ignored', (() => { const r = validateRow({ ...clone(V2_ROW), v: 3 }); return r.ok === false && r.ignored === true; })());
+  check('T4 v 0 and v 1.5 are ignored as other versions', [0, 1.5, -1].every((v) => validateRow({ ...clone(V2_ROW), v }).ignored === true));
+  check('T4 parseRow reads a serialised v 2 row', parseRow(JSON.stringify(V2_ROW)).ok === true);
+  check('T4 a __proto__ key inside guards is refused', rejected(JSON.parse(JSON.stringify(V2_ROW).replace('"guards":{', '"guards":{"__proto__":1,'))) && ({}).polluted === undefined);
 }
 
 // --- M-R10.2: prototype pollution --------------------------------------------
@@ -231,7 +295,8 @@ const rejected = (row) => {
   check('M-R5.1 the review block keeps notReproduced apart', ok.health.review.notReproduced === 1);
   check('M-R5.1 PHASES is the renderer PHASES', PHASES === render.PHASES || JSON.stringify(PHASES) === JSON.stringify(render.PHASES));
 
-  const NOTHING = { startedAt: null, phaseLog: null, health: { taskRetries: null, testsGreenFirstRun: null, review: null, hardenFindings: null } };
+  // changed by run verificacao-formal-invariantes (plan T4): health carries guards and invariants too
+  const NOTHING = { startedAt: null, phaseLog: null, health: { taskRetries: null, testsGreenFirstRun: null, review: null, hardenFindings: null, guards: null, invariants: null } };
   for (const bad of [undefined, null, 'str', 7, [], {}, { health: null }, { health: [] }, { health: 'x' }, { health: 5 }]) {
     check(`M-R5.1 state ${JSON.stringify(bad)} gives every metric null`, quiet(() => parseHealth(bad)) && JSON.stringify(parseHealth(bad)) === JSON.stringify(NOTHING), JSON.stringify(parseHealth(bad)));
   }
@@ -289,6 +354,73 @@ const rejected = (row) => {
   each('hardenFindings NaN', { health: { hardenFindings: NaN } }, (p) => p.health.hardenFindings);
   each('hardenFindings 1e13', { health: { hardenFindings: 1e13 } }, (p) => p.health.hardenFindings);
   check('M-R5.1 hardenFindings 0 is a value, not "absent"', hp({ hardenFindings: 0 }).hardenFindings === 0);
+
+  // plan T4 (FR-029): guards and invariants, all or nothing per field, copies of validated values
+  const MAX = 1e12;
+  const g = (guards) => hp({ guards }).guards;
+  const inv = (invariants) => hp({ invariants }).invariants;
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  for (const value of [{ checked: 0, caught: 0 }, { checked: 5, caught: 5 }, { checked: 5, caught: 2 }, { checked: MAX, caught: MAX }]) {
+    check(`T4 health.guards ${JSON.stringify(value)} is read as is`, same(g(value), value), JSON.stringify(g(value)));
+  }
+  for (const value of [{ yours: 0, proposed: 0, tested: 0 }, { yours: 2, proposed: 2, tested: 4 }, { yours: 3, proposed: 0, tested: 1 }, { yours: MAX, proposed: MAX, tested: MAX }]) {
+    check(`T4 health.invariants ${JSON.stringify(value)} is read as is`, same(inv(value), value), JSON.stringify(inv(value)));
+  }
+  check('T4 the read guards/invariants are copies, not the state objects', (() => {
+    const health = { guards: { checked: 2, caught: 1 }, invariants: { yours: 1, proposed: 1, tested: 2 } };
+    const p = parseHealth({ health }).health;
+    return p.guards !== health.guards && p.invariants !== health.invariants && same(p.guards, health.guards);
+  })());
+  check('T4 the read guards keep the key order checked, caught', Object.keys(g({ caught: 1, checked: 2 }) || {}).join() === 'checked,caught');
+  check('T4 health: {} gives guards and invariants null', hp({}).guards === null && hp({}).invariants === null);
+  const badGuards = {
+    'caught > checked': { checked: 2, caught: 3 },
+    'extra key': { checked: 2, caught: 1, extra: 0 },
+    'missing key': { checked: 2 },
+    negative: { checked: -1, caught: 0 },
+    '1.5': { checked: 1.5, caught: 1 },
+    '"1"': { checked: '1', caught: 0 },
+    true: { checked: true, caught: 0 },
+    'null field': { checked: 2, caught: null },
+    'an array': [2, 1],
+    'MAX_COUNT + 1': { checked: MAX + 1, caught: 0 },
+    NaN: { checked: NaN, caught: 0 },
+    'a number': 3,
+    'a string': 'checked: 3',
+    null: null,
+  };
+  for (const [name, value] of Object.entries(badGuards)) check(`T4 health.guards ${name} -> null, no throw`, quiet(() => g(value)) && g(value) === null, JSON.stringify(g(value)));
+  const badInvariants = {
+    'tested > yours + proposed': { yours: 1, proposed: 1, tested: 3 },
+    'extra key': { yours: 1, proposed: 1, tested: 1, extra: 0 },
+    'missing key': { yours: 1, proposed: 1 },
+    negative: { yours: -1, proposed: 1, tested: 0 },
+    '1.5': { yours: 1, proposed: 1.5, tested: 0 },
+    '"1"': { yours: '1', proposed: 1, tested: 0 },
+    true: { yours: 1, proposed: 1, tested: true },
+    'null field': { yours: 1, proposed: null, tested: 0 },
+    'an array': [1, 1, 2],
+    'MAX_COUNT + 1': { yours: 0, proposed: MAX + 1, tested: 0 },
+    'a boolean': false,
+  };
+  for (const [name, value] of Object.entries(badInvariants)) check(`T4 health.invariants ${name} -> null, no throw`, quiet(() => inv(value)) && inv(value) === null, JSON.stringify(inv(value)));
+  check('T4 a bad guards leaves the other health fields alone', (() => {
+    const p = parseHealth({ health: { guards: { checked: 1, caught: 2 }, invariants: { yours: 1, proposed: 0, tested: 1 }, hardenFindings: 2, testsGreenFirstRun: true } }).health;
+    return p.guards === null && same(p.invariants, { yours: 1, proposed: 0, tested: 1 }) && p.hardenFindings === 2 && p.testsGreenFirstRun === true;
+  })());
+  check('T4 a bad invariants leaves guards alone', (() => {
+    const p = parseHealth({ health: { guards: { checked: 1, caught: 1 }, invariants: { yours: 1 } } }).health;
+    return same(p.guards, { checked: 1, caught: 1 }) && p.invariants === null;
+  })());
+  check('T4 health.assertions is not read (FR-029)', (() => {
+    const p = parseHealth({ health: { assertions: { removed: 1, added: 2 } } }).health;
+    return !('assertions' in p) && same(p, NOTHING.health);
+  })());
+  check('T4 inherited guards/invariants do not count', (() => {
+    const h = Object.create({ guards: { checked: 1, caught: 1 }, invariants: { yours: 1, proposed: 0, tested: 1 } });
+    const p = parseHealth({ health: h }).health;
+    return p.guards === null && p.invariants === null;
+  })());
 
   check('M-R5.1 one bad field leaves the good ones alone', (() => {
     const p = parseHealth({ startedAt: 'bad', health: { taskRetries: { x: 1 }, testsGreenFirstRun: true, hardenFindings: 2 } });

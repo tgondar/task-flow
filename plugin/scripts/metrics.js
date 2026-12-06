@@ -157,6 +157,14 @@ const ROW_KEYS = [
   'v', 'run', 'created', 'closedAt', 'outcome', 'mode', 'primaryModel', 'models', 'sizePoints',
   'tasks', 'tests', 'review', 'hardenFindings', 'questions', 'code', 'tokens', 'tokensNull', 'agent',
 ];
+// v 2 (run verificacao-formal-invariantes, plan T4, FR-030) = v 1 plus three blocks, each null
+// when not measured: guards (the planted-bug check), assertions (test lines removed/added) and
+// invariants (spec invariants tested). WHY a new version and not three optional keys: a task-flow
+// 2.4.5 reading a v 2 line sees another version and IGNORES it (validateRow's `ignored`), instead
+// of counting it as a malformed line; and each version stays ONE closed shape - a v 1 line keeps
+// exactly its old keys (one of the new ones in it is invalid), a v 2 line must carry all three.
+// v 1 lines already written stay valid and stay in the baseline of today's metrics.
+const ROW_KEYS_V2 = [...ROW_KEYS, 'guards', 'assertions', 'invariants'];
 
 const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -215,8 +223,17 @@ function isModels(value) {
   return Array.isArray(value) && value.length <= 8 && value.every((model) => typeof model === 'string' && SHAPE.model.test(model));
 }
 
+/** `guards: { checked, caught }` (FR-029): exact own keys, counts, and a guard can only be
+ *  caught if it was checked. The ONE definition: the row validator and parseHealth both use it. */
+const isGuards = (value) => hasExactKeys(value, ['checked', 'caught']) && isCount(value.checked) && isCount(value.caught) && value.caught <= value.checked;
+
+/** `invariants: { yours, proposed, tested }` (FR-029): exact own keys, counts, and no more
+ *  invariants tested than the spec has. Shared like isGuards. */
+const isInvariants = (value) => hasExactKeys(value, ['yours', 'proposed', 'tested']) &&
+  isCount(value.yours) && isCount(value.proposed) && isCount(value.tested) && value.tested <= value.yours + value.proposed;
+
 /**
- * Is `row` a valid version-1 metrics line? Never throws.
+ * Is `row` a valid version-1 or version-2 metrics line? Never throws.
  *
  * `{ ok: true, row }`, or `{ ok: false }` for a wrong shape, or
  * `{ ok: false, ignored: true }` for another version: a row written by a newer
@@ -228,8 +245,9 @@ function isModels(value) {
 function validateRow(row) {
   try {
     if (!isObject(row)) return { ok: false };
-    if (hasOwn(row, 'v') && row.v !== 1 && typeof row.v === 'number') return { ok: false, ignored: true };
-    if (!hasExactKeys(row, ROW_KEYS) || row.v !== 1) return { ok: false };
+    if (hasOwn(row, 'v') && row.v !== 1 && row.v !== 2 && typeof row.v === 'number') return { ok: false, ignored: true };
+    const v2 = row.v === 2;
+    if (!hasExactKeys(row, v2 ? ROW_KEYS_V2 : ROW_KEYS) || (row.v !== 1 && !v2)) return { ok: false };
 
     const scalar =
       isSlug(row.run) &&
@@ -248,7 +266,8 @@ function validateRow(row) {
       isBlock(row.questions, counts('total', 'open', 'explained', 'maxRound')) &&
       isBlock(row.code, counts('added', 'removed', 'files', 'testAdded', 'codeAdded')) &&
       isBlock(row.agent, counts('requests', 'toolCalls', 'toolErrors', 'contextPeak')) &&
-      isBlock(row.tokens, { ...counts('input', 'cacheCreate', 'cacheRead', 'output'), cacheHitRate: orNull(isRate), byPhase: isByPhase });
+      isBlock(row.tokens, { ...counts('input', 'cacheCreate', 'cacheRead', 'output'), cacheHitRate: orNull(isRate), byPhase: isByPhase }) &&
+      (!v2 || (orNull(isGuards)(row.guards) && isBlock(row.assertions, counts('removed', 'added')) && orNull(isInvariants)(row.invariants)));
     if (!blocks) return { ok: false };
 
     // tokensNull explains a missing tokens block, and only that: both together, or
@@ -318,13 +337,19 @@ function parsePhaseLog(value) {
   return entries;
 }
 
+/** A fresh object with only `keys` of an already validated `value`, in that order. */
+const copyKeys = (value, keys) => Object.fromEntries(keys.map((key) => [key, value[key]]));
+
 /**
- * What metrics.js takes from a state.json: `startedAt`, `phaseLog` and the four
+ * What metrics.js takes from a state.json: `startedAt`, `phaseLog` and the six
  * `health` facts, each independently null when absent or malformed. Never throws,
  * never mutates `state`, and copies (nothing returned aliases the input).
+ * `health.guards`/`health.invariants` (plan T4, FR-029) are all or nothing per field;
+ * a `health.assertions` is NOT read: that block is measured from git (T8), never taken
+ * from a file the repository carries.
  */
 function parseHealth(state) {
-  const none = { startedAt: null, phaseLog: null, health: { taskRetries: null, testsGreenFirstRun: null, review: null, hardenFindings: null } };
+  const none = { startedAt: null, phaseLog: null, health: { taskRetries: null, testsGreenFirstRun: null, review: null, hardenFindings: null, guards: null, invariants: null } };
   try {
     if (!isObject(state)) return none;
     const health = hasOwn(state, 'health') && isObject(state.health) ? state.health : null;
@@ -337,6 +362,8 @@ function parseHealth(state) {
         testsGreenFirstRun: isBool(own('testsGreenFirstRun')) ? own('testsGreenFirstRun') : null,
         review: parseReview(own('review')),
         hardenFindings: isCount(own('hardenFindings')) ? own('hardenFindings') : null,
+        guards: isGuards(own('guards')) ? copyKeys(own('guards'), ['checked', 'caught']) : null,
+        invariants: isInvariants(own('invariants')) ? copyKeys(own('invariants'), ['yours', 'proposed', 'tested']) : null,
       },
     };
   } catch {
@@ -475,7 +502,7 @@ function readHistory(projectDir, stateDir) {
  * `{ ok: false, code }` with code `invalid-row`, `unsafe-path` or `write-failed`;
  * never throws, never creates `stateDir` (no state folder means no run to measure).
  *
- * The row is re-validated here so that nothing that is not a closed-shape v1 row can
+ * The row is re-validated here so that nothing that is not a closed-shape v1 or v2 row can
  * reach the file, whoever the caller is, and it is serialised from the validated
  * object, then written by appendLine (no size cap on the file: the reader reads a
  * bounded tail of it).
@@ -864,7 +891,7 @@ const { readQuestionsFile } = require('./questions.js');
 
 const MAX_SMALL_FILE = 1024 * 1024;
 const MAX_OTHER_RUNS = 200;
-const NULLABLE_BLOCKS = ['tasks', 'tests', 'review', 'questions', 'code', 'tokens', 'agent'];
+const NULLABLE_BLOCKS = ['tasks', 'tests', 'review', 'questions', 'code', 'tokens', 'agent', 'guards', 'assertions', 'invariants'];
 const OFFSET_INSTANT = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3})?(?:Z|[+-][0-9]{2}:[0-9]{2})$/;
 
 const failure = (code) => ({ ok: false, code });
@@ -1048,7 +1075,7 @@ function collect(options) {
     const models = usable && Array.isArray(tokenResult.models) ? tokenResult.models.filter((m) => typeof m === 'string' && SHAPE.model.test(m)).slice(0, 8) : [];
 
     const row = {
-      v: 1,
+      v: 2,
       run: slug,
       created: state.created,
       closedAt,
@@ -1066,11 +1093,17 @@ function collect(options) {
       tokens: usable ? tokenResult.tokens : null,
       tokensNull: usable ? null : (isObject(tokenResult) && TOKENS_NULL.includes(tokenResult.reason) ? tokenResult.reason : 'unreadable-format'),
       agent: usable && isObject(tokenResult.agent) ? tokenResult.agent : null,
+      // FR-029: health's two closed-shape fields; the probe below re-checks whatever came
+      guards: isObject(health.guards) ? health.guards : null,
+      // measured from git by plan T8; never read from the state.json's health
+      assertions: null,
+      invariants: isObject(health.invariants) ? health.invariants : null,
     };
 
     // Each block on its own: a reader that returned something off-shape loses its own
     // block, not the row. The probe is the row with every block null except the one tested.
-    const probe = { ...row, tasks: null, tests: null, review: null, questions: null, code: null, agent: null, tokens: null, tokensNull: 'unreadable-format' };
+    const probe = { ...row, tokensNull: 'unreadable-format' };
+    for (const key of NULLABLE_BLOCKS) probe[key] = null;
     for (const key of NULLABLE_BLOCKS) {
       if (row[key] === null) continue;
       const candidate = key === 'tokens' ? { ...probe, tokens: row.tokens, tokensNull: null } : { ...probe, [key]: row[key] };
