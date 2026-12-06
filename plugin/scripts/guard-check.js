@@ -64,6 +64,8 @@ const USAGE = 'usage: guard-check.js --since <sha> [--project-dir <dir>]\n';
  *  shape a SHA read back from git may have to be printed. */
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const FLAGS = new Set(['--since', '--project-dir']);
+/** The largest .git/index scratchStatus copies (see there). */
+const MAX_INDEX_BYTES = 64 * 1024 * 1024;
 
 const fold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
 /** A closed code for a failed git call; `no-git` and `bad-input` cannot be told apart from a
@@ -142,7 +144,11 @@ function scratchStatus(projectDir, args) {
   const where = gitIn(projectDir, ['rev-parse', '--git-path', 'index']);
   if (where.reason) return where;
   const index = path.resolve(projectDir, where.out.replace(/\n$/, ''));
-  if (!fs.lstatSync(index).isFile()) return { out: null, reason: 'git-failed' };
+  const stat = fs.lstatSync(index);
+  if (!stat.isFile()) return { out: null, reason: 'git-failed' };
+  // No timeout bounds the copy, and an agent can grow .git/index (sparse) to fill the temp folder.
+  // An index this big lists far more than runGit's 1 MiB buffer holds for `ls-files`: too-large anyway.
+  if (stat.size > MAX_INDEX_BYTES) return { out: null, reason: 'too-large' };
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'task-flow-guard-'));
   try {
     const copy = path.join(scratch, 'index');

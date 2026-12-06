@@ -401,6 +401,16 @@ for (const [label, when] of [['second 0', 0], ['second 0.5', 0.5], ['2^32 s (wra
   check('a stray empty .git folder in the project -> not-a-repo, never clean', r.text === 'guard-check: not-a-repo\n', JSON.stringify(r));
 }
 
+{ // the copy of the index is bounded: a huge (here sparse-grown) .git/index is too-large before any
+  // copy, so it can neither fill the temp folder nor run past every git timeout
+  const p = project('index-huge');
+  fs.truncateSync(path.join(p.dir, '.git', 'index'), 64 * 1024 * 1024 + 1);
+  const before = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('task-flow-guard-')).length;
+  const r = run(p);
+  check('a .git/index over 64 MiB -> too-large, exit 1, no scratch folder made', r.text === 'guard-check: too-large\n'
+    && fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('task-flow-guard-')).length === before, JSON.stringify(r));
+}
+
 // --- by construction ----------------------------------------------------------------------------
 
 {
