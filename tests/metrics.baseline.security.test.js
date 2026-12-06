@@ -345,6 +345,19 @@ for (const [name, opt] of [
   check('no string of the inputs in the result', !JSON.stringify(baseline(base(), cur({ guards: { checked: '<script>', caught: 'IGNORE PREVIOUS' } }))).match(/script|IGNORE/));
 }
 
+// --- plan T5 (auditor): v1 rows (no guards/invariants blocks) next to v2 rows in the base --------
+{
+  const v2 = (r, caught) => Object.assign(r, { v: 2, guards: { checked: 4, caught }, assertions: { removed: 0, added: 1 }, invariants: { yours: 2, proposed: 0, tested: 2 } });
+  const mixed = hist(10).map((r, i) => (i % 2 ? v2(r, 1) : r)); // 5 v1 rows, 5 v2 rows of rate 0.25
+  const o = noThrow(() => baseline(mixed, v2(CUR(), 4)));
+  const m = o.threw ? null : metricOf(o.v, 'guardCatchRate');
+  check('T5 v1 + v2 base: no throw, closed shape', !o.threw && closedShape(o.v));
+  check('T5 v1 + v2 base: guardCatchRate median from v2 rows only, never NaN', m && (m.median === null || m.median === 0.25) && !Number.isNaN(m.median) && VERDICTS.includes(m.verdict), JSON.stringify(m));
+  check('T5 v1 + v2 base: no NaN/Infinity anywhere in the result', !/NaN|Infinity/.test(JSON.stringify(o.v, (k, v) => (typeof v === 'number' && !Number.isFinite(v) ? String(v) : v))));
+  const allV1 = noThrow(() => baseline(hist(8), v2(CUR(), 4)));
+  check('T5 only v1 history: guardCatchRate has no median and no deviation verdict', !allV1.threw && (metricOf(allV1.v, 'guardCatchRate') || {}).median == null && (metricOf(allV1.v, 'guardCatchRate') || {}).verdict !== 'deviation');
+}
+
 // --- purity: no I/O -----------------------------------------------------------------
 {
   const src = fs.readFileSync(path.resolve(__dirname, '../plugin/scripts/metrics.js'), 'utf8');
