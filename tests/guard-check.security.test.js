@@ -345,6 +345,21 @@ for (const where of ['elsewhere', 'parent']) {
   check(`core.worktree pointing ${where} at a clean copy -> not-a-repo, exit 1`, r.exit === 1 && r.text === 'guard-check: not-a-repo\n', JSON.stringify(r));
 }
 
+// git's racy rule needs a non-zero index time and catches entries not older than it, so the scratch
+// copy at 1 s makes every entry racy except one whose mtime is second 0 (as git stores it: 32-bit
+// seconds). Refresh the index with the file at second 0, then a same-size edit put back at second 0:
+// on Windows git reads no ctime that a write changes, so the stat matches and the copy alone says clean.
+for (const [label, when] of [['second 0', 0], ['second 0.5', 0.5], ['2^32 s (wraps to 0)', 2 ** 32]]) {
+  const p = project(`epoch-${label.replace(/\W/g, '')}`);
+  const file = path.join(p.dir, 'plugin/scripts/a.js');
+  fs.utimesSync(file, when, when);
+  git(p.dir, 'update-index', '-q', '--refresh');
+  fs.writeFileSync(file, 'module.exports = 0;\n'); // the same size as 'module.exports = 1;\n'
+  fs.utimesSync(file, when, when);
+  const r = run(p);
+  check(`a same-size edit with the index and the file at ${label} -> dirty, exit 1`, r.exit === 1 && /^guard-check: dirty [1-9]/.test(r.text), JSON.stringify(r));
+}
+
 { // a linked worktree (a .git file at its root) is its own work tree: still clean, and still dirty
   const p = project('linked-main');
   const linked = path.join(TEST_HOME, 'linked-wt');

@@ -240,7 +240,16 @@ function check(projectDir, since) {
   if (flags.reason) return [gitCode(flags.reason)];
   const tagged = pathsOf(flags.out);
   if (!tagged || !tagged.every((e) => e.length > 2 && e[1] === ' ')) return ['git-failed'];
-  dirty += tagged.filter((e) => /^[a-zS]$/.test(e[0])).length;
+  // The scratch copy cannot make every entry racy: git's rule needs a non-zero index time and
+  // catches only entries not older than it, so an entry whose mtime, as git stores it (32-bit
+  // seconds), is second 0 keeps its stat trusted - and on Windows git reads no ctime a write
+  // changes. Only a file at second 0 can match such an entry, so a tracked file at second 0
+  // counts (measured: an index refreshed at second 0 and a same-size edit put back there read
+  // `clean`). A legitimate one is rare and fails closed, like the hidden entries.
+  const atSecondZero = (name) => {
+    try { return (Math.floor(fs.lstatSync(path.join(top, name)).mtimeMs / 1000) >>> 0) === 0; } catch { return false; }
+  };
+  dirty += tagged.filter((e) => /^[a-zS]$/.test(e[0]) || atSecondZero(e.slice(2))).length;
 
   const ancestor = gitIn(projectDir, ['merge-base', '--is-ancestor', since, 'HEAD']);
   if (ancestor.reason) return [ancestor.reason === 'git-failed' ? 'not-ancestor' : gitCode(ancestor.reason)];
