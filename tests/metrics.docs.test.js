@@ -140,6 +140,8 @@ const branchStart = s8.indexOf('- **`branch`**');
 const branchBullet = branchStart < 0 ? '' : s8.slice(branchStart, s8.indexOf('\n- **', branchStart + 1));
 check('section 8: `branch` is needed to measure the code block and the assertions, against branches.from or origin/HEAD',
   branchBullet.includes('`code`') && /assertion/.test(branchBullet) && branchBullet.includes('`branches.from`') && branchBullet.includes('`origin/HEAD`'));
+check('section 8 (security): state.json branch is untrusted, a bad shape is bad-ref before git runs',
+  /untrusted/.test(branchBullet) && /`bad-ref`, refused before git runs/.test(branchBullet));
 check('section 8: assertions is not a health field, a health.assertions is ignored', /`health\.assertions`[^.]*ignored/.test(s8));
 check('section 8b: the closing row\'s assertions block is the same count', /`assertions`\s+block/.test(s8b));
 check('section 8b: with TASK_FLOW_METRICS=off, assertions prints metrics: disabled too', /`assertions`\s+then\s+print\s+one\s+`metrics: disabled/.test(s8b));

@@ -1815,6 +1815,9 @@ confident wrong page rather than an error.
   configuration has it, else the clone's local `origin/HEAD`
   (`refs/remotes/origin/HEAD`, read without the network). Without a `branch`, both
   are `null` and the command prints `metrics: no-branch assertions`.
+  The field is untrusted (a cloned repository writes its own `state.json`): a value
+  outside a plain ref's shape is `bad-ref`, refused before git runs, and nothing
+  of it is ever printed.
 - **`paperclipIssueId`** — the paperclip issue a paperclip run was handed to, written
   by `send-to-paperclip.js` (§0d). Not read by the renderer.
 
