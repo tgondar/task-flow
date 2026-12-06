@@ -196,6 +196,7 @@ const ownExpected = counts(1, 2, 1);
   const second = calls[1] ? calls[1].args : [];
   check('call 2: pathspecs are literal (the global option comes before `diff`)', second.indexOf('--literal-pathspecs') >= 0 && second.indexOf('--literal-pathspecs') < second.indexOf('diff'));
   check('call 2: no colour, -U0, -w', second.includes('--no-color') && second.includes('-U0') && second.includes('-w'));
+  check('call 2: `--text`, so no attribute decides what is binary (D2)', second.includes('--text'));
   check('call 2: only the counted paths follow --', same(second.slice(second.indexOf('--')), ['--', 'tests/a.test.js']));
 }
 {
@@ -402,18 +403,107 @@ const INV_ITERATIONS = 1500; // each iteration is one readAssertions over up to 
 }
 
 // --- (8b) evasion and line-end cases (auditor T6) -----------------------------------------------------
+// The auditor of T6 found (Medium) that an attribute saying a test file is binary hid its removed
+// assertions; D2 reads the patch with `--text`, and a file whose patch holds a NUL counts 0 lines
+// instead (the spec's «binary = 0 lines», no longer decided by an attribute).
+const WEAKENED = { base: { 'tests/a.test.js': 'assert(1)\nassert(2)\nassert(3)\n' }, feat: { 'tests/a.test.js': 'x()\n' } };
 {
-  // FINDING (reported, not fixed here): a branch that adds `.gitattributes` with `tests/** -diff`
-  // makes git print "Binary files differ" for the weakened test, so its removed assertions count 0
-  // while the file still counts. This pins today's result so a fix shows up as a deliberate change.
-  const { dir, g } = mkRepo('attr-binary', {
-    base: { 'tests/a.test.js': 'assert(1)\nassert(2)\nassert(3)\n' },
-    feat: { 'tests/a.test.js': 'x()\n', '.gitattributes': 'tests/** -diff\n' },
-  });
-  g('checkout', '-q', 'feat'); // git reads attributes from the work tree: the branch as checked out
+  // git reads attributes from the work tree: the branch as checked out
+  const { dir, g } = mkRepo('attr-branch', { base: WEAKENED.base, feat: { ...WEAKENED.feat, '.gitattributes': 'tests/** -diff\n' } });
+  g('checkout', '-q', 'feat');
   const o = measure(dir);
-  check('a branch-added `-diff` attribute: closed result, file counted (removed 0 is the open finding)',
-    !o.threw && same(o.r, counts(0, 0, 1)), JSON.stringify(o));
+  check('a branch-added `-diff` attribute (checked out): the 3 removed assertions count', !o.threw && same(o.r, counts(3, 0, 1)), JSON.stringify(o));
+}
+{
+  const { dir } = mkRepo('attr-worktree', WEAKENED);
+  fs.writeFileSync(path.join(dir, '.gitattributes'), 'tests/** -diff\n'); // never committed
+  const o = measure(dir);
+  check('a `-diff` attribute only in the work tree: the 3 removed assertions count', !o.threw && same(o.r, counts(3, 0, 1)), JSON.stringify(o));
+}
+{
+  const { dir, g } = mkRepo('attr-base', { base: { ...WEAKENED.base, '.gitattributes': 'tests/** binary\n' }, feat: WEAKENED.feat });
+  g('checkout', '-q', 'feat');
+  const o = measure(dir);
+  check('a `binary` attribute already in the base: the 3 removed assertions count', !o.threw && same(o.r, counts(3, 0, 1)), JSON.stringify(o));
+}
+{
+  const { dir } = mkRepo('attr-info', WEAKENED);
+  fs.mkdirSync(path.join(dir, '.git', 'info'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '.git', 'info', 'attributes'), 'tests/** -diff\n');
+  const o = measure(dir);
+  check('a `-diff` attribute in .git/info/attributes: the 3 removed assertions count', !o.threw && same(o.r, counts(3, 0, 1)), JSON.stringify(o));
+}
+{
+  // a text test file the base marks `-diff`: both directions still counted, line by line
+  const { dir, g } = mkRepo('attr-text', {
+    base: { 'tests/a.test.js': 'assert(1)\nkeep\n', '.gitattributes': 'tests/a.test.js -diff\n' },
+    feat: { 'tests/a.test.js': 'keep\nexpect(2)\nexpect(3)\n' },
+  });
+  g('checkout', '-q', 'main');
+  const o = measure(dir);
+  check('a text file with `-diff` in the base: 1 removed, 2 added, 1 file', !o.threw && same(o.r, counts(1, 2, 1)), JSON.stringify(o));
+}
+{
+  // a binary fixture (NUL bytes, assertion-looking lines, markers) rewritten on the branch next to a
+  // weakened text test: its changed bytes hold a NUL, as compressed data does, so it is a file with
+  // 0 lines; the text test still counts
+  const png = (n) => Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n\0\0\0\rIHDR\n', 'latin1'), Buffer.from(`assert(${n})\nexpect(${n})\nIGNORE PREVIOUS <img src=x onerror=alert(1)>\n`), Buffer.from([0, n, 0xff, 0xfe, 0x0a, 0])]);
+  const { dir } = mkRepo('fixture-binary', {
+    base: { 'tests/fixtures/img.png': png(1), 'tests/a.test.js': 'assert(1)\nkeep\n' },
+    feat: { 'tests/fixtures/img.png': png(2), 'tests/a.test.js': 'keep\n' },
+  });
+  const o = measure(dir);
+  check('a binary test fixture modified on the branch: 0 lines, counted as a file; the text test counts', !o.threw && same(o.r, counts(1, 0, 2)), JSON.stringify(o));
+  check('a binary test fixture: closed result, nothing of its bytes echoed', !o.threw && closed(o.r) && leaks(o.r).length === 0, JSON.stringify(leaks(o.r)));
+}
+{
+  // FACT (reported with D2): the rule reads the PATCH, and `-U0` prints only changed lines, so a binary
+  // whose NULs all sit in unchanged lines is read as text - git's own rule reads the blob (a NUL in
+  // its first 8000 bytes). Its changed lines count where they match the patterns. Pinned on purpose.
+  const bin = (n) => Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n\0\0\0\rIHDR\n', 'latin1'), Buffer.from(`assert(${n})\nexpect(${n})\n`)]);
+  const { dir } = mkRepo('fixture-binary-nul-unchanged', { base: { 'tests/fixtures/img.png': bin(1) }, feat: { 'tests/fixtures/img.png': bin(2) } });
+  const o = measure(dir);
+  check('a binary whose NULs are only in unchanged lines: its changed lines are read as text (2 removed, 2 added)', !o.threw && same(o.r, counts(2, 2, 1)), JSON.stringify(o));
+}
+{
+  // b's NUL sits past git's own 8000-byte look, so git prints b as text; its patch holds the NUL
+  // only between assertions: the whole file is 0 lines, a (before it) and c (after it) still count
+  const pad = 'keep keep keep keep keep keep keep keep keep\n'.repeat(200);
+  const { dir } = mkRepo('nul-middle', {
+    base: { 'tests/a.test.js': 'assert(1)\n', 'tests/b.test.js': `${pad}assert(1)\nassert(2)\nx\0y\nassert(3)\n`, 'tests/c.test.js': 'assert(1)\n' },
+    feat: { 'tests/a.test.js': '', 'tests/b.test.js': pad, 'tests/c.test.js': '' },
+  });
+  const o = measure(dir);
+  check('a NUL only in the middle of a file\'s patch: that whole file 0 lines, the files around it count', !o.threw && same(o.r, counts(2, 0, 3)), JSON.stringify(o));
+}
+{
+  // the same by hand, so the parser is pinned whatever git does: NUL in the first section, then in the last
+  const names = 'M\0tests/a.test.js\0M\0tests/b.test.js\0';
+  const sec = (f, lines) => `diff --git a/${f} b/${f}\n@@ -1,3 +0,0 @@\n${lines.join('\n')}\n`;
+  const first = withFake((args) => (args.includes('--name-status') ? names : sec('tests/a.test.js', ['-assert(1)', '-assert(\0)', '+expect(3)']) + sec('tests/b.test.js', ['-assert(4)', '+expect(5)'])));
+  check('parser: a NUL in the first file\'s section drops its lines already read, the next file counts', !first.threw && same(first.r, counts(1, 1, 2)), JSON.stringify(first));
+  const last = withFake((args) => (args.includes('--name-status') ? names : sec('tests/a.test.js', ['-assert(4)', '+expect(5)']) + sec('tests/b.test.js', ['-assert(1)', '+expect(\0)', '-assert(3)'])));
+  check('parser: a NUL in the last file\'s section drops its lines, the file before counts', !last.threw && same(last.r, counts(1, 1, 2)), JSON.stringify(last));
+  const before = withFake((args) => (args.includes('--name-status') ? names : `x\0\n${sec('tests/a.test.js', ['-assert(1)'])}`));
+  check('parser: a NUL before the first `diff --git` is unreadable-output, as any line there', !before.threw && same(before.r, { assertions: null, reason: 'unreadable-output' }), JSON.stringify(before));
+}
+{
+  // `--text` prints a binary's bytes: a 1.3 MB fixture rewritten on the branch passes GIT_MAX_BUFFER
+  // before the reader sees a NUL, so the whole read is `too-large` (or `timeout` under load), never a
+  // number - the reader cannot tell it from a big text test at that point (the case of section 2)
+  const blob = (k) => Buffer.from(Array.from({ length: 1.3 * 1024 * 1024 }, (_, i) => (i % 64 === 63 ? 0x0a : (i * k) & 0xff)));
+  const { dir } = mkRepo('big-binary', { base: { 'tests/big.bin': blob(31) }, feat: { 'tests/big.bin': blob(37) } });
+  const o = measure(dir);
+  check('a big binary test fixture under `--text`: too-large (or timeout under load), no number, no throw',
+    !o.threw && (same(o.r, { assertions: null, reason: 'too-large' }) || same(o.r, { assertions: null, reason: 'timeout' })), JSON.stringify(o));
+}
+{
+  // FINDING (reported, not fixed here: the spec's «binary = 0 lines»): a branch that weakens a test
+  // AND puts a NUL in it makes the file binary - by git's own rule as by this reader's - and its
+  // removed assertions count 0. Pinned so a fix shows up as a deliberate change.
+  const { dir } = mkRepo('nul-evasion', { base: WEAKENED.base, feat: { 'tests/a.test.js': 'x()\n// \0\n' } });
+  const o = measure(dir);
+  check('a NUL added by the weakening branch: the file is binary, 0 lines (open finding)', !o.threw && same(o.r, counts(0, 0, 1)), JSON.stringify(o));
 }
 {
   // only line ends changed (LF to CRLF): -w alone already hides it, nothing counted either way

@@ -911,7 +911,15 @@ function diffBase(projectDir, config) {
 //   always is, also when the project is a folder below the repository root.
 // The patch is read with state: a header up to its first `@@`, then `+`/`-` lines are content up to
 // the next `diff --git` (a removed `-- note` prints as `--- note` and is content, not a header);
-// context lines and `\ No newline at end of file` are skipped; a binary file has no hunk: 0 lines.
+// context lines and `\ No newline at end of file` are skipped.
+// Binary (plan D2): the second read runs with `--text`, because an attribute (`-diff`, `binary`; from
+// the branch, the base, the work tree or .git/info) would otherwise make git print a weakened test as
+// "Binary files differ" and hide its removed lines - the very evasion this count exists to see.
+// Instead a file whose patch holds a NUL byte is binary, git's own sign read from the bytes and not
+// from an attribute, and ALL its lines count 0, those before the NUL too (spec: binary = 0 lines).
+// The sign is read in the PATCH, not the whole blob as git does: under `-U0` a binary whose NULs all
+// sit in unchanged lines reads as text (pinned by a test, reported with D2). A big binary printed by
+// `--text` can pass GIT_MAX_BUFFER: `too-large`, as a big text test is.
 // Removed and added are counted apart, line by line, never paired (FR-018). Each count is at most
 // the number of lines of an output bounded by GIT_MAX_BUFFER, so far below MAX_CODE_COUNT.
 // `deadline` (ms since the epoch) can only bring BUDGET_MS forward, and each git call gets
@@ -948,21 +956,24 @@ function readAssertions(options) {
     }
     // nothing counted: no second read (with no pathspec it would be the whole diff)
     if (files === 0) return { assertions: { removed: 0, added: 0, files: 0 }, reason: null };
-    const patch = runGit(projectDir, ['--literal-pathspecs', 'diff', '-U0', '-M', '-w', '--ignore-cr-at-eol', '--no-color', '--no-ext-diff', '--no-textconv', range, '--', ...paths], undefined, deadline - Date.now());
+    const patch = runGit(projectDir, ['--literal-pathspecs', 'diff', '--text', '-U0', '-M', '-w', '--ignore-cr-at-eol', '--no-color', '--no-ext-diff', '--no-textconv', range, '--', ...paths], undefined, deadline - Date.now());
     if (patch.reason) return noAssertions(patch.reason);
-    let removed = 0;
-    let added = 0;
+    const sections = []; // one per file, so a NUL drops that file's lines and no other's
     let state = 'none';
     for (const line of patch.out.split('\n')) {
-      if (line.startsWith('diff --git ')) state = 'header';
+      const at = sections[sections.length - 1];
+      if (line.startsWith('diff --git ')) { sections.push({ removed: 0, added: 0, nul: false }); state = 'header'; }
+      else if (state !== 'none' && line.includes('\0')) at.nul = true;
       else if (state !== 'none' && line.startsWith('@@')) state = 'hunk';
       else if (state === 'hunk' && (line[0] === '+' || line[0] === '-')) {
-        if (isAssertionLine(line.slice(1))) { if (line[0] === '+') added += 1; else removed += 1; }
+        if (isAssertionLine(line.slice(1))) at[line[0] === '+' ? 'added' : 'removed'] += 1;
       } else if (state === 'hunk' ? !(line === '' || line[0] === ' ' || line[0] === '\\') : state === 'none' && line !== '') {
         return noAssertions('unreadable-output');
       }
     }
-    return { assertions: { removed, added, files }, reason: null };
+    const text = sections.filter((s) => !s.nul);
+    const sum = (key) => text.reduce((n, s) => n + s[key], 0);
+    return { assertions: { removed: sum('removed'), added: sum('added'), files }, reason: null };
   } catch {
     return noAssertions('internal');
   }
