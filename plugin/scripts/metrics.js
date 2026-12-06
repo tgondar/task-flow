@@ -796,9 +796,8 @@ function readCode(options) {
     if (!isSafeRef(branch) || !isSafeRef(base)) return noCode('bad-ref');
     const git = runGit(projectDir, ['diff', '--numstat', '-z', '-M', '--no-ext-diff', '--no-textconv', `${base}...${branch}`, '--']);
     if (git.reason) return noCode(git.reason);
-    const out = git.out;
     // -z records: "<added>\t<removed>\t<path>\0"; a rename is "<a>\t<r>\t\0<old>\0<new>\0".
-    const tokens = out.split('\0');
+    const tokens = git.out.split('\0');
     if (tokens[tokens.length - 1] === '') tokens.pop();
     const total = { added: 0, removed: 0, files: 0, testAdded: 0, codeAdded: 0 };
     for (let i = 0; i < tokens.length; i += 1) {
@@ -967,8 +966,8 @@ function readAssertions(options) {
       else if (state !== 'none' && line.startsWith('@@')) state = 'hunk';
       else if (state === 'hunk' && (line[0] === '+' || line[0] === '-')) {
         if (isAssertionLine(line.slice(1))) at[line[0] === '+' ? 'added' : 'removed'] += 1;
-      } else if (state === 'hunk' ? !(line === '' || line[0] === ' ' || line[0] === '\\') : state === 'none' && line !== '') {
-        return noAssertions('unreadable-output');
+      } else if ((state === 'none' && line !== '') || (state === 'hunk' && !(line === '' || line[0] === ' ' || line[0] === '\\'))) {
+        return noAssertions('unreadable-output'); // a header line is anything up to its first `@@`
       }
     }
     const text = sections.filter((s) => !s.nul);

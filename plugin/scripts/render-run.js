@@ -731,11 +731,12 @@ function healthSection(health, t) {
     }
     // measured but never judged (spec R7): value only
     const count = (value) => (whole(value) === null ? '—' : String(value));
-    const block = (value) => (value && typeof value === 'object' ? value : {});
-    const code = block(row.code);
-    const guards = block(row.guards);
-    const assertions = block(row.assertions);
-    const invariants = block(row.invariants);
+    // no object check: count() prints only a whole number, so any property of a primitive
+    // block reads as '—', exactly as a missing block does
+    const code = row.code || {};
+    const guards = row.guards || {};
+    const assertions = row.assertions || {};
+    const invariants = row.invariants || {};
     const green = row.tests && typeof row.tests === 'object' ? row.tests.greenFirstRun : null;
     const only = [
       [h.valueOnly.greenFirstRun, green === true ? h.yes : green === false ? h.no : '—'],

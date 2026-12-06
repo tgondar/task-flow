@@ -195,14 +195,15 @@ function check(projectDir, since) {
 
   const where = gitIn(projectDir, ['rev-parse', '--show-prefix']);
   if (where.reason) return [where.reason === 'git-failed' ? 'not-a-repo' : gitCode(where.reason)];
-  const excused = excusedPrefixes(projectDir, where.out.replace(/\n$/, ''), [loaded.config.docsDir, loaded.config.stateDir]);
+  const prefix = where.out.replace(/\n$/, '');
+  const excused = excusedPrefixes(projectDir, prefix, [loaded.config.docsDir, loaded.config.stateDir]);
 
   const status = scratchStatus(projectDir, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=no', '--no-renames', '--ignore-submodules=none']);
   if (status.reason) return [gitCode(status.reason)];
   const entries = pathsOf(status.out);
   // "XY <path>": two status letters and a space; anything else is not git's porcelain
   if (!entries || !entries.every((e) => e.length > 3 && e[2] === ' ')) return ['git-failed'];
-  const configPath = fold(`${where.out.replace(/\n$/, '')}.claude/task-flow.json`);
+  const configPath = fold(`${prefix}.claude/task-flow.json`);
   const isExcused = (file) => RUN_FILE.test(file) && fold(file) !== configPath && excused.some((x) => fold(file).startsWith(x));
   let dirty = entries.filter((e) => !isExcused(e.slice(3))).length;
 
