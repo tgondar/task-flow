@@ -62,6 +62,7 @@ node tests/metrics.time.security.test.js
 node tests/check-version.test.js
 node tests/send-to-paperclip.test.js
 node tests/guard-check.test.js
+node tests/guard-check.security.test.js
 node tests/shim.test.js
 node tests/skill-rules.docs.test.js
 node tests/subagent-stop.e2e.security.test.js

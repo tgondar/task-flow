@@ -102,6 +102,19 @@ function excusedPrefixes(projectDir, prefix, dirs) {
   return excused;
 }
 
+/** Only the kinds of file the run itself writes under the docsDir and stateDir (pages, logs,
+ *  state, questions, metrics) are excused there. The excuse list comes from the working tree's
+ *  own .claude/task-flow.json - the tree being audited - and that file may be untracked, so an
+ *  edit to it never shows as dirty: a config rewritten to `"docsDir": "plugin"` would otherwise
+ *  excuse a planted edit to plugin/*.js. What a hostile configuration can still excuse: tracked
+ *  .md/.json/.jsonl files below the folder it names (e.g. a plugin.json). A tracked
+ *  .claude/task-flow.json is never excused, wherever the stateDir points. */
+const RUN_FILE = /\.(md|json|jsonl)$/i;
+
+/** Every git call of this check: replace refs (`git replace`) could make diff and log read
+ *  another commit than the one HEAD names, so they are off. */
+const gitIn = (projectDir, args) => runGit(projectDir, ['--no-replace-objects', ...args]);
+
 /** NUL-separated paths of `--name-only -z`, or null when a record is not one. */
 function pathsOf(out) {
   const paths = out.split('\0');
@@ -142,26 +155,39 @@ function check(projectDir, since) {
   const loaded = loadConfig(projectDir);
   if (!loaded.ok) return ['bad-config'];
 
-  const where = runGit(projectDir, ['rev-parse', '--show-prefix']);
+  const where = gitIn(projectDir, ['rev-parse', '--show-prefix']);
   if (where.reason) return [where.reason === 'git-failed' ? 'not-a-repo' : gitCode(where.reason)];
   const excused = excusedPrefixes(projectDir, where.out.replace(/\n$/, ''), [loaded.config.docsDir, loaded.config.stateDir]);
 
-  const status = runGit(projectDir, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=no', '--no-renames', '--ignore-submodules=none']);
+  const status = gitIn(projectDir, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=no', '--no-renames', '--ignore-submodules=none']);
   if (status.reason) return [gitCode(status.reason)];
   const entries = pathsOf(status.out);
   // "XY <path>": two status letters and a space; anything else is not git's porcelain
   if (!entries || !entries.every((e) => e.length > 3 && e[2] === ' ')) return ['git-failed'];
-  const dirty = entries.filter((e) => !excused.some((x) => fold(e.slice(3)).startsWith(x))).length;
+  const configPath = fold(`${where.out.replace(/\n$/, '')}.claude/task-flow.json`);
+  const isExcused = (file) => RUN_FILE.test(file) && fold(file) !== configPath && excused.some((x) => fold(file).startsWith(x));
+  let dirty = entries.filter((e) => !isExcused(e.slice(3))).length;
 
-  const ancestor = runGit(projectDir, ['merge-base', '--is-ancestor', since, 'HEAD']);
+  // An index entry marked assume-unchanged (lower-case tag) or skip-worktree (`S`) hides a
+  // modified tracked file from status. Fail closed on any: a sparse checkout therefore always
+  // fails this check. ponytail: clean/smudge filters (filter.<driver>.clean) can also make a
+  // changed file read as unchanged, and are NOT neutralised - failing on any filter would fail
+  // every git-lfs repository; upgrade path: compare blobs with --no-filters when that matters.
+  const flags = gitIn(projectDir, ['ls-files', '-v', '-z']);
+  if (flags.reason) return [gitCode(flags.reason)];
+  const tagged = pathsOf(flags.out);
+  if (!tagged || !tagged.every((e) => e.length > 2 && e[1] === ' ')) return ['git-failed'];
+  dirty += tagged.filter((e) => /^[a-zS]$/.test(e[0])).length;
+
+  const ancestor = gitIn(projectDir, ['merge-base', '--is-ancestor', since, 'HEAD']);
   if (ancestor.reason) return [ancestor.reason === 'git-failed' ? 'not-ancestor' : gitCode(ancestor.reason)];
 
-  const diff = runGit(projectDir, ['diff', '--no-renames', '--name-only', '-z', '--no-relative', '--ignore-submodules=none', since, 'HEAD', '--']);
+  const diff = gitIn(projectDir, ['diff', '--no-renames', '--name-only', '-z', '--no-relative', '--ignore-submodules=none', since, 'HEAD', '--']);
   if (diff.reason) return [gitCode(diff.reason)];
   const changed = pathsOf(diff.out);
   if (!changed) return ['git-failed'];
 
-  const log = runGit(projectDir, ['log', '--no-merges', '--no-renames', '--name-only', '-z', '--no-relative', '--ignore-submodules=none',
+  const log = gitIn(projectDir, ['log', '--root', '--no-merges', '--no-renames', '--name-only', '-z', '--no-relative', '--ignore-submodules=none',
     '--no-show-signature', '--no-color', '--format=%x00%H', `${since}..HEAD`, '--']);
   if (log.reason) return [gitCode(log.reason)];
   const commits = nonTestCommits(log.out);
