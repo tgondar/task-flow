@@ -308,7 +308,8 @@ rd('readers inherited from a prototype', Object.create({ readTokens: () => ({ to
   setup(baseState({ branch: 5 }), QUESTIONS()); ok('branch not a string -> code null', {}, (r) => r.ok && r.row.code === null);
   for (const raw of [null, 'x', [], { branches: null }, { branches: { from: { a: 1 } } }, { branches: 'main' }]) { setup(baseState(), QUESTIONS()); ok('config.raw ' + JSON.stringify(raw) + ': no throw', { config: { ...CONFIG, raw } }, (r) => r.ok); }
   const thrower = { get raw() { throw new Error(EVIL); }, stateDir: STATE, docsDir: DOCS };
-  setup(baseState(), QUESTIONS()); const x = call({ config: thrower }); check('config with a throwing getter -> closed failure', !x.threw && sane(x.r) === '' && x.r.ok === false);
+  // config.raw is read only by diffBase (plan 11 T1), which never throws: a throwing getter costs the code block, as any failing source does
+  setup(baseState(), QUESTIONS()); const x = call({ config: thrower }); check('config with a throwing raw getter -> code null, nothing leaked, no throw', !x.threw && sane(x.r) === '' && x.r.ok === true && x.r.row.code === null);
   const p = new Proxy({}, { get() { throw new Error(EVIL); }, ownKeys() { throw new Error(EVIL); }, getPrototypeOf() { throw new Error(EVIL); } });
   for (const [n, o] of [['options Proxy', p], ['config Proxy', { projectDir: PROJECT, config: p, slug: SLUG }], ['slug getter', { projectDir: PROJECT, config: CONFIG, get slug() { throw new Error(EVIL); } }]]) {
     let t = null, r; try { r = collect(o); } catch (e) { t = e; } check(n + ' throwing: closed failure, never throws', !t && sane(r) === '' && r.ok === false, String(t));

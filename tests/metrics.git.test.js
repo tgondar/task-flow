@@ -26,7 +26,7 @@ const cp = require('child_process');
 const realExec = cp.execFileSync;
 let spawned = 0;
 cp.execFileSync = (...a) => { spawned += 1; return realExec(...a); };
-const { readCode } = require('../plugin/scripts/metrics.js');
+const { readCode, diffBase, isTestPath } = require('../plugin/scripts/metrics.js');
 cp.execFileSync = realExec; // the test's own git helper stays unspied; metrics keeps the spy
 
 let passed = 0;
@@ -105,6 +105,40 @@ process.stderr.write = (c) => { errs.push(String(c)); return true; };
 readCode({ projectDir: REPO, branch: 'nope', base: 'main' });
 process.stderr.write = origWrite;
 check('no stderr from a failing git', errs.length === 0);
+
+// --- isTestPath: the one classification of a test file (plan 11 T1, spec FR-016) -----------------
+// Today's patterns stay; a folder segment ending in `Tests` (.NET) and the Python/Go test names join.
+const TEST_PATHS = [
+  'tests/a.test.js', 'test/x.js', 'lib/__tests__/c.js', 'lib/b.spec.ts', 'src/a.test.js',
+  'Solarc.Automation.Tests/A.cs', 'poc/host-probe/HostProbe.Tests/B.cs', 'Foo.UnitTests/C.cs', 'src/Foo.IntegrationTests/D.cs', 'Tests/E.cs',
+  'src/test_x.py', 'test_y.py', 'x_test.py', 'pkg/x_test.go',
+];
+const CODE_PATHS = [
+  'src/a.js', 'src/Testsuite/a.js', 'src/contest_x.py', 'src/attest.go', 'src/latest.py',
+  'src/FooTests.cs', 'src/contests/a.js', 'src/testing/a.js', 'src/x_test.js', 'src/test_x.go', 'src/a.test',
+];
+check('isTestPath: every test path is a test', TEST_PATHS.every(isTestPath), TEST_PATHS.filter((f) => !isTestPath(f)).join(', '));
+check('isTestPath: no code path is a test', !CODE_PATHS.some(isTestPath), CODE_PATHS.filter(isTestPath).join(', '));
+
+// --- diffBase: one place resolves the base of every diff (plan 11 T1, spec FR-014) ----------------
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const NO_BASE = { base: null, reason: 'no-base' };
+const AT_ORIGIN = { base: 'origin/HEAD', reason: null };
+spawned = 0;
+check('diffBase: branches.from "main" is the base, git not asked', same(diffBase(REPO, { raw: { branches: { from: 'main' } } }), { base: 'main', reason: null }) && spawned === 0);
+check('diffBase: no branches.from and no origin/HEAD -> null, no-base', same(diffBase(REPO, { raw: {} }), NO_BASE), JSON.stringify(diffBase(REPO, { raw: {} })));
+git('update-ref', 'refs/remotes/origin/main', 'main');
+git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+check('diffBase: no branches.from, local origin/HEAD -> origin/HEAD', same(diffBase(REPO, { raw: {} }), AT_ORIGIN), JSON.stringify(diffBase(REPO, { raw: {} })));
+check('diffBase: branches without its own `from` counts as absent', same(diffBase(REPO, { raw: { branches: {} } }), AT_ORIGIN) && same(diffBase(REPO, { raw: { branches: 'main' } }), AT_ORIGIN));
+check('diffBase: no config object at all -> origin/HEAD', same(diffBase(REPO, undefined), AT_ORIGIN));
+const viaOrigin = readCode({ projectDir: REPO, branch: 'feat/x', base: diffBase(REPO, { raw: {} }).base });
+check('readCode against origin/HEAD measures the same diff as against main', same(viaOrigin, ok), JSON.stringify(viaOrigin));
+spawned = 0;
+const badFrom = ['-x', '--output=x', 'a..b', 'a b', { a: 1 }, null, 5, ''];
+check('diffBase: branches.from present and off-shape -> bad-ref, never origin/HEAD', badFrom.every((from) => same(diffBase(REPO, { raw: { branches: { from } } }), { base: null, reason: 'bad-ref' })));
+check('diffBase: an off-shape branches.from never runs git', spawned === 0);
+check('diffBase: a junk project dir -> null with a closed reason, no throw', [undefined, '', 'a\0b', 5].every((d) => { try { const r = diffBase(d, { raw: {} }); return r.base === null && typeof r.reason === 'string' && Object.keys(r).length === 2; } catch { return false; } }));
 
 fs.rmSync(TEST_HOME, { recursive: true, force: true });
 const total = passed + failures.length;

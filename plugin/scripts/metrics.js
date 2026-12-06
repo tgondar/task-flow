@@ -703,6 +703,13 @@ function appendLine(projectDir, stateDir, file, body, maxFileBytes) {
 // Only numbers leave this function. Paths are read to classify a file as test or code
 // and dropped. Every failure ends as `{ code: null, reason }` with a closed reason;
 // nothing here throws and nothing here can fail a run.
+//
+// Defences (2) to (5) live in `runGit`, the one way this file asks git anything, so the
+// readers that came later (the base of the diff here, the guard check and the assertion
+// reader of task #11) get the same ones by construction instead of by copy. `diffBase`
+// is the one answer to "against what is this branch measured", and `isTestPath` the one
+// answer to "is this a test file": the `code` block and everything after it share both
+// (spec 261206 FR-014, FR-016), so two readers can never disagree about either.
 
 const { execFileSync } = require('child_process');
 
@@ -714,11 +721,15 @@ function isSafeRef(value) {
   return typeof value === 'string' && SAFE_REF.test(value) && !value.includes('..') && !value.includes('//') && !value.endsWith('/') && !value.endsWith('.lock');
 }
 
-/** Fixed patterns from the spec: a `test`/`tests`/`__tests__` folder, or *.test.* / *.spec.* */
+/** Fixed patterns: a `test`/`tests`/`__tests__` folder or one whose name ends in `Tests`
+ *  (.NET's `Foo.Tests`, `Foo.UnitTests`: measured in two configured projects, outside any
+ *  `tests/`); a `*.test.*` / `*.spec.*` file, or the Python and Go conventions `test_*.py`,
+ *  `*_test.py`, `*_test.go`. Case-sensitive and anchored, so `Testsuite/`, `contests/`,
+ *  `contest_x.py` and `latest.py` stay code. */
 function isTestPath(file) {
   const parts = file.split('/');
   const name = parts[parts.length - 1];
-  return parts.slice(0, -1).some((p) => p === 'test' || p === 'tests' || p === '__tests__') || /\.(test|spec)\.[^./]+$/.test(name);
+  return parts.slice(0, -1).some((p) => /^(test|tests|__tests__)$|Tests$/.test(p)) || /\.(test|spec)\.[^./]+$|^test_.*\.py$|_test\.(py|go)$/.test(name);
 }
 
 /** Inherited GIT_* variables (GIT_DIR, GIT_WORK_TREE, GIT_CONFIG_*, GIT_OBJECT_DIRECTORY, ...) could point git at another repo or inject config: none reach the child. */
@@ -733,24 +744,10 @@ const noCode = (reason) => ({ code: null, reason });
 function readCode(options) {
   try {
     const { projectDir, branch, base } = options && typeof options === 'object' ? options : {};
-    if (typeof projectDir !== 'string' || projectDir === '' || projectDir.includes('\0')) return noCode('bad-input');
     if (!isSafeRef(branch) || !isSafeRef(base)) return noCode('bad-ref');
-    let out;
-    try {
-      out = execFileSync(
-        'git',
-        ['--no-pager', '-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'core.pager=cat',
-          'diff', '--numstat', '-z', '-M', '--no-ext-diff', '--no-textconv', `${base}...${branch}`, '--'],
-        {
-          cwd: projectDir, shell: false, timeout: CONSTANTS.GIT_TIMEOUT_MS, maxBuffer: CONSTANTS.GIT_MAX_BUFFER,
-          stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, encoding: 'utf8',
-          env: { ...cleanEnv(), GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_EXTERNAL_DIFF: '', GIT_PAGER: 'cat' },
-        },
-      );
-    } catch (error) {
-      const c = error && error.code;
-      return noCode(c === 'ETIMEDOUT' ? 'timeout' : c === 'ENOBUFS' ? 'too-large' : c === 'ENOENT' ? 'no-git' : 'git-failed');
-    }
+    const git = runGit(projectDir, ['diff', '--numstat', '-z', '-M', '--no-ext-diff', '--no-textconv', `${base}...${branch}`, '--']);
+    if (git.reason) return noCode(git.reason);
+    const out = git.out;
     // -z records: "<added>\t<removed>\t<path>\0"; a rename is "<a>\t<r>\t\0<old>\0<new>\0".
     const tokens = out.split('\0');
     if (tokens[tokens.length - 1] === '') tokens.pop();
@@ -776,6 +773,56 @@ function readCode(options) {
     return { code: total, reason: null };
   } catch {
     return noCode('internal');
+  }
+}
+
+/** One read-only git call in `projectDir`: `{ out, reason: null }` with stdout as text, or
+ *  `{ out: null, reason }` with a closed reason. The caller has already shape-checked every
+ *  untrusted argument. No shell; config that could run a program (fsmonitor, an external
+ *  diff, a pager) is off on the command line and every inherited GIT_* variable is dropped;
+ *  stdin and stderr are ignored (git's messages can quote paths); bounded by a timeout and
+ *  maxBuffer. The error itself is never kept, only what kind it was. An empty or NUL dir is
+ *  refused before git runs: an empty cwd would silently mean the current folder. */
+function runGit(projectDir, args) {
+  if (typeof projectDir !== 'string' || projectDir === '' || projectDir.includes('\0')) return { out: null, reason: 'bad-input' };
+  try {
+    const out = execFileSync(
+      'git',
+      ['--no-pager', '-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'core.pager=cat', ...args],
+      {
+        cwd: projectDir, shell: false, timeout: CONSTANTS.GIT_TIMEOUT_MS, maxBuffer: CONSTANTS.GIT_MAX_BUFFER,
+        stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, encoding: 'utf8',
+        env: { ...cleanEnv(), GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_EXTERNAL_DIFF: '', GIT_PAGER: 'cat' },
+      },
+    );
+    return { out, reason: null };
+  } catch (error) {
+    const c = error && error.code;
+    return { out: null, reason: c === 'ETIMEDOUT' ? 'timeout' : c === 'ENOBUFS' ? 'too-large' : c === 'ENOENT' ? 'no-git' : 'git-failed' };
+  }
+}
+
+/** The base every diff of a run is measured against: `{ base, reason: null }` or
+ *  `{ base: null, reason }`. `branches.from`, when the configuration has that key of its own
+ *  (prototype keys do not count), is the base if it passes isSafeRef, and `bad-ref` if not:
+ *  the configuration named a base, and numbers against another one would answer a question
+ *  nobody asked, so there is no fallback then. Without the key, the clone's local
+ *  `origin/HEAD` (`git clone` creates it; read without the network) when it names a commit;
+ *  without that, `no-base` - never a guessed `main`. What git printed is never returned:
+ *  only the constant or the already-checked configuration value. */
+function diffBase(projectDir, config) {
+  try {
+    const raw = isObject(config) && isObject(config.raw) ? config.raw : {};
+    if (hasOwn(raw, 'branches') && isObject(raw.branches) && hasOwn(raw.branches, 'from')) {
+      const from = raw.branches.from;
+      return isSafeRef(from) ? { base: from, reason: null } : { base: null, reason: 'bad-ref' };
+    }
+    const git = runGit(projectDir, ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/HEAD^{commit}']);
+    if (git.reason === null) return { base: 'origin/HEAD', reason: null };
+    // a missing ref is git's ordinary non-zero exit: no base; a git that timed out or is absent says so
+    return { base: null, reason: git.reason === 'git-failed' ? 'no-base' : git.reason };
+  } catch {
+    return { base: null, reason: 'internal' };
   }
 }
 
@@ -972,7 +1019,9 @@ function collect(options) {
     const review = isObject(health.review) ? { critical: health.review.critical, required: health.review.required, optional: health.review.optional, nit: health.review.nit } : null;
     const questions = attempt(() => questionsBlock(path.join(stateDir, slug, 'questions.json'), stateDir, slug, readers.readQuestions));
 
-    const base = isObject(config.raw) && isObject(config.raw.branches) ? config.raw.branches.from : null;
+    // the base comes from diffBase, the one place every diff of a run gets it (FR-014)
+    const resolved = attempt(() => diffBase(projectDir, config));
+    const base = isObject(resolved) ? resolved.base : null;
     const codeResult = plain(() => readers.readCode({ projectDir, branch: state.branch, base }));
     const code = isObject(codeResult) && isObject(codeResult.code) ? codeResult.code : null;
 
@@ -1536,6 +1585,11 @@ module.exports = {
   baseline,
   readTokens,
   readCode,
+  isTestPath,
+  isSafeRef,
+  cleanEnv,
+  runGit,
+  diffBase,
   collect,
   closeRun,
 };

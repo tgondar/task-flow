@@ -203,7 +203,14 @@ writeRun(baseState(), QUESTIONS()); // renderAll may have archived nothing in st
   const noBase = { ...CONFIG, raw: { ...CONFIG.raw, branches: undefined } };
   writeRun(baseState(), null);
   const r4 = run({ config: noBase });
-  check('no branches.from configured: code null, never a guessed base', r4.ok && r4.row.code === null);
+  check('no branches.from nor origin/HEAD: code null, never a guessed base', r4.ok && r4.row.code === null);
+  // the same run once the clone has its local origin/HEAD (plan 11 T1, spec FR-014): measured against it
+  git('update-ref', 'refs/remotes/origin/main', 'main');
+  git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  const r4b = run({ config: noBase });
+  check('no branches.from, local origin/HEAD: code measured against it', r4b.ok && JSON.stringify(r4b.row.code) === JSON.stringify(EXPECTED.code), JSON.stringify(r4b.ok && r4b.row.code));
+  git('symbolic-ref', '--delete', 'refs/remotes/origin/HEAD');
+  git('update-ref', '-d', 'refs/remotes/origin/main');
   writeRun(baseState({ health: { testsGreenFirstRun: false } }), null);
   const r5 = run();
   check('health present without taskRetries: zero retries, all done tasks first time', r5.ok && r5.row.tasks.retries === 0 && r5.row.tasks.firstTime === 3 && r5.row.tests.greenFirstRun === false && r5.row.review === null);
