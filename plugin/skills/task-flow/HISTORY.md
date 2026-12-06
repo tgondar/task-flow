@@ -967,6 +967,16 @@ three parts for one run: a planted bug per task (A), a detector for tests that s
   file, once per task, deliberately. And `ls-files -v` covers the whole index (`:/`),
   because status, diff and log already see the whole repository while a project folder
   in a subfolder saw only its own hidden entries.
+- **The project's own work tree, and second 0 (the run's harden pass).** Two more ways
+  to read `clean` with a planted edit, both measured: a `core.worktree` in the
+  repository's config pointing at a clean copy (elsewhere, or in the folder above), and
+  an index refreshed with the file's mtime at second 0 — git's racy rule needs a
+  non-zero index time, so the scratch copy cannot reach that entry, and on Windows no
+  ctime betrays the edit. So the work tree git reports must be the folder git
+  discovers from the project folder (a disagreement is `not-a-repo`; `-c core.worktree`
+  does not override the repository's own, measured), and a tracked file at second 0
+  counts as changed. The copy of the index is capped at 64 MiB (`too-large`): no
+  timeout bounds a copy.
 - **Exit 2 and a missing `HEAD` are named too.** Only `clean` lets a task go on, so the
   usage error (exit 2) already stopped it; §4a now says so instead of leaving it to be
   inferred. With no `HEAD` in the log there is nothing to check against, so the task
