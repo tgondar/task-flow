@@ -370,6 +370,37 @@ for (const [label, when] of [['second 0', 0], ['second 0.5', 0.5], ['2^32 s (wra
   check('a linked worktree with a planted edit: dirty 1', run(q).text === 'guard-check: dirty 1\n');
 }
 
+// The `.git` walk and git's own discovery may disagree (a stray `.git`, a gitfile); any disagreement
+// must fail closed, and an agreement must still be the project's own files.
+{ // a .git file pointing at the gitdir of a clean clone: git compares that index with the PROJECT's files
+  const p = project('gitfile');
+  const other = path.join(TEST_HOME, 'gitfile-clone');
+  git(TEST_HOME, 'clone', '-q', p.dir, other);
+  fs.rmSync(path.join(p.dir, '.git'), { recursive: true, force: true });
+  fs.writeFileSync(path.join(p.dir, '.git'), `gitdir: ${path.join(other, '.git').split(path.sep).join('/')}\n`);
+  plant(p);
+  check('a .git file pointing at a clean clone\'s gitdir: dirty 1', run(p).text === 'guard-check: dirty 1\n');
+  git(other, 'config', 'core.worktree', other.split(path.sep).join('/'));
+  { const r = run(p); check('...and that clone\'s core.worktree set to the clean clone -> not-a-repo', r.text === 'guard-check: not-a-repo\n', JSON.stringify(r)); }
+}
+
+{ // a stray empty .git folder in a project that is a subfolder: git skips it for the repository
+  // above; the walk stops at it, so they disagree and the check refuses rather than guesses
+  const root = path.join(TEST_HOME, 'stray-git');
+  fs.mkdirSync(root);
+  git(root, 'init', '-q', '-b', 'main');
+  for (const [k, v] of [['user.name', 'T'], ['user.email', 't@example.invalid'], ['commit.gpgsign', 'false'], ['core.autocrlf', 'false']]) git(root, 'config', k, v);
+  const app = path.join(root, 'app');
+  write(app, '.claude/task-flow.json', JSON.stringify({ docsDir: 'docs', language: 'EN', tasksFile: 'tasks.md' }));
+  write(app, 'docs/tasks.md', '# tasks\n');
+  write(app, 'plugin/scripts/a.js', 'module.exports = 1;\n');
+  const since = commitAll(root, 'base');
+  plant({ dir: app });
+  fs.mkdirSync(path.join(app, '.git'));
+  const r = run({ dir: app, since });
+  check('a stray empty .git folder in the project -> not-a-repo, never clean', r.text === 'guard-check: not-a-repo\n', JSON.stringify(r));
+}
+
 // --- by construction ----------------------------------------------------------------------------
 
 {
