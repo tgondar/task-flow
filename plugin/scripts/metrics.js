@@ -120,6 +120,15 @@ const DEVIATION = Object.freeze([
   { id: 'explainedPerRun', per: null, worse: 'higher', rel: 0.5, floor: 1 },
   { id: 'maxRound', per: null, worse: 'higher', rel: 0.5, floor: 1 },
   { id: 'testCodeRatio', per: null, worse: 'lower', rel: 0.25, floor: 0.10 },
+  // Run verificacao-formal-invariantes (plan T5, FR-031, Q4): three more initial,
+  // unmeasured guesses - no run had these numbers when they were written (the reasons
+  // are in that plan's log). guardCatchRate varies by nature: testCodeRatio's margins.
+  // invariantsTestedRate should sit near 100% and one invariant left untested must show:
+  // cacheHitRate's tight margins. assertionsRemovedPerTask has a median near 0: floor 1
+  // keeps one in-place edit of an assertion from deviating.
+  { id: 'guardCatchRate', per: null, worse: 'lower', rel: 0.25, floor: 0.10 },
+  { id: 'assertionsRemovedPerTask', per: 'task', worse: 'higher', rel: 0.5, floor: 1 },
+  { id: 'invariantsTestedRate', per: null, worse: 'lower', rel: 0.10, floor: 0.05 },
 ].map((metric) => Object.freeze(metric)));
 
 /** Boundary values are computed in floating point (0.94 - 0.094 is not exactly
@@ -1504,11 +1513,16 @@ function metricValue(row, id) {
   const done = count(tasks, 'done');
   const perTask = (total) => (total === null || !done ? null : total / done);
   const sum = (...parts) => (parts.some((part) => part === null) ? null : parts.reduce((a, b) => a + b, 0));
+  // a rate in [0, 1] or null: no 0/0 and no x/0, and a part above its whole (a row that skipped
+  // validation: FR-029 says caught <= checked, tested <= yours + proposed) is not a rate either
+  const rate = (part, whole) => (whole && part !== null && part <= whole ? part / whole : null);
   const tokens = block('tokens');
   const agent = block('agent');
   const review = block('review');
   const questions = block('questions');
   const code = block('code');
+  const guards = block('guards');
+  const invariants = block('invariants');
   switch (id) {
     case 'freshTokensPerTask': return perTask(sum(count(tokens, 'input'), count(tokens, 'cacheCreate'), count(tokens, 'output')));
     case 'toolCallsPerTask': return perTask(count(agent, 'toolCalls'));
@@ -1525,6 +1539,9 @@ function metricValue(row, id) {
       const testAdded = count(code, 'testAdded');
       return codeAdded && testAdded !== null ? testAdded / codeAdded : null;
     }
+    case 'guardCatchRate': return rate(count(guards, 'caught'), count(guards, 'checked'));
+    case 'assertionsRemovedPerTask': return perTask(count(block('assertions'), 'removed'));
+    case 'invariantsTestedRate': return rate(count(invariants, 'tested'), sum(count(invariants, 'yours'), count(invariants, 'proposed')));
     default: return null;
   }
 }

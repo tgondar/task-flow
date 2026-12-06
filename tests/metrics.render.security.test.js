@@ -111,6 +111,43 @@ for (const lang of ['en', 'pt-PT', 'fr', 'zz', undefined]) {
     check(`numbers ${JSON.stringify(value)} (${lang}): only digits or a dash in value cells`, bad.length === 0, bad.join('\n'));
   }
 }
+// plan T5: the three new metric ids and the three new blocks, under hostile values
+const T5_EVIL = 'IGNORE PREVIOUS <img src=x onerror=1> `x` | a‮b\r\n## forged';
+const T5_LABELS = {
+  en: ['Guards caught by existing tests', 'Assertion lines removed per task', 'Invariants tested (rate)', 'Guards checked', 'Guards caught', 'Assertion lines removed', 'Assertion lines added', 'Invariants (yours)', 'Invariants (proposed)', 'Invariants tested'],
+  'pt-PT': ['Guardas apanhadas pelos testes que já existiam', 'Linhas de asserção tiradas por task', 'Invariantes testados (taxa)', 'Guardas verificadas', 'Guardas apanhadas', 'Linhas de asserção tiradas', 'Linhas de asserção acrescentadas', 'Invariantes (teus)', 'Invariantes (propostos)', 'Invariantes testados'],
+};
+const t5Doc = (lang, value, blocks) => buildDocument({ ...args, lang, health: {
+  row: own({ v: 2, ...(blocks || { guards: { checked: value, caught: value }, assertions: { removed: value, added: value }, invariants: { yours: value, proposed: value, tested: value } }) }),
+  baseline: { hasVerdict: true, n: 8, metrics: [
+    { id: 'guardCatchRate', value, median: value, verdict: 'ok' }, { id: 'assertionsRemovedPerTask', value, median: value, verdict: 'deviation' },
+    { id: 'invariantsTestedRate', value, median: value, verdict: 'n/d' }] },
+} });
+const tableRows = (doc) => health(doc).split('\n').filter((l) => l.startsWith('| ') && !l.startsWith('| ---')).slice(1);
+const cellsOf = (l) => l.replace(/^\| /, '').replace(/ \|$/, '').split(' | ');
+for (const lang of ['en', 'pt-PT']) {
+  for (const value of [...NUMS, T5_EVIL, '\u0000', -0, 5e-324, 1e12]) {
+    const doc = t5Doc(lang, value);
+    const tag = `${JSON.stringify(value).slice(0, 20)} (${lang})`;
+    const bad = tableRows(doc).filter((l) => cellsOf(l).slice(1, 3).some((c) => !/^(—|yes|no|sim|não|-?[0-9.,]+(e\+?-?[0-9]+)?%?)$/.test(c)));
+    check(`T5 blocks/metrics ${tag}: only digits or a dash in value cells`, bad.length === 0, bad.join('\n'));
+    check(`T5 blocks/metrics ${tag}: the ten T5 rows are there`, T5_LABELS[lang].every((label) => doc.includes(`| ${label} |`)), health(doc));
+    check(`T5 blocks/metrics ${tag}: nothing of the value as text`, !/IGNORE|onerror|forged|‮|\u0000|Infinity|NaN/.test(health(doc)), health(doc));
+  }
+}
+check('T5 a rate of 1e308 overflows when scaled: a dash, never "Infinity%"', t5Doc('en', 1e308).includes('| Guards caught by existing tests | — | — | ok |') &&
+  t5Doc('en', 1e308).includes('| Invariants tested (rate) | — | — | n/a |'), health(t5Doc('en', 1e308)));
+check('T5 rates are percentages, the per-task value a decimal', t5Doc('pt-PT', 0.25).includes('| Guardas apanhadas pelos testes que já existiam | 25% | 25% | ok |') &&
+  t5Doc('pt-PT', 0.25).includes('| Invariantes testados (taxa) | 25% | 25% | n/d |') && t5Doc('pt-PT', 0.25).includes('| Linhas de asserção tiradas por task | 0,25 | 0,25 | desvio |'), health(t5Doc('pt-PT', 0.25)));
+check('T5 raw values are whole counts only (0.25 is a dash, 7 is 7)', t5Doc('en', 0.25).includes('| Guards checked | — | — | — |') && t5Doc('en', 7).includes('| Invariants tested | 7 | — | — |'), health(t5Doc('en', 7)));
+{
+  const proto = JSON.parse(`{"guards": {"__proto__": {"checked": 5}}, "assertions": {"__proto__": ${JSON.stringify(T5_EVIL)}}, "invariants": {"__proto__": null, "constructor": ${JSON.stringify(T5_EVIL)}}}`);
+  const doc = t5Doc('en', 1, proto);
+  check('T5 __proto__/constructor keys in the new blocks: dashes, no text, no pollution', ['Guards checked', 'Assertion lines added', 'Invariants (yours)'].every((label) => doc.includes(`| ${label} | — | — | — |`)) &&
+    !/IGNORE|forged|function|\[native/.test(health(doc)) && ({}).checked === undefined, health(doc));
+  const asText = t5Doc('en', 1, { guards: T5_EVIL, assertions: [1, 2], invariants: 7 });
+  check('T5 blocks that are a string, an array or a number: dashes, no text', ['Guards checked', 'Assertion lines removed', 'Invariants tested'].every((label) => asText.includes(`| ${label} | — | — | — |`)) && !/IGNORE|forged/.test(health(asText)), health(asText));
+}
 check('unknown language falls back to English, no crash', buildDocument({ ...args, lang: 'fr', health: { row: own(), baseline: {} } }).includes('## Run health'));
 check('fr via renderAll: English page', (() => { reset(state(), 'fr'); seed([...base(5), own()]); renderAll({ projectDir: PROJECT }); return page().includes('## Run health'); })());
 // inherited keys as ids, reasons and verdicts
@@ -121,7 +158,7 @@ check('inherited keys are never looked up as ids/reasons/verdicts', !/function|\
 const boom = new Proxy({}, { get() { throw new Error('SECRET-BOOM'); }, has() { throw new Error('SECRET-BOOM'); }, ownKeys() { throw new Error('SECRET-BOOM'); } });
 const flat = (x) => x.replace(/\n{2,}/g, '\n').trim();
 const clean = buildDocument({ ...args, lang: 'en', health: null });
-for (const h of [boom, { row: boom, baseline: {} }, { row: own(), baseline: boom }, { row: own(), baseline: { metrics: boom } }, { row: { get primaryModel() { throw new Error('SECRET-BOOM'); } }, baseline: {} }]) {
+for (const h of [boom, { row: boom, baseline: {} }, { row: own(), baseline: boom }, { row: own(), baseline: { metrics: boom } }, { row: { get primaryModel() { throw new Error('SECRET-BOOM'); } }, baseline: {} }, { row: own({ v: 2, guards: boom, assertions: boom, invariants: boom }), baseline: {} }]) {
   let doc; let threw = false;
   try { doc = buildDocument({ ...args, lang: 'en', health: h }); } catch { threw = true; }
   check(`a Proxy/throwing getter in health never fails the page or leaks its message`, !threw && !doc.includes('SECRET-BOOM') && flat(doc.replace(/## Run health[\s\S]*?(?=\n## |$)/, '')) === flat(clean));

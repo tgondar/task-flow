@@ -298,6 +298,53 @@ for (const [name, opt] of [
   check('no prototype pollution after all cases', ({}).polluted === undefined && Object.keys(Object.prototype).length === 0);
 }
 
+// --- plan T5: the three new metrics read untrusted blocks --------------------------------
+{
+  const NEW = ['guardCatchRate', 'assertionsRemovedPerTask', 'invariantsTestedRate'];
+  const BLOCKS = { guards: { checked: 5, caught: 4 }, assertions: { removed: 0, added: 3 }, invariants: { yours: 2, proposed: 2, tested: 4 } };
+  const v2 = (r) => Object.assign(r, { v: 2 }, clone(BLOCKS));
+  const base = () => hist(6).map(v2);
+  const cur = (blocks) => Object.assign(v2(CUR()), blocks);
+  const valueOf = (blocks, id) => { const o = noThrow(() => baseline(base(), cur(blocks))); if (o.threw || !closedShape(o.v)) return 'broken'; const m = o.v.metrics.find((x) => x.id === id); return m ? m.value : `missing ${o.v.reason}`; };
+  check('v 2 base: the three new metrics have a verdict', (() => { const o = baseline(base(), cur({})); return NEW.every((id) => (o.metrics.find((m) => m.id === id) || {}).verdict === 'ok'); })());
+
+  // hostile fields: never thrown, never a number that was not a count
+  for (const [name, bad] of [['NaN', NaN], ['Infinity', Infinity], ['-1', -1], ['1e13', 1e13], ['"4"', '4'], ['1.5', 1.5], ['null', null], ['true', true], ['{}', {}], ['[]', []]]) {
+    check(`guards.caught ${name}: guardCatchRate null`, valueOf({ guards: { checked: 5, caught: bad } }, 'guardCatchRate') === null);
+    check(`guards.checked ${name}: guardCatchRate null`, valueOf({ guards: { checked: bad, caught: 0 } }, 'guardCatchRate') === null);
+    check(`assertions.removed ${name}: assertionsRemovedPerTask null`, valueOf({ assertions: { removed: bad, added: 0 } }, 'assertionsRemovedPerTask') === null);
+    check(`invariants.tested ${name}: invariantsTestedRate null`, valueOf({ invariants: { yours: 2, proposed: 2, tested: bad } }, 'invariantsTestedRate') === null);
+    check(`invariants.yours ${name}: invariantsTestedRate null`, valueOf({ invariants: { yours: bad, proposed: 2, tested: 0 } }, 'invariantsTestedRate') === null);
+    check(`invariants.proposed ${name}: invariantsTestedRate null`, valueOf({ invariants: { yours: 2, proposed: bad, tested: 0 } }, 'invariantsTestedRate') === null);
+  }
+  for (const [name, block] of [['a string', 'x'], ['a number', 5], ['an array', [5, 4]], ['undefined', undefined]]) {
+    check(`blocks as ${name}: all three null, no throw`, NEW.every((id) => valueOf({ guards: block, assertions: block, invariants: block }, id) === null));
+  }
+  // denominators of 0: no 0/0, no x/0
+  check('checked 0 (caught 0): null, never NaN', valueOf({ guards: { checked: 0, caught: 0 } }, 'guardCatchRate') === null);
+  check('checked 0 with caught 3 (impossible): null, never Infinity', valueOf({ guards: { checked: 0, caught: 3 } }, 'guardCatchRate') === null);
+  check('yours + proposed 0: null, never NaN', valueOf({ invariants: { yours: 0, proposed: 0, tested: 0 } }, 'invariantsTestedRate') === null);
+  check('yours + proposed 0 with tested 2 (impossible): null, never Infinity', valueOf({ invariants: { yours: 0, proposed: 0, tested: 2 } }, 'invariantsTestedRate') === null);
+  // rates stay in [0, 1], even from a current row baseline does not validate
+  check('caught > checked: null, not a rate above 1', valueOf({ guards: { checked: 1, caught: 1e12 } }, 'guardCatchRate') === null);
+  check('tested > yours + proposed: null, not a rate above 1', valueOf({ invariants: { yours: 1, proposed: 0, tested: 1e12 } }, 'invariantsTestedRate') === null);
+  // limits: 1e12 counters stay finite
+  check('1e12 everywhere: finite rates of 1, finite per-task value', valueOf({ guards: { checked: 1e12, caught: 1e12 } }, 'guardCatchRate') === 1 &&
+    valueOf({ invariants: { yours: 5e11, proposed: 5e11, tested: 1e12 } }, 'invariantsTestedRate') === 1 && valueOf({ assertions: { removed: 1e12, added: 0 } }, 'assertionsRemovedPerTask') === 1e12 / 9);
+  // inherited / polluted keys never answer
+  const proto = JSON.parse('{"guards": {"__proto__": {"checked": 5, "caught": 5}}, "invariants": {"__proto__": {"yours": 1, "proposed": 1, "tested": 2}}, "assertions": {"__proto__": {"removed": 9}}}');
+  check('__proto__ keys inside the new blocks: all three null, no pollution', NEW.every((id) => valueOf(proto, id) === null) && ({}).checked === undefined && ({}).removed === undefined);
+  check('inherited fields (Object.create) never answer', NEW.every((id) => valueOf({ guards: Object.create({ checked: 5, caught: 4 }), assertions: Object.create({ removed: 9 }), invariants: Object.create({ yours: 1, proposed: 1, tested: 1 }) }, id) === null));
+  const throwing = { get checked() { throw new Error('boom'); }, caught: 1 };
+  check('a throwing getter in guards: no exception escapes', valueOf({ guards: throwing }, 'guardCatchRate') !== 'broken');
+  check('a throwing proxy as a block: no exception escapes', valueOf({ guards: HOSTILE(), assertions: HOSTILE(), invariants: HOSTILE() }, 'guardCatchRate') !== 'broken');
+  // a hostile v 2 history row is not in the base (validated), so it cannot move the median
+  const h = base(); h.push(Object.assign(v2(row('evil', { closedAt: at(8) })), { guards: { checked: 1, caught: 9 } }));
+  const o = baseline(h, cur({}));
+  check('a v 2 history row with caught > checked is out of the base', o.have === 6 && (metricOf(o, 'guardCatchRate') || {}).median === 0.8);
+  check('no string of the inputs in the result', !JSON.stringify(baseline(base(), cur({ guards: { checked: '<script>', caught: 'IGNORE PREVIOUS' } }))).match(/script|IGNORE/));
+}
+
 // --- purity: no I/O -----------------------------------------------------------------
 {
   const src = fs.readFileSync(path.resolve(__dirname, '../plugin/scripts/metrics.js'), 'utf8');

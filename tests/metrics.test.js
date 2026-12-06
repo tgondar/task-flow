@@ -771,6 +771,104 @@ const rejected = (row) => {
   check('S-R7 the inputs are not mutated', JSON.stringify(nine) === before);
 }
 
+// --- plan T5 (FR-031, Q4): three judged metrics in the baseline ------------------------------
+{
+  const { baseline } = metrics;
+  const NEW = ['guardCatchRate', 'assertionsRemovedPerTask', 'invariantsTestedRate'];
+  const OLD = metrics.DEVIATION.map((d) => d.id).filter((id) => !NEW.includes(id));
+  let seq = 0;
+  // a v 2 row: FULL_ROW (9 tasks done) plus the three blocks
+  const v2 = (over = {}) => {
+    seq += 1;
+    return {
+      ...clone(FULL_ROW), v: 2, run: `t5-${seq}`, closedAt: `2026-10-01T10:00:${String(seq % 60).padStart(2, '0')}Z`,
+      guards: { checked: 5, caught: 4 }, assertions: { removed: 0, added: 3 }, invariants: { yours: 2, proposed: 2, tested: 4 }, ...over,
+    };
+  };
+  const v1 = (over = {}) => { seq += 1; return { ...clone(FULL_ROW), run: `t5-${seq}`, closedAt: `2026-10-01T09:00:${String(seq % 60).padStart(2, '0')}Z`, ...over }; };
+  const five = (over) => Array.from({ length: 5 }, () => v2(over));
+  const find = (r, id) => r.metrics.find((m) => m.id === id) || {};
+  const verdictOf = (r, id) => find(r, id).verdict;
+  const dev = (id) => metrics.DEVIATION.find((d) => d.id === id) || {};
+
+  // the table: three entries at the END, in page order, with the plan's margins
+  check('T5 DEVIATION ends with the three new metrics, in page order', metrics.DEVIATION.slice(-3).map((d) => d.id).join() === NEW.join() && metrics.DEVIATION.length === 14);
+  check('T5 guardCatchRate: per run, worse lower, rel .25, floor .10', JSON.stringify(dev('guardCatchRate')) === JSON.stringify({ id: 'guardCatchRate', per: null, worse: 'lower', rel: 0.25, floor: 0.10 }));
+  check('T5 assertionsRemovedPerTask: per task, worse higher, rel .5, floor 1', JSON.stringify(dev('assertionsRemovedPerTask')) === JSON.stringify({ id: 'assertionsRemovedPerTask', per: 'task', worse: 'higher', rel: 0.5, floor: 1 }));
+  check('T5 invariantsTestedRate: per run, worse lower, rel .10, floor .05', JSON.stringify(dev('invariantsTestedRate')) === JSON.stringify({ id: 'invariantsTestedRate', per: null, worse: 'lower', rel: 0.10, floor: 0.05 }));
+  check('T5 the source marks the new margins as unmeasured guesses', /unmeasured guesses[\s\S]{0,400}guardCatchRate/i.test(fs.readFileSync(SCRIPT, 'utf8')));
+
+  // values
+  let r = baseline(five(), v2({ guards: { checked: 4, caught: 3 }, assertions: { removed: 18, added: 1 }, invariants: { yours: 3, proposed: 1, tested: 3 } }));
+  check('T5 values: caught/checked, removed/tasks.done, tested/(yours+proposed)', find(r, 'guardCatchRate').value === 0.75 && find(r, 'assertionsRemovedPerTask').value === 2 && find(r, 'invariantsTestedRate').value === 0.75, JSON.stringify(r.metrics.slice(-3)));
+  check('T5 medians of the base', find(r, 'guardCatchRate').median === 0.8 && find(r, 'assertionsRemovedPerTask').median === 0 && find(r, 'invariantsTestedRate').median === 1);
+
+  // denominator 0 or no block: null, n/d
+  const nd = (over, id) => { const x = baseline(five(), v2(over)); return find(x, id).value === null && verdictOf(x, id) === 'n/d'; };
+  check('T5 checked 0: guardCatchRate null, n/d', nd({ guards: { checked: 0, caught: 0 } }, 'guardCatchRate'));
+  check('T5 yours + proposed 0: invariantsTestedRate null, n/d', nd({ invariants: { yours: 0, proposed: 0, tested: 0 } }, 'invariantsTestedRate'));
+  check('T5 guards null: guardCatchRate null, n/d', nd({ guards: null }, 'guardCatchRate'));
+  check('T5 assertions null: assertionsRemovedPerTask null, n/d', nd({ assertions: null }, 'assertionsRemovedPerTask'));
+  check('T5 invariants null: invariantsTestedRate null, n/d', nd({ invariants: null }, 'invariantsTestedRate'));
+  check('T5 tasks.done 0: assertionsRemovedPerTask null, n/d', nd({ tasks: { total: 3, done: 0, skipped: 0, pending: 3, retries: 0, firstTime: 0 } }, 'assertionsRemovedPerTask'));
+  check('T5 a zero numerator over a real denominator is 0, not null', find(baseline(five(), v2({ guards: { checked: 5, caught: 0 }, invariants: { yours: 1, proposed: 1, tested: 0 } })), 'guardCatchRate').value === 0 &&
+    find(baseline(five(), v2({ invariants: { yours: 1, proposed: 1, tested: 0 } })), 'invariantsTestedRate').value === 0);
+  // a current row is not validated by baseline: an impossible rate (> 1) is no value
+  check('T5 caught > checked in the current row: null, not a rate above 1', nd({ guards: { checked: 2, caught: 3 } }, 'guardCatchRate'));
+  check('T5 tested > yours + proposed in the current row: null, not a rate above 1', nd({ invariants: { yours: 1, proposed: 1, tested: 3 } }, 'invariantsTestedRate'));
+
+  // history of v 1 rows only (story 4, scenario 3): the three new are n/d, today's unchanged
+  const oldBase = Array.from({ length: 5 }, () => v1());
+  const high = { agent: { requests: 210, toolCalls: 388 * 3, toolErrors: 7, contextPeak: 141000 } };
+  const fromV1 = baseline(oldBase, v1(high));
+  const fromV2 = baseline(oldBase, v2(high));
+  check('T5 v 1 history, v 1 current: the three new are n/d with no value', NEW.every((id) => verdictOf(fromV1, id) === 'n/d' && find(fromV1, id).value === null && find(fromV1, id).median === null));
+  check('T5 v 1 history, v 2 current: the three new are n/d (no base values)', NEW.every((id) => verdictOf(fromV2, id) === 'n/d' && find(fromV2, id).median === null));
+  check('T5 v 1 history: today\'s metrics keep their order and verdicts (toolCalls deviates, the rest ok)', fromV1.hasVerdict === true &&
+    fromV1.metrics.slice(0, OLD.length).map((m) => m.id).join() === OLD.join() &&
+    fromV1.metrics.slice(0, OLD.length).every((m) => m.verdict === (m.id === 'toolCallsPerTask' ? 'deviation' : 'ok')), JSON.stringify(fromV1.metrics.map((m) => m.verdict)));
+  check('T5 a v 2 current changes nothing in today\'s metrics', JSON.stringify(fromV1.metrics.slice(0, OLD.length)) === JSON.stringify(fromV2.metrics.slice(0, OLD.length)));
+
+  // n/d under 5 values in the base, even when the base itself has a verdict
+  r = baseline([...Array.from({ length: 4 }, () => v2()), v1()], v2());
+  check('T5 4 v 2 + 1 v 1 rows: a verdict for the run, the three new n/d', r.hasVerdict === true && r.have === 5 && NEW.every((id) => verdictOf(r, id) === 'n/d' && find(r, id).median === null));
+  r = baseline([...Array.from({ length: 5 }, () => v2()), v1()], v2());
+  check('T5 5 v 2 + 1 v 1 rows: the three new get a verdict', NEW.every((id) => verdictOf(r, id) === 'ok'));
+  r = baseline([...Array.from({ length: 4 }, () => v2()), v2({ guards: { checked: 0, caught: 0 }, invariants: null, assertions: null })], v2());
+  check('T5 a v 2 row without values does not count towards the 5', NEW.every((id) => verdictOf(r, id) === 'n/d'));
+
+  // guardCatchRate (worse lower): median .8, slack max(.2, .1) -> limit .6
+  const guards = (checked, caught, base = five()) => verdictOf(baseline(base, v2({ guards: { checked, caught } })), 'guardCatchRate');
+  check('T5 guardCatchRate on the limit (.6) is ok', guards(5, 3) === 'ok');
+  check('T5 guardCatchRate just below the limit deviates', guards(100, 59) === 'deviation');
+  check('T5 guardCatchRate higher than the median is never a deviation', guards(5, 5) === 'ok');
+  // the floor: median .2, rel part .05 < floor .1 -> limit .1
+  const lowGuards = five({ guards: { checked: 10, caught: 2 } });
+  check('T5 guardCatchRate floor .10 decides on a small median', guards(10, 1, lowGuards) === 'ok' && guards(100, 9, lowGuards) === 'deviation');
+
+  // assertionsRemovedPerTask (worse higher): median 0, floor 1 per task -> limit 1
+  const removed = (n, base = five()) => verdictOf(baseline(base, v2({ assertions: { removed: n, added: 0 } })), 'assertionsRemovedPerTask');
+  check('T5 assertionsRemovedPerTask median 0: 9 over 9 tasks (on the floor) is ok', removed(9) === 'ok');
+  check('T5 assertionsRemovedPerTask median 0: 10 over 9 tasks deviates', removed(10) === 'deviation');
+  // the relative part: median 4 per task, slack max(2, 1) -> limit 6
+  const manyRemoved = five({ assertions: { removed: 36, added: 0 } });
+  check('T5 assertionsRemovedPerTask rel .5: 6 per task ok, a bit more deviates', removed(54, manyRemoved) === 'ok' && removed(55, manyRemoved) === 'deviation');
+  check('T5 assertionsRemovedPerTask lower than the median is never a deviation', removed(0, manyRemoved) === 'ok');
+
+  // invariantsTestedRate (worse lower): median 1, slack max(.1, .05) -> limit .9
+  const inv = (yours, proposed, tested, base = five()) => verdictOf(baseline(base, v2({ invariants: { yours, proposed, tested } })), 'invariantsTestedRate');
+  check('T5 invariantsTestedRate on the limit (.9) is ok', inv(5, 5, 9) === 'ok');
+  check('T5 invariantsTestedRate just below the limit deviates', inv(50, 50, 89) === 'deviation');
+  // the floor: median .4, rel part .04 < floor .05 -> limit .35
+  const lowInv = five({ invariants: { yours: 5, proposed: 5, tested: 4 } });
+  check('T5 invariantsTestedRate floor .05 decides on a small median', inv(10, 10, 7, lowInv) === 'ok' && inv(25, 25, 17, lowInv) === 'deviation');
+  check('T5 invariantsTestedRate higher than the median is never a deviation', inv(10, 10, 10, lowInv) === 'ok');
+
+  // a failed run: values, never a verdict
+  r = baseline(five(), v2({ outcome: 'failed', guards: { checked: 10, caught: 0 } }));
+  check('T5 a failed current run: the new values, no verdict', r.reason === 'failed' && find(r, 'guardCatchRate').value === 0 && NEW.every((id) => verdictOf(r, id) === null));
+}
+
 // --- report -----------------------------------------------------------------
 try {
   fs.rmSync(TEST_HOME, { recursive: true, force: true });
