@@ -142,6 +142,19 @@ const MAX_COUNT = 1e12;
 const MAX_PHASE_LOG = 16;
 const MAX_TASK_RETRY_KEYS = 200;
 
+/** What makes a line of a test file an assertion (run verificacao-formal-invariantes, spec FR-017;
+ *  read by `readAssertions`). Fixed here and never configurable: a repository's text turned into a
+ *  regular expression would be one more untrusted input (and a ReDoS). A pattern counts only at the
+ *  start of a word - not after a letter, digit or `_` - so `reassert`, `checker(` and `unexpect` do
+ *  not, while names that start with one do (`assertEquals`, `Assert.Equal`, `.Should()`, `ShouldBe`)
+ *  and so, literally, does `expected` (the noise plan T7 measures). A comment line - `//`, `#`,
+ *  `/*`, `*` or `--` after the leading spaces - is never an assertion: commenting one out is
+ *  exactly the weakening this looks for. Both expressions are anchored or literal: linear. */
+const ASSERTION_PATTERNS = Object.freeze({
+  assertion: /(?<![\p{L}\p{N}_])(?:assert|Assert|expect|Expect|Should|Verify\(|check\()/u,
+  comment: /^\s*(?:\/\/|#|\/\*|\*|--)/,
+});
+
 // --- closed shapes -------------------------------------------------------------
 
 const SHAPE = Object.freeze({
@@ -822,15 +835,20 @@ function readCode(options) {
  *  `indexFile`, when a string, is the one GIT_* variable a caller may set (GIT_INDEX_FILE):
  *  guard-check.js points `status` at a scratch copy of the index so it can compare content
  *  without trusting, or ever writing, the real one. Every other caller leaves it out, so
- *  their environment is cleaned exactly as before. */
-function runGit(projectDir, args, indexFile) {
+ *  their environment is cleaned exactly as before. `timeoutMs`, when given, is the caller's time
+ *  left (readAssertions' deadline): it can only shorten GIT_TIMEOUT_MS, in whole milliseconds
+ *  (child_process refuses a fraction), and with less than 1 ms left git never starts - a timeout
+ *  of 0 would mean no timeout at all. */
+function runGit(projectDir, args, indexFile, timeoutMs) {
   if (typeof projectDir !== 'string' || projectDir === '' || projectDir.includes('\0')) return { out: null, reason: 'bad-input' };
+  const timeout = timeoutMs === undefined ? CONSTANTS.GIT_TIMEOUT_MS : Math.min(CONSTANTS.GIT_TIMEOUT_MS, Math.floor(timeoutMs));
+  if (!(timeout >= 1)) return { out: null, reason: 'timeout' };
   try {
     const out = execFileSync(
       'git',
       ['--no-pager', '-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'core.pager=cat', ...args],
       {
-        cwd: projectDir, shell: false, timeout: CONSTANTS.GIT_TIMEOUT_MS, maxBuffer: CONSTANTS.GIT_MAX_BUFFER,
+        cwd: projectDir, shell: false, timeout, maxBuffer: CONSTANTS.GIT_MAX_BUFFER,
         stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, encoding: 'utf8',
         env: { ...cleanEnv(), ...(typeof indexFile === 'string' ? { GIT_INDEX_FILE: indexFile } : {}),
           GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_EXTERNAL_DIFF: '', GIT_PAGER: 'cat' },
@@ -868,6 +886,85 @@ function diffBase(projectDir, config) {
     return { base: null, reason: git.reason === 'git-failed' ? 'no-base' : git.reason };
   } catch {
     return { base: null, reason: 'internal' };
+  }
+}
+
+// --- assertion lines a branch removed from its base's tests (spec 261206 FR-015..FR-020; plan T6) --
+//
+// `readAssertions({ projectDir, branch, base, deadline })` -> `{ assertions: { removed, added,
+// files }, reason: null }` or `{ assertions: null, reason }` with a closed reason. WHY: an agent
+// that loosens a test until it is green is the one threat no agent can be asked to report on itself,
+// so the count is the code's (story 2). It never blocks, never throws, and never returns a byte of
+// the diff - only three counts or a code (FR-019, FR-020).
+//
+// Two reads, both through runGit (its defences are this reader's) and both shape-checked refs first:
+//   1. `--name-status -z -M`: which files count. A file counts when its path IN THE BASE is a test
+//      path (isTestPath, the one classification) and it was modified (M), changed type (T), renamed
+//      (R) or deleted (D); a file the branch added (A, or C, a copy) never does (FR-015).
+//   2. `-U0 -w` over exactly those paths, `--literal-pathspecs` so no name is a glob or magic. A
+//      file renamed inside the tests is given by both paths (git pairs them, only the edits show); a
+//      file renamed OUT of the tests by its old path alone, so git shows it deleted and every
+//      assertion counts as removed - a pathspec filters before rename detection (proven by a test
+//      before anything here relied on it). `-w` drops changes of spaces and of line ends (it already
+//      ignores a CR; `--ignore-cr-at-eol` says so out loud).
+//   `--relative` on the first read: its names are relative to the project folder, as a pathspec
+//   always is, also when the project is a folder below the repository root.
+// The patch is read with state: a header up to its first `@@`, then `+`/`-` lines are content up to
+// the next `diff --git` (a removed `-- note` prints as `--- note` and is content, not a header);
+// context lines and `\ No newline at end of file` are skipped; a binary file has no hunk: 0 lines.
+// Removed and added are counted apart, line by line, never paired (FR-018). Each count is at most
+// the number of lines of an output bounded by GIT_MAX_BUFFER, so far below MAX_CODE_COUNT.
+// `deadline` (ms since the epoch) can only bring BUDGET_MS forward, and each git call gets
+// min(GIT_TIMEOUT_MS, the time left), taken again before the second one.
+
+const noAssertions = (reason) => ({ assertions: null, reason });
+const NAME_STATUS = /^([ACDMRTUXB])[0-9]{0,3}$/;
+const isAssertionLine = (text) => !ASSERTION_PATTERNS.comment.test(text) && ASSERTION_PATTERNS.assertion.test(text);
+
+function readAssertions(options) {
+  try {
+    const { projectDir, branch, base, deadline: given } = options && typeof options === 'object' ? options : {};
+    if (!isSafeRef(branch) || !isSafeRef(base)) return noAssertions('bad-ref');
+    const deadline = deadlineWithin(given, CONSTANTS.BUDGET_MS);
+    const range = `${base}...${branch}`;
+    const names = runGit(projectDir, ['diff', '--name-status', '-z', '-M', '--relative', '--no-ext-diff', '--no-textconv', range, '--'], undefined, deadline - Date.now());
+    if (names.reason) return noAssertions(names.reason);
+    // -z records: "<status>\0<path>\0", a rename or copy "<R|C><score>\0<old>\0<new>\0"
+    const tokens = names.out.split('\0');
+    if (tokens.pop() !== '') return noAssertions('unreadable-output');
+    const paths = [];
+    let files = 0;
+    for (let i = 0; i < tokens.length; i += 1) {
+      const m = NAME_STATUS.exec(tokens[i]);
+      const pair = !!m && (m[1] === 'R' || m[1] === 'C');
+      const old = tokens[i + 1];
+      const now = pair ? tokens[i + 2] : old;
+      if (!m || !old || !now) return noAssertions('unreadable-output');
+      i += pair ? 2 : 1;
+      if (!'MTDR'.includes(m[1]) || !isTestPath(old)) continue;
+      files += 1;
+      paths.push(old);
+      if (m[1] === 'R' && isTestPath(now)) paths.push(now);
+    }
+    // nothing counted: no second read (with no pathspec it would be the whole diff)
+    if (files === 0) return { assertions: { removed: 0, added: 0, files: 0 }, reason: null };
+    const patch = runGit(projectDir, ['--literal-pathspecs', 'diff', '-U0', '-M', '-w', '--ignore-cr-at-eol', '--no-color', '--no-ext-diff', '--no-textconv', range, '--', ...paths], undefined, deadline - Date.now());
+    if (patch.reason) return noAssertions(patch.reason);
+    let removed = 0;
+    let added = 0;
+    let state = 'none';
+    for (const line of patch.out.split('\n')) {
+      if (line.startsWith('diff --git ')) state = 'header';
+      else if (state !== 'none' && line.startsWith('@@')) state = 'hunk';
+      else if (state === 'hunk' && (line[0] === '+' || line[0] === '-')) {
+        if (isAssertionLine(line.slice(1))) { if (line[0] === '+') added += 1; else removed += 1; }
+      } else if (state === 'hunk' ? !(line === '' || line[0] === ' ' || line[0] === '\\') : state === 'none' && line !== '') {
+        return noAssertions('unreadable-output');
+      }
+    }
+    return { assertions: { removed, added, files }, reason: null };
+  } catch {
+    return noAssertions('internal');
   }
 }
 
@@ -1649,6 +1746,8 @@ module.exports = {
   cleanEnv,
   runGit,
   diffBase,
+  ASSERTION_PATTERNS,
+  readAssertions,
   collect,
   closeRun,
 };

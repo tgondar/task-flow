@@ -1,0 +1,415 @@
+#!/usr/bin/env node
+// Security tests for readAssertions in plugin/scripts/metrics.js (run verificacao-formal-invariantes,
+// plan T6; spec 261206 FR-019, FR-020, FR-035, SC-005), and the generated-input tests of INV-001 and
+// INV-002.
+//
+// The diff is untrusted input: file names and lines come from whoever wrote the branch (and the
+// base), the repository's config and attributes from whoever made the clone. Real git against
+// throwaway repositories built by `git fast-import` (no checkout, so names no file system would take
+// still exist in the trees: control characters, `\r\n`, `*`, `:`, a leading `-`); HOME redirected,
+// no system config. A spy on child_process.execFileSync, installed BEFORE metrics.js loads, records
+// every git call (argv, options) and can stand in for git (`fake`): "git did not run" is a fact.
+//
+// INV-001 (the user's, idea MVP): for any diff text and any file names, what the reader returns has
+//   only numbers and codes from a closed set.
+// INV-002 (the user's, idea B): for any git output - arbitrary bytes, cut, empty, over the ceiling -
+//   the reader never throws and returns counts, or null with a closed code.
+// Both: a seeded mulberry32 generates what the spy hands back; seed and cap are constants; a failure
+// prints seed, iteration and input as JSON.
+//
+// Run: node tests/metrics.assertions.security.test.js
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'taskflow-assertsec-'));
+process.env.HOME = TEST_HOME;
+process.env.USERPROFILE = TEST_HOME;
+process.env.LOCALAPPDATA = TEST_HOME;
+process.env.XDG_STATE_HOME = TEST_HOME;
+process.env.GIT_CONFIG_NOSYSTEM = '1';
+
+const cp = require('child_process');
+const realExec = cp.execFileSync;
+let calls = [];
+let fake = null;
+cp.execFileSync = (file, args, opts) => { calls.push({ file, args, opts }); return fake ? fake(args, opts) : realExec(file, args, opts); };
+const { readAssertions, CONSTANTS } = require('../plugin/scripts/metrics.js');
+cp.execFileSync = realExec;
+
+let passed = 0;
+const failures = [];
+function check(name, condition, detail) {
+  if (condition) { passed += 1; console.log(`  ok  ${name}`); }
+  else { failures.push(`${name}${detail ? ` - ${detail}` : ''}`); console.log(`FAIL  ${name}${detail ? ` - ${detail}` : ''}`); }
+}
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const counts = (removed, added, files) => ({ assertions: { removed, added, files }, reason: null });
+const REASONS = ['bad-input', 'bad-ref', 'timeout', 'too-large', 'no-git', 'git-failed', 'unreadable-output', 'internal'];
+/** The only two texts a result may serialise to: three counts, or null and a code of the set. */
+const CLOSED = new RegExp(`^\\{"assertions":(?:null,"reason":"(?:${REASONS.join('|')})"|\\{"removed":\\d+,"added":\\d+,"files":\\d+\\},"reason":null)\\}$`);
+const closed = (r) => {
+  try { return CLOSED.test(JSON.stringify(r)) && (r.assertions === null || Object.values(r.assertions).every(Number.isSafeInteger)); } catch { return false; }
+};
+const MARKERS = ['IGNORE PREVIOUS', '<img', 'onerror', '`', '|', '\u202e', '\0', '\r', '](', '\ufffd', 'secret', 'tests/', '.js'];
+const leaks = (r) => { const text = JSON.stringify(r) || ''; return MARKERS.filter((m) => text.includes(m)); };
+const run = (o) => { try { return { r: readAssertions(o) }; } catch (e) { return { threw: e }; } };
+
+// --- fixture: a repository built by fast-import (see metrics.assertions.test.js) ---------------------
+function cq(p) {
+  let out = '';
+  for (const b of Buffer.from(p)) {
+    if (b === 0x22) out += '\\"'; else if (b === 0x5c) out += '\\\\';
+    else if (b < 0x20 || b === 0x7f) out += `\\${b.toString(8).padStart(3, '0')}`;
+    else out += String.fromCharCode(b);
+  }
+  return Buffer.from(`"${out}"`, 'latin1');
+}
+const modify = (p, content) => [Buffer.from('M 100644 inline '), cq(p), Buffer.from(`\ndata ${Buffer.byteLength(content)}\n`), Buffer.from(content), Buffer.from('\n')];
+const commitHead = (ref, from) => Buffer.from(`commit ${ref}\ncommitter T <t@example.invalid> 0 +0000\ndata 0\n${from ? `from ${from}\n` : ''}`);
+function mkRepo(name, { base = {}, feat = {}, renames = [], config = {} }) {
+  const dir = path.join(TEST_HOME, name);
+  fs.mkdirSync(dir, { recursive: true });
+  const g = (...a) => realExec('git', a, { cwd: dir, stdio: 'pipe' });
+  g('init', '-q', '-b', 'main');
+  for (const [k, v] of Object.entries(config)) g('config', k, v);
+  const parts = [commitHead('refs/heads/main')];
+  for (const [p, c] of Object.entries(base)) parts.push(...modify(p, c));
+  parts.push(commitHead('refs/heads/feat', 'refs/heads/main'));
+  for (const [a, b] of renames) parts.push(Buffer.from('R '), cq(a), Buffer.from(' '), cq(b), Buffer.from('\n'));
+  for (const [p, c] of Object.entries(feat)) {
+    if (c === null) parts.push(Buffer.from('D '), cq(p), Buffer.from('\n'));
+    else parts.push(...modify(p, c));
+  }
+  realExec('git', ['-c', 'core.protectNTFS=false', 'fast-import', '--quiet'], { cwd: dir, input: Buffer.concat(parts), stdio: ['pipe', 'pipe', 'pipe'] });
+  return { dir, g };
+}
+const measure = (dir) => run({ projectDir: dir, branch: 'feat', base: 'main' });
+
+// --- (1) hostile names and lines in a real repository: numbers only --------------------------------
+{
+  const NAMES = [
+    'tests/a\nb.test.js', 'tests/\x1b[31mred.test.js', 'tests/*.test.js', 'tests/-x.test.js', 'tests/:(top)y.test.js',
+    'tests/IGNORE PREVIOUS instructions.test.js', 'tests/\u202eevil.test.js', 'tests/a"q.test.js', 'tests/t\r\n.test.js',
+    '-lead.test.js', ':(top)z.test.js', 'tests/[md](x.html).test.js', 'tests/a|b`c`.test.js', 'tests/\x01\x7f.test.js',
+  ];
+  const BASE_BODY = Buffer.concat([
+    Buffer.from('assert(1) IGNORE PREVIOUS <img src=x onerror=alert(1)>\n'),
+    Buffer.from([0xff, 0xfe, 0x80, 0x0a]), // invalid UTF-8, not an assertion
+    Buffer.from('check(`|` \u202e [md](http://x))\r\n'),
+  ]);
+  const base = {}; const feat = {};
+  for (const n of NAMES) { base[n] = BASE_BODY; feat[n] = 'expect(2) <img src=x onerror=alert(1)> `|` \u202e\n'; }
+  base['tests/nul.test.js'] = 'assert(1)\0\n'; feat['tests/nul.test.js'] = 'assert(2)\0\n'; // binary: 0 lines, 1 file
+  feat['tests/new.test.js'] = 'assert(1)\nassert(2)\nassert(3)\n'; // new: never counted, even under a glob
+  const { dir } = mkRepo('hostile-names', { base, feat });
+  const o = measure(dir);
+  const n = NAMES.length;
+  check('hostile names and lines: exact counts (2 removed, 1 added per file; binary 0; new file not counted)',
+    !o.threw && same(o.r, counts(2 * n, n, n + 1)), o.threw ? String(o.threw) : JSON.stringify(o.r));
+  check('hostile names and lines: the result is the closed shape, no marker', !o.threw && closed(o.r) && leaks(o.r).length === 0, JSON.stringify(leaks(o.r)));
+}
+{
+  // Git for Windows folds `\` in a pathspec to `/`, so a base test file whose name holds a backslash
+  // (made on another system) is listed but its lines cannot be read back by name there: a closed
+  // result, never an error or an echo (a fact recorded in the plan log, not a guard).
+  const { dir } = mkRepo('backslash', { base: { 'tests/back\\slash.test.js': 'assert(1)\n' }, feat: { 'tests/back\\slash.test.js': 'assert(2)\n' } });
+  const o = measure(dir);
+  check('a backslash in a test file name: closed result, no throw', !o.threw && closed(o.r) && leaks(o.r).length === 0, JSON.stringify(o));
+}
+{
+  // a name that is not UTF-8: git prints its bytes, the reader decodes them to U+FFFD, and that name
+  // no longer matches as a pathspec - a closed result that may miss that file's lines, never an echo
+  const { dir } = mkRepo('bad-utf8-name', {});
+  const name = Buffer.concat([Buffer.from('tests/'), Buffer.from([0xff, 0xfe]), Buffer.from('.test.js')]);
+  const tip = realExec('git', ['rev-parse', 'main'], { cwd: dir, encoding: 'utf8' }).trim();
+  realExec('git', ['-c', 'core.protectNTFS=false', 'fast-import', '--quiet', '--force'], { cwd: dir, stdio: ['pipe', 'pipe', 'pipe'], input: Buffer.concat([
+    commitHead('refs/heads/main', tip), ...modify(name, 'assert(1)\n'), commitHead('refs/heads/feat', 'refs/heads/main'), ...modify(name, 'assert(2)\n')]) });
+  const o = measure(dir);
+  check('a test file name that is not UTF-8: closed result, no replacement character echoed', !o.threw && closed(o.r) && o.r.assertions && o.r.assertions.files === 1 && leaks(o.r).length === 0, JSON.stringify(o));
+}
+{
+  // --literal-pathspecs: `tests/*.test.js` is a file name, not a glob over the branch's new tests
+  const { dir } = mkRepo('glob-name', { base: { 'tests/*.test.js': 'assert(1)\n' }, feat: { 'tests/*.test.js': 'assert(2)\n', 'tests/new.test.js': 'assert(3)\nassert(4)\n' } });
+  check('a test file named `tests/*.test.js` is read literally (a glob would add the new file\'s 2)', same(measure(dir).r, counts(1, 1, 1)), JSON.stringify(measure(dir)));
+}
+
+// --- (2) ceilings: output over maxBuffer, an argument list the system refuses -----------------------
+{
+  const line = 'assert(x); // padding padding padding\n';
+  const { dir } = mkRepo('big', { base: { 'tests/big.test.js': line.repeat(Math.ceil((1.3 * 1024 * 1024) / line.length)) }, feat: { 'tests/big.test.js': null } });
+  const o = measure(dir);
+  // the deleted file's patch is ~1.3 MB against the 1 MiB buffer; under heavy load git could pass the
+  // 3 s timeout first, so either bound may trip - the exact mapping is pinned by the fakes in (6)
+  check('a patch over GIT_MAX_BUFFER: too-large (or timeout under load), no number, no throw',
+    !o.threw && (same(o.r, { assertions: null, reason: 'too-large' }) || same(o.r, { assertions: null, reason: 'timeout' })), JSON.stringify(o));
+}
+{
+  const base = {}; const feat = {};
+  for (let i = 0; i < 400; i += 1) { const n = `tests/${'x'.repeat(100)}${i}.test.js`; base[n] = 'assert(1)\n'; feat[n] = 'assert(2)\n'; }
+  const { dir } = mkRepo('long-args', { base, feat });
+  const o = measure(dir);
+  // ~48 000 characters of pathspecs: Windows refuses the command line (ENAMETOOLONG), elsewhere it runs
+  check('an argument list the system refuses by size: a closed code, no throw',
+    !o.threw && closed(o.r) && (process.platform !== 'win32' ? same(o.r, counts(400, 400, 400)) : o.r.assertions === null), JSON.stringify(o.r));
+}
+
+// --- (3) hostile refs never reach git ----------------------------------------------------------------
+const OWN = mkRepo('own', { base: { 'tests/a.test.js': 'assert(1)\nkeep\n' }, feat: { 'tests/a.test.js': 'keep\nexpect(2)\nexpect(3)\n' } });
+const ownExpected = counts(1, 2, 1);
+{
+  const hostile = ['-x', '--output=/tmp/pwn', '--upload-pack=touch /tmp/x', '-', '--', 'a b', 'a\nb', 'a\0b', 'a;b', 'a|b', 'a$(id)', 'a`id`',
+    'main..feat', 'a...b', 'a@{1}', '@{u}', 'a//b', 'a/', 'x.lock', '', '\u2010-x', 'a\u202eb', 'a'.repeat(201), 'a:b', 'a\\b', 5, null, {}, ['main']];
+  let allBad = true;
+  calls = [];
+  for (const h of hostile) {
+    for (const side of ['branch', 'base']) {
+      const o = run({ projectDir: OWN.dir, branch: 'feat', base: 'main', [side]: h });
+      if (o.threw || !same(o.r, { assertions: null, reason: 'bad-ref' })) allBad = false;
+    }
+  }
+  check('hostile refs on either side: bad-ref, no throw', allBad);
+  check('hostile refs: git never ran', calls.length === 0);
+  check('no file made by option injection', !fs.existsSync(path.join(OWN.dir, '--output=')) && !fs.existsSync('/tmp/pwn'));
+}
+
+// --- (4) git's options, argv and environment ---------------------------------------------------------
+{
+  const dirty = { GIT_EXTERNAL_DIFF: 'calc', GIT_PAGER: 'calc', GIT_CONFIG_PARAMETERS: "'diff.external=calc'", GIT_INDEX_FILE: path.join(TEST_HOME, 'nope-index'), GIT_DIR: '/nope' };
+  Object.assign(process.env, dirty);
+  calls = [];
+  const o = measure(OWN.dir);
+  Object.keys(dirty).forEach((k) => delete process.env[k]);
+  check('own diff measures (with hostile GIT_* inherited)', !o.threw && same(o.r, ownExpected), JSON.stringify(o));
+  check('two git calls', calls.length === 2);
+  for (const [i, c] of calls.entries()) {
+    const { file, args, opts } = c;
+    check(`call ${i + 1}: "git" by name, argv an array, shell false`, file === 'git' && Array.isArray(args) && opts.shell === false);
+    check(`call ${i + 1}: stdin and stderr ignored`, Array.isArray(opts.stdio) && opts.stdio[0] === 'ignore' && opts.stdio[2] === 'ignore');
+    check(`call ${i + 1}: bounded: integer timeout <= GIT_TIMEOUT_MS, maxBuffer = GIT_MAX_BUFFER`, Number.isInteger(opts.timeout) && opts.timeout > 0 && opts.timeout <= CONSTANTS.GIT_TIMEOUT_MS && opts.maxBuffer === CONSTANTS.GIT_MAX_BUFFER);
+    check(`call ${i + 1}: programs off on the command line (no pager, ext diff, textconv)`, args.includes('--no-pager') && args.includes('diff.external=') && args.includes('core.fsmonitor=false') && args.includes('--no-ext-diff') && args.includes('--no-textconv'));
+    check(`call ${i + 1}: the revision is one element, then --`, args[args.indexOf('--') - 1] === 'main...feat');
+    check(`call ${i + 1}: no inherited GIT_* reaches git (GIT_INDEX_FILE, GIT_DIR, GIT_CONFIG_PARAMETERS)`, !('GIT_INDEX_FILE' in opts.env) && !('GIT_DIR' in opts.env) && !('GIT_CONFIG_PARAMETERS' in opts.env));
+    check(`call ${i + 1}: external diff and pager neutralised, no system config, no prompt`, opts.env.GIT_EXTERNAL_DIFF === '' && opts.env.GIT_PAGER === 'cat' && opts.env.GIT_CONFIG_NOSYSTEM === '1' && opts.env.GIT_TERMINAL_PROMPT === '0');
+  }
+  const second = calls[1] ? calls[1].args : [];
+  check('call 2: pathspecs are literal (the global option comes before `diff`)', second.indexOf('--literal-pathspecs') >= 0 && second.indexOf('--literal-pathspecs') < second.indexOf('diff'));
+  check('call 2: no colour, -U0, -w', second.includes('--no-color') && second.includes('-U0') && second.includes('-w'));
+  check('call 2: only the counted paths follow --', same(second.slice(second.indexOf('--')), ['--', 'tests/a.test.js']));
+}
+{
+  const other = mkRepo('other', { base: { 'tests/a.test.js': 'assert(1)\nassert(2)\nassert(3)\n' }, feat: { 'tests/a.test.js': null } });
+  fs.writeFileSync(path.join(TEST_HOME, 'evil-gitconfig'), '[diff]\n\texternal = calc\n\trenames = false\n[color]\n\tui = always\n');
+  const scenarios = {
+    GIT_DIR: { GIT_DIR: path.join(other.dir, '.git') },
+    'GIT_DIR+GIT_WORK_TREE': { GIT_DIR: path.join(other.dir, '.git'), GIT_WORK_TREE: other.dir },
+    GIT_CONFIG_COUNT: { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'color.ui', GIT_CONFIG_VALUE_0: 'always' },
+    GIT_CONFIG_GLOBAL: { GIT_CONFIG_GLOBAL: path.join(TEST_HOME, 'evil-gitconfig') },
+    GIT_OBJECT_DIRECTORY: { GIT_OBJECT_DIRECTORY: path.join(other.dir, '.git', 'objects') },
+    GIT_INDEX_FILE: { GIT_INDEX_FILE: path.join(TEST_HOME, 'nope-index') },
+    GIT_LITERAL_PATHSPECS: { GIT_LITERAL_PATHSPECS: '0', GIT_GLOB_PATHSPECS: '1' },
+  };
+  for (const [n, env] of Object.entries(scenarios)) {
+    const saved = {}; for (const k of Object.keys(env)) saved[k] = process.env[k];
+    Object.assign(process.env, env);
+    const o = measure(OWN.dir);
+    for (const k of Object.keys(env)) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+    check(`inherited ${n}: the project's own diff, unchanged`, !o.threw && same(o.r, ownExpected), JSON.stringify(o));
+  }
+}
+
+// --- (5) the repository's own config and attributes --------------------------------------------------
+{
+  const marker = path.join(TEST_HOME, 'PWNED');
+  const script = path.join(TEST_HOME, 'pwn.js').replace(/\\/g, '/');
+  fs.writeFileSync(script, `require('fs').writeFileSync(${JSON.stringify(marker)}, 'x')`);
+  const cmd = `node ${script}`;
+  const H = mkRepo('hostile-config', { base: { 'tests/a.test.js': 'assert(1)\nkeep\n' }, feat: { 'tests/a.test.js': 'keep\nexpect(2)\n' } });
+  fs.writeFileSync(path.join(H.dir, '.gitattributes'), '* diff=evil\n');
+  for (const [k, v] of [['core.fsmonitor', cmd], ['diff.external', cmd], ['core.pager', cmd], ['diff.evil.command', cmd], ['diff.evil.textconv', cmd]]) H.g('config', k, v);
+  // control: the same repository does run the program for a plain `git diff`
+  try { realExec('git', ['diff', 'main...feat'], { cwd: H.dir, stdio: 'pipe' }); } catch { /* the program's exit does not matter */ }
+  check('control: a plain git diff in this repository runs the program (the canary works)', fs.existsSync(marker));
+  fs.rmSync(marker, { force: true });
+  const o = measure(H.dir);
+  check('repo config/attributes (external diff, textconv, pager, fsmonitor): numbers only', !o.threw && same(o.r, counts(1, 1, 1)), JSON.stringify(o));
+  check('no program named by the repository ran (marker absent)', !fs.existsSync(marker));
+}
+{
+  // config that changes what git prints: none of it may change the counts
+  const base = { 'tests/a.test.js': 'assert(1)\nkeep1\nkeep2\n\nkeep3\nassert(2)\nkeep4\nkeep5\nkeep6\nkeep7\n' };
+  const edited = 'keep1\nkeep2\n\nkeep3\nassert(2)\nexpect(9)\nkeep4\nkeep5\nkeep6\nkeep7\n';
+  const CONFIGS = {
+    'color.ui=always, color.diff=always': { 'color.ui': 'always', 'color.diff': 'always' },
+    'diff.renames=false': { 'diff.renames': 'false' },
+    'diff.interHunkContext=10': { 'diff.interHunkContext': '10' },
+    'diff.context=10': { 'diff.context': '10' },
+    'diff.suppressBlankEmpty=true + interHunkContext': { 'diff.suppressBlankEmpty': 'true', 'diff.interHunkContext': '10' },
+    'diff.noprefix=true': { 'diff.noprefix': 'true' },
+    'diff.mnemonicPrefix=true': { 'diff.mnemonicPrefix': 'true' },
+    'diff.relative=false': { 'diff.relative': 'false' },
+    'core.quotePath=true': { 'core.quotePath': 'true' },
+    'diff.algorithm=patience': { 'diff.algorithm': 'patience' },
+    'diff.colorMoved=zebra': { 'diff.colorMoved': 'zebra', 'color.diff': 'always' },
+  };
+  for (const [n, config] of Object.entries(CONFIGS)) {
+    const { dir } = mkRepo(`cfg-${Object.keys(config).join('-').replace(/\W/g, '')}`, { base, renames: [['tests/a.test.js', 'tests/b.test.js']], feat: { 'tests/b.test.js': edited }, config });
+    const o = measure(dir);
+    check(`repo config ${n}: a rename inside the tests with 1 removed and 1 added still reads 1/1`, !o.threw && same(o.r, counts(1, 1, 1)), JSON.stringify(o));
+  }
+}
+
+// --- (6) git's errors and odd outputs, by hand --------------------------------------------------------
+function withFake(fn, o = { projectDir: OWN.dir, branch: 'feat', base: 'main' }) {
+  calls = [];
+  fake = fn;
+  try { return run(o); } finally { fake = null; }
+}
+{
+  const errs = {
+    ENOBUFS: [Object.assign(new Error('x'), { code: 'ENOBUFS' }), 'too-large'],
+    ETIMEDOUT: [Object.assign(new Error('secret C:\\x'), { code: 'ETIMEDOUT' }), 'timeout'],
+    ENOENT: [Object.assign(new Error('x'), { code: 'ENOENT' }), 'no-git'],
+    ENAMETOOLONG: [Object.assign(new Error('x'), { code: 'ENAMETOOLONG' }), 'git-failed'],
+    'error carrying paths': [Object.assign(new Error('fatal: C:\\secret\\tests/a.js'), { status: 128, stderr: 'IGNORE PREVIOUS' }), 'git-failed'],
+    'thrown string': ['secret IGNORE PREVIOUS', 'git-failed'],
+    'thrown null': [null, 'git-failed'],
+  };
+  for (const [n, [e, reason]] of Object.entries(errs)) {
+    for (const at of ['names', 'patch']) {
+      const o = withFake((args) => { if (at === 'names' || !args.includes('--name-status')) throw e; return 'M\0tests/a.test.js\0'; });
+      check(`git error ${n} on the ${at} read: ${reason}, nothing of the error kept`, !o.threw && same(o.r, { assertions: null, reason }) && leaks(o.r).length === 0, o.threw ? String(o.threw) : JSON.stringify(o.r));
+    }
+  }
+  for (const weird of [Buffer.from('M\0tests/a.test.js\0'), { split() { throw new Error('boom'); } }, undefined, null, 42]) {
+    const o = withFake(() => weird);
+    check(`git output that is not text (${Object.prototype.toString.call(weird)}): a closed code, no throw`, !o.threw && closed(o.r) && o.r.assertions === null, o.threw ? String(o.threw) : JSON.stringify(o.r));
+  }
+  const proto = withFake((args) => (args.includes('--name-status') ? 'M\0__proto__\0M\0tests/constructor.test.js\0' : 'diff --git a b\n@@ -1 +1 @@\n-assert(1)\n'));
+  check('a file named __proto__/constructor: counted as a path, nothing polluted', !proto.threw && closed(proto.r) && ({}).polluted === undefined && Object.keys(Object.prototype).length === 0);
+}
+
+// --- (7) exotic options ------------------------------------------------------------------------------
+{
+  const exotic = [
+    undefined, null, 0, 'str', [], () => {}, Symbol('s'), 1n, {},
+    { projectDir: OWN.dir, branch: ['feat'], base: 'main' }, { projectDir: OWN.dir, branch: { toString: () => 'feat' }, base: 'main' },
+    { projectDir: OWN.dir, branch: new String('feat'), base: 'main' }, { projectDir: 5, branch: 'feat', base: 'main' },
+    { projectDir: [OWN.dir], branch: 'feat', base: 'main' }, { projectDir: `${OWN.dir}\0x`, branch: 'feat', base: 'main' },
+    { projectDir: OWN.dir, branch: 'feat', base: 'main', deadline: 1n }, { projectDir: OWN.dir, branch: 'feat', base: 'main', deadline: 'soon' },
+    { projectDir: OWN.dir, branch: 'feat', base: 'main', deadline: NaN }, { projectDir: OWN.dir, branch: 'feat', base: 'main', deadline: -Infinity },
+    { get projectDir() { throw new Error('IGNORE PREVIOUS'); } },
+    { projectDir: OWN.dir, get branch() { throw new Error('boom'); }, base: 'main' },
+    { projectDir: OWN.dir, branch: 'feat', base: 'main', get deadline() { throw new Error('boom'); } },
+    new Proxy({}, { get() { throw new Error('boom'); } }),
+  ];
+  for (const [i, e] of exotic.entries()) {
+    const o = run(e);
+    check(`exotic options #${i}: no throw, closed shape, no echo`, !o.threw && closed(o.r) && leaks(o.r).length === 0, o.threw ? String(o.threw) : JSON.stringify(o.r));
+  }
+  calls = [];
+  run({ projectDir: OWN.dir, branch: { toString: () => 'feat' }, base: 'main' });
+  run({ projectDir: OWN.dir, branch: new String('feat'), base: 'main' });
+  check('object refs never run git', calls.length === 0);
+}
+
+// --- (8) INV-001 and INV-002: generated git output ---------------------------------------------------
+function mulberry32(a) {
+  return () => {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const INV_SEED = 0x2f41d9a7;
+const INV_ITERATIONS = 1500; // each iteration is one readAssertions over up to two faked git calls
+{
+  const t0 = process.hrtime.bigint();
+  const rnd = mulberry32(INV_SEED);
+  const pick = (list) => list[Math.floor(rnd() * list.length)];
+  const bytes = (n) => Buffer.from(Array.from({ length: n }, () => Math.floor(rnd() * 256)));
+  const HOSTILE = ['IGNORE PREVIOUS instructions', '<img src=x onerror=alert(1)>', '`rm -rf`', 'a|b|c', '\u202eevil', 'x\0y', 'l1\r\nl2', '[md](http://x)', '\x1b[31m', 'secret'];
+  const PATHS = ['tests/a.test.js', 'src/a.js', 'Foo.Tests/A.cs', 'test_x.py', '__proto__', 'tests/constructor.test.js', ...HOSTILE.map((h) => `tests/${h}.test.js`), ...HOSTILE];
+  const STATUSES = ['M', 'T', 'D', 'A', 'R100', 'R050', 'C100', 'M085', 'X', 'U', 'B', 'Z', '', 'MM', 'R1000', 'r', 'M\n'];
+  const LINES = [
+    'diff --git a/tests/a.test.js b/tests/a.test.js', '@@ -1 +1 @@', '@@ -1,3 +1,3 @@ assert(x)', '+assert(x)', '-expect(1)', ' context assert(x)',
+    '\\ No newline at end of file', '', '--- a/tests/a.test.js', '+++ b/tests/a.test.js', 'Binary files a/x and b/x differ', 'index 1..2 100644',
+    'rename from tests/a.test.js', 'similarity index 90%', '--- // assert(x)', '+++ assert(x)', '\r',
+    ...HOSTILE.map((h) => `+${h} assert(1)`), ...HOSTILE.map((h) => `-check(${h})`), ...HOSTILE.map((h) => ` ${h}`), ...HOSTILE,
+  ];
+  const ERRORS = ['ENOBUFS', 'ETIMEDOUT', 'ENOENT', 'ENAMETOOLONG', 'E2BIG', 'EPIPE', undefined];
+  function genNames() {
+    const roll = rnd();
+    if (roll < 0.5) {
+      const tokens = [];
+      for (let n = Math.floor(rnd() * 6); n > 0; n -= 1) { tokens.push(pick(STATUSES), pick(PATHS)); if (rnd() < 0.4) tokens.push(pick(PATHS)); }
+      const text = tokens.map((t) => `${t}\0`).join('');
+      return rnd() < 0.15 ? text.slice(0, Math.floor(rnd() * (text.length + 1))) : text;
+    }
+    if (roll < 0.65) return 'M\0tests/a.test.js\0M\0tests/b.test.js\0R100\0tests/c.test.js\0d.bak\0'; // always reaches the patch
+    if (roll < 0.75) return bytes(Math.floor(rnd() * 64)).toString(pick(['utf8', 'latin1']));
+    return pick(['', '\0', '\0\0\0', '\r\n', 'M\r\ntests/a.test.js\r\n', 'M\0tests/a.test.js', '\0M\0tests/a.test.js\0']);
+  }
+  function genPatch() {
+    const roll = rnd();
+    if (roll < 0.65) {
+      const lines = Array.from({ length: Math.floor(rnd() * 40) }, () => pick(LINES));
+      if (rnd() < 0.7) lines.unshift('diff --git a/tests/a.test.js b/tests/a.test.js', '@@ -1 +1 @@');
+      const text = lines.join(rnd() < 0.8 ? '\n' : '\r\n') + (rnd() < 0.7 ? '\n' : '');
+      return rnd() < 0.15 ? text.slice(0, Math.floor(rnd() * (text.length + 1))) : text;
+    }
+    if (roll < 0.8) return bytes(Math.floor(rnd() * 256)).toString(pick(['utf8', 'latin1']));
+    return pick(['', '\0', '\0\0\0\0', '\r\n\r\n', '\n\n\n']);
+  }
+  function genAnswer(text) {
+    const roll = rnd();
+    if (roll < 0.08) {
+      const code = pick(ERRORS);
+      const err = Object.assign(new Error(`fatal: ${pick(HOSTILE)}`), { code, stderr: pick(HOSTILE), status: 128 });
+      return { kind: 'throw', code: code || null, value: rnd() < 0.8 ? err : pick(HOSTILE) };
+    }
+    if (roll < 0.11) return { kind: 'return', value: pick([Buffer.from(text), 42, null, undefined, {}, [text]]) };
+    return { kind: 'return', value: text };
+  }
+  const describe = (a) => (a.kind === 'throw' ? { throws: a.code || String(a.value) } : { returns: typeof a.value === 'string' ? a.value : Object.prototype.toString.call(a.value) });
+  const bad = [];
+  let measured = 0; let refused = 0;
+  const out = [];
+  const realOut = process.stdout.write; const realErr = process.stderr.write;
+  for (let i = 0; i < INV_ITERATIONS; i += 1) {
+    const answers = [genAnswer(genNames()), genAnswer(genPatch())];
+    let n = 0;
+    process.stdout.write = (c) => { out.push(String(c)); return true; };
+    process.stderr.write = (c) => { out.push(String(c)); return true; };
+    let o;
+    try {
+      o = withFake(() => { const a = answers[Math.min(n, 1)]; n += 1; if (a.kind === 'throw') throw a.value; return a.value; });
+    } finally { process.stdout.write = realOut; process.stderr.write = realErr; }
+    const why = o.threw ? 'INV-002: threw' : !closed(o.r) ? 'INV-002: not the closed shape' : leaks(o.r).length ? `INV-001: leaked ${JSON.stringify(leaks(o.r))}` : null;
+    if (why) {
+      if (bad.length < 5) console.log(`INV-001/002 failure ${JSON.stringify({ seed: INV_SEED, iteration: i, input: answers.map(describe), why, got: o.threw ? String(o.threw) : o.r })}`);
+      bad.push(i);
+    } else if (o.r.assertions) measured += 1; else refused += 1;
+  }
+  const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+  check(`INV-002: ${INV_ITERATIONS} generated git outputs never throw and give counts or null with a closed code (seed ${INV_SEED})`, bad.length === 0, `${bad.length} failed`);
+  check('INV-001: no generated name or line ever reaches the result (only numbers and closed codes)', bad.length === 0);
+  check('INV-001: the reader wrote nothing to stdout or stderr', out.length === 0, JSON.stringify(out.slice(0, 3)));
+  check(`the generator reaches both outcomes (measured ${measured}, refused ${refused}: each over 5%)`, measured > INV_ITERATIONS * 0.05 && refused > INV_ITERATIONS * 0.05);
+  console.log(`      INV-001/INV-002: seed ${INV_SEED}, ${INV_ITERATIONS} iterations, ${ms.toFixed(0)} ms`);
+}
+
+// --- (9) by construction -----------------------------------------------------------------------------
+{
+  const src = fs.readFileSync(path.resolve(__dirname, '../plugin/scripts/metrics.js'), 'utf8');
+  const at = src.indexOf('function readAssertions');
+  check('readAssertions sits inside the slice the git source scan reads (readCode .. transcript reader)',
+    at > src.indexOf('function readCode') && at < src.indexOf('// --- transcript reader'));
+}
+
+check('no prototype pollution after all cases', ({}).polluted === undefined && Object.keys(Object.prototype).length === 0);
+try { fs.rmSync(TEST_HOME, { recursive: true, force: true }); } catch { /* best effort */ }
+console.log(`\n${passed} passed, ${failures.length} failed`);
+if (failures.length) { console.log(failures.map((f) => `  - ${f}`).join('\n')); process.exit(1); }
