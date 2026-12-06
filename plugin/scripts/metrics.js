@@ -1147,6 +1147,7 @@ function collect(options) {
       readPlanTasks: pick('readPlanTasks', readPlanTasks),
       readQuestions: pick('readQuestions', readQuestionsFile),
       readCode: pick('readCode', readCode),
+      readAssertions: pick('readAssertions', readAssertions),
       readTokens: pick('readTokens', readTokens),
     };
 
@@ -1177,6 +1178,12 @@ function collect(options) {
     const base = isObject(resolved) ? resolved.base : null;
     const codeResult = plain(() => readers.readCode({ projectDir, branch: state.branch, base }));
     const code = isObject(codeResult) && isObject(codeResult.code) ? codeResult.code : null;
+
+    // the assertion lines (plan T8, FR-013): the same branch and base, after code and before the
+    // tokens; its git calls get GIT_TIMEOUT_MS at most, and never more than is left of the budget
+    // (FR-019). The row keeps removed/added: `files` is the command's, for the PR.
+    const assertionResult = plain(() => readers.readAssertions({ projectDir, branch: state.branch, base, deadline: Math.min(Date.now() + CONSTANTS.GIT_TIMEOUT_MS, started + CONSTANTS.BUDGET_MS) }));
+    const counted = isObject(assertionResult) && isObject(assertionResult.assertions) ? assertionResult.assertions : null;
 
     // tokens last: they are the slow source and get whatever is left of the budget
     const budgetMs = Math.max(0, CONSTANTS.BUDGET_MS - (Date.now() - started));
@@ -1212,8 +1219,8 @@ function collect(options) {
       agent: usable && isObject(tokenResult.agent) ? tokenResult.agent : null,
       // FR-029: health's two closed-shape fields; the probe below re-checks whatever came
       guards: isObject(health.guards) ? health.guards : null,
-      // measured from git by plan T8; never read from the state.json's health
-      assertions: null,
+      // measured from git just above (plan T8); never read from the state.json's health
+      assertions: counted ? { removed: counted.removed, added: counted.added } : null,
       invariants: isObject(health.invariants) ? health.invariants : null,
     };
 
@@ -2479,6 +2486,7 @@ const CLI_USAGE = [
   '       metrics.js summary --slug <run> [--project-dir <dir>]',
   '       metrics.js paperclip --issue <n> [--paperclip-issue <id>] [--project-dir <dir>]',
   '       metrics.js backfill [--project-dir <dir>]',
+  '       metrics.js assertions --slug <run> [--project-dir <dir>]',
   '',
 ].join('\n');
 
@@ -2581,6 +2589,7 @@ function runCommand(argv, projectDir) {
     // plan T12, below: asynchronous (HTTP), so this one returns a promise; it never rejects
     if (args[0] === 'paperclip') return paperclipCommand(args.slice(1), projectDir, exit);
     if (args[0] === 'backfill') return backfillCommand(args.slice(1), projectDir, exit); // plan T13, below
+    if (args[0] === 'assertions') return assertionsCommand(args.slice(1), projectDir, exit); // run verificacao-formal-invariantes, plan T8, below
     if (args[0] !== 'loop-result') return exit(2, process.stderr, CLI_USAGE);
     if (metricsOff(process.env)) return exit(0, process.stdout, 'metrics: disabled loop-result\n');
     const code = appendLoopResult(projectDir, args.slice(1));
@@ -2806,14 +2815,22 @@ function inRunWindow(row, window) {
   }
 }
 
-/** The run's window `{ startedAt, closedAt, startMs, endMs }` from its state.json (runWindowOf,
- *  both ends known), or `{ code }` (`bad-state`, `no-window`, `unsafe-path`). */
-function runWindow(projectDir, stateDir, slug) {
+/** Run `slug`'s state.json as `{ state }`, or `{ code }`: `unsafe-path` unless it is inside the
+ *  state folder and the project with no link on the way, `bad-state` unless readSmallObject reads a
+ *  plain object from it (a plain file, capped, never echoed). Shared by the on-demand commands. */
+function runState(projectDir, stateDir, slug) {
   const statePath = path.join(stateDir, slug, 'state.json');
   if (!isInside(stateDir, statePath) || !isInside(projectDir, statePath) || crossesLink(projectDir, statePath)) return { code: 'unsafe-path' };
   const state = readSmallObject(projectDir, statePath);
-  if (!state) return { code: 'bad-state' };
-  const { startMs, endMs } = runWindowOf(state, Date.now());
+  return state ? { state } : { code: 'bad-state' };
+}
+
+/** The run's window `{ startedAt, closedAt, startMs, endMs }` from its state.json (runWindowOf,
+ *  both ends known), or `{ code }` (`bad-state`, `no-window`, `unsafe-path`). */
+function runWindow(projectDir, stateDir, slug) {
+  const read = runState(projectDir, stateDir, slug);
+  if (read.code) return { code: read.code };
+  const { startMs, endMs } = runWindowOf(read.state, Date.now());
   if (startMs === null || endMs === null || startMs > endMs) return { code: 'no-window' };
   return { startedAt: new Date(startMs).toISOString(), closedAt: new Date(endMs).toISOString(), startMs, endMs };
 }
@@ -3485,6 +3502,61 @@ function backfillCommand(args, projectDir, exit) {
 }
 
 Object.assign(module.exports, { backfillLoops });
+
+// --- metrics.js assertions: the assertion lines a branch took out of its tests, before the PR ------
+// (run verificacao-formal-invariantes, spec 261206 FR-013, FR-014, FR-019..FR-021; plan T8)
+//
+//   node plugin/scripts/metrics.js assertions --slug <run> [--project-dir <dir>]
+//   -> assertions: removed <n>, added <n>, files <n>      or      metrics: <code> assertions
+//
+// WHY a command and not only the close: the close measures after `phase: "done"`, when the PR is
+// already open. An agent that loosened a test until it went green is the one thing no agent can be
+// asked to report on itself (story 2), so the orchestrator runs this before it opens the PR and puts
+// the three numbers - or the code - in the `## Found` section (FR-021, SKILL.md section 8b). The
+// close then records the same reader's removed/added in the metrics.jsonl row (collect, above).
+//
+// The run's branch is state.json's `branch` and the base is diffBase's (FR-014): the code block's
+// own answers, so the two blocks never measure different diffs. It runs on a run still going.
+//
+// Trust: the configuration and the state.json are the repository's files, and git's output is the
+// branch author's text. So: TASK_FLOW_METRICS=off first, nothing read; the arguments all or nothing
+// (time's two flags), else the usage and exit 2; the state.json through runState (contained, no
+// link, a plain capped file), of which only an own `branch` is read - not a string is `no-branch`,
+// out of isSafeRef's shape is `bad-ref` BEFORE diffBase, so a hostile branch never gets git to run
+// at all; then readAssertions with its own BUDGET_MS. It prints one of two fixed lines: three
+// integers, or a code of the closed set the readers answer with (bad-config, bad-state,
+// unsafe-path, no-branch, no-base, bad-ref, timeout, too-large, no-git, git-failed,
+// unreadable-output, internal) - never a path, a ref or a byte of the diff (FR-019, INV-001).
+// Exit 0 either way (FR-020: information, never a gate). It writes nothing.
+
+/** The three counts of run `slug` as `{ counts }`, or `{ code }`. Reads only; never throws. */
+function assertionsOf(projectDir, slug) {
+  try {
+    const config = stateConfig(projectDir);
+    if (!config) return { code: 'bad-config' };
+    const read = runState(projectDir, config.stateDir, slug);
+    if (read.code) return { code: read.code };
+    const branch = ownValue(read.state, 'branch');
+    if (typeof branch !== 'string') return { code: 'no-branch' };
+    if (!isSafeRef(branch)) return { code: 'bad-ref' };
+    const resolved = diffBase(projectDir, config);
+    if (resolved.base === null) return { code: resolved.reason };
+    const measured = readAssertions({ projectDir, branch, base: resolved.base });
+    return measured.assertions ? { counts: measured.assertions } : { code: measured.reason };
+  } catch {
+    return { code: 'internal' };
+  }
+}
+
+/** runCommand's `assertions`, the shape of timeCommand: the switch first (metricsOff: nothing read),
+ *  then the arguments (all or nothing: the usage and 2), then one of the two lines, exit 0. */
+function assertionsCommand(args, projectDir, exit) {
+  if (metricsOff(process.env)) return exit(0, process.stdout, 'metrics: disabled assertions\n');
+  const given = parseFlags(args, TIME_FLAGS); // the same two flags as time
+  if (!given || !given.has('--slug') || typeof projectDir !== 'string' || !path.isAbsolute(projectDir)) return exit(2, process.stderr, CLI_USAGE);
+  const { counts: n, code } = assertionsOf(projectDir, given.get('--slug'));
+  return exit(0, process.stdout, n ? `assertions: removed ${n.removed}, added ${n.added}, files ${n.files}\n` : `metrics: ${code} assertions\n`);
+}
 
 // --- closeRun and the CLI (spec R3, R4, R9; plan T7) -----------------------------------------------
 //

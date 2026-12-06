@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Functional tests for readAssertions in plugin/scripts/metrics.js (run verificacao-formal-invariantes,
 // plan T6; spec 261206 FR-015, FR-017, FR-018, FR-019, FR-020; story 2, scenarios 1-4 and 6 at the
-// reader's level), and the generated-input test of INV-003.
+// reader's level), and the generated-input test of INV-003. Plan T8 adds the `metrics.js assertions`
+// command and the close's `assertions` block on top of it (FR-013, FR-014, FR-020; scenarios 1 and 5).
 //
 // Real git against throwaway repositories made here with `git fast-import` (HOME redirected, no
 // system config, no checkout): the blobs are exactly the bytes written - no autocrlf, no filters -
@@ -34,7 +35,7 @@ const realExec = cp.execFileSync;
 let calls = [];
 let fake = null; // (args, opts) => output | throws; null = real git
 cp.execFileSync = (file, args, opts) => { calls.push({ file, args, opts }); return fake ? fake(args, opts) : realExec(file, args, opts); };
-const { readAssertions, ASSERTION_PATTERNS, CONSTANTS } = require('../plugin/scripts/metrics.js');
+const { readAssertions, ASSERTION_PATTERNS, CONSTANTS, runCommand, closeRun } = require('../plugin/scripts/metrics.js');
 cp.execFileSync = realExec; // the test's own git stays unspied; metrics keeps the spy
 
 let passed = 0;
@@ -320,6 +321,145 @@ function withFake(names, patch) {
 
 // --- the patterns are a named, frozen constant (FR-017) ----------------------------------------------
 check('ASSERTION_PATTERNS is exported and frozen', !!ASSERTION_PATTERNS && Object.isFrozen(ASSERTION_PATTERNS));
+
+// --- the `assertions` command and the close (plan T8; FR-013, FR-014, FR-020; story 2, scenarios 1, 5) --
+// The command end to end in a child process (the real CLI), and in this process through runCommand
+// where "git did not run" and "nothing was read" have to be facts (the spy, and a count of fs reads).
+delete process.env.TASK_FLOW_METRICS;
+const METRICS = path.resolve(__dirname, '../plugin/scripts/metrics.js');
+const RUN = 'my-run';
+const runState = (extra) => ({
+  task: RUN, mode: 'auto', phase: 'done', status: 'done', created: '2026-12-06', updated: '2026-12-06T12:00:00Z',
+  phaseChangedAt: '2026-12-06T12:00:00Z', startedAt: '2026-12-06T09:00:00Z', branch: 'feat', ...extra,
+});
+const putFile = (file, content) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content)); };
+/** Repository `dir` as a task-flow project: its configuration (`branches.from` when `from`) and run RUN's state.json. */
+function makeProject(dir, { from = 'main', state = runState() } = {}) {
+  putFile(path.join(dir, '.claude', 'task-flow.json'), { docsDir: 'docs', language: 'PT-PT', tasksFile: 'tasks.md', ...(from ? { branches: { from } } : {}) });
+  putFile(path.join(dir, 'docs', 'tasks.md'), '# tasks\n');
+  if (state !== null) putFile(path.join(dir, '.claude', 'task-flow', RUN, 'state.json'), state);
+  return dir;
+}
+const cli = (dir, env = {}) => cp.spawnSync(process.execPath, [METRICS, 'assertions', '--slug', RUN, '--project-dir', dir], { encoding: 'utf8', env: { ...process.env, ...env } });
+/** Every file under `dir` (.git included) with its size, mtime and bytes. */
+function snapshot(dir) {
+  const out = [];
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      const s = fs.lstatSync(p);
+      if (e.isDirectory()) { out.push(`${p}/`); walk(p); } else out.push(`${p}|${s.size}|${s.mtimeMs}|${fs.readFileSync(p).toString('base64')}`);
+    }
+  };
+  walk(dir);
+  return out.sort().join('\n');
+}
+const FS_READS = ['readFileSync', 'readSync', 'openSync', 'lstatSync', 'statSync', 'readdirSync', 'opendirSync', 'existsSync'];
+/** runCommand in this process: its exit code, what it wrote, how many git calls and fs reads it made. */
+function inProcess(argv, projectDir, env = {}) {
+  const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, env);
+  const out = []; const err = []; let reads = 0;
+  const realOut = process.stdout.write; const realErr = process.stderr.write;
+  const realFs = Object.fromEntries(FS_READS.map((f) => [f, fs[f]]));
+  process.stdout.write = (c) => { out.push(String(c)); return true; };
+  process.stderr.write = (c) => { err.push(String(c)); return true; };
+  for (const f of FS_READS) fs[f] = (...a) => { reads += 1; return realFs[f](...a); };
+  calls = [];
+  let code;
+  try { code = runCommand(argv, projectDir); } finally {
+    Object.assign(fs, realFs);
+    process.stdout.write = realOut; process.stderr.write = realErr; process.exitCode = undefined;
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+  return { code, out: out.join(''), err: err.join(''), git: calls.length, reads };
+}
+const historyRow = (dir) => JSON.parse(fs.readFileSync(path.join(dir, '.claude', 'task-flow', 'metrics.jsonl'), 'utf8').split('\n')[0]);
+const SCENARIO1 = {
+  base: { 'tests/a.test.js': 'const x = 1;\nassert(x === 1);\nexpect(x).toBe(1);\ncheck("keep", true);\n' },
+  feat: { 'tests/a.test.js': 'const x = 1;\ncheck("keep", true);\nassert(x);\nassert(x > 0);\nexpect(x).toBeTruthy();\nexpect(x).not.toBe(2);\ncheck("new", x === 1);\n' },
+};
+{
+  const dir = makeProject(mkRepo('cmd-scenario1', SCENARIO1));
+  const before = snapshot(dir);
+  const res = cli(dir);
+  check('T8 scenario 1: the CLI prints one line with the three counts, exit 0', res.status === 0 && res.stdout === 'assertions: removed 2, added 5, files 1\n' && res.stderr === '', JSON.stringify([res.status, res.stdout, res.stderr]));
+  check('T8 scenario 1: the project folder (.git included) is byte for byte the same afterwards', snapshot(dir) === before);
+  const inp = inProcess(['assertions', '--slug', RUN], dir);
+  check('T8 scenario 1 in process: the same line on stdout, exit 0, two git calls', inp.code === 0 && inp.out === 'assertions: removed 2, added 5, files 1\n' && inp.err === '' && inp.git === 2, JSON.stringify(inp));
+  check('T8 the command writes nothing in process either', snapshot(dir) === before);
+  const closed = closeRun({ projectDir: dir, slug: RUN, env: {} });
+  const row = historyRow(dir);
+  check('T8 the close writes the counts in the v 2 row as { removed, added }', closed.code === 'closed' && row.v === 2 && JSON.stringify(row.assertions) === '{"removed":2,"added":5}', JSON.stringify([closed, row.assertions]));
+}
+{
+  // scenario 5: no branches.from, the clone's local origin/HEAD is the base
+  const dir = makeProject(mkRepo('cmd-origin-head', SCENARIO1), { from: null });
+  realExec('git', ['update-ref', 'refs/remotes/origin/main', 'main'], { cwd: dir });
+  realExec('git', ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main'], { cwd: dir });
+  const res = cli(dir);
+  check('T8 scenario 5: without branches.from, the local origin/HEAD is the base', res.status === 0 && res.stdout === 'assertions: removed 2, added 5, files 1\n', JSON.stringify([res.status, res.stdout, res.stderr]));
+}
+{
+  const dir = makeProject(mkRepo('cmd-no-base', SCENARIO1), { from: null });
+  const res = cli(dir);
+  check('T8 scenario 5: neither branches.from nor origin/HEAD -> `metrics: no-base assertions`, exit 0', res.status === 0 && res.stdout === 'metrics: no-base assertions\n' && res.stderr === '', JSON.stringify([res.status, res.stdout, res.stderr]));
+  const closed = closeRun({ projectDir: dir, slug: RUN, env: {} });
+  check('T8 scenario 5, no base: the close row has assertions null', closed.code === 'closed' && historyRow(dir).assertions === null, JSON.stringify(closed));
+}
+{
+  const dir = makeProject(mkRepo('cmd-no-branch', SCENARIO1), { state: runState({ branch: undefined }) });
+  const res = cli(dir);
+  check('T8 scenario 5: no branch in state.json -> `metrics: no-branch assertions`, exit 0', res.status === 0 && res.stdout === 'metrics: no-branch assertions\n' && res.stderr === '', JSON.stringify([res.status, res.stdout, res.stderr]));
+  const closed = closeRun({ projectDir: dir, slug: RUN, env: {} });
+  check('T8 scenario 5, no branch: the close row has assertions null', closed.code === 'closed' && historyRow(dir).assertions === null, JSON.stringify(closed));
+  for (const [name, branch] of [['a number', 7], ['an object', { name: 'feat' }], ['null', null], ['an array', ['feat']]]) {
+    makeProject(dir, { state: runState({ branch }) });
+    const r = inProcess(['assertions', '--slug', RUN], dir);
+    check(`T8 a branch that is ${name} -> no-branch, git never runs`, r.code === 0 && r.out === 'metrics: no-branch assertions\n' && r.git === 0, JSON.stringify(r));
+  }
+}
+{
+  const dir = makeProject(mkRepo('cmd-codes', SCENARIO1));
+  for (const value of ['off', 'OFF', 'Off']) {
+    const r = inProcess(['assertions', '--slug', RUN], dir, { TASK_FLOW_METRICS: value });
+    check(`T8 TASK_FLOW_METRICS=${value}: \`metrics: disabled assertions\`, exit 0, no git, no file read`, r.code === 0 && r.out === 'metrics: disabled assertions\n' && r.err === '' && r.git === 0 && r.reads === 0, JSON.stringify(r));
+  }
+  const offCli = cli(dir, { TASK_FLOW_METRICS: 'off' });
+  check('T8 TASK_FLOW_METRICS=off through the CLI: disabled, exit 0', offCli.status === 0 && offCli.stdout === 'metrics: disabled assertions\n');
+  const offBad = inProcess(['assertions', '--frobnicate'], null, { TASK_FLOW_METRICS: 'off' });
+  check('T8 TASK_FLOW_METRICS=off is checked before the arguments', offBad.code === 0 && offBad.out === 'metrics: disabled assertions\n', JSON.stringify(offBad));
+  const gateOff = inProcess(['assertions', '--slug', RUN], dir, { TASK_FLOW_GATE: 'off' });
+  check('T8 TASK_FLOW_GATE=off does not switch the command off', gateOff.out === 'assertions: removed 2, added 5, files 1\n', JSON.stringify(gateOff));
+
+  const usage = [
+    ['no --slug', ['assertions'], dir], ['a slug with traversal', ['assertions', '--slug', '../evil'], dir], ['--slug without a value', ['assertions', '--slug'], dir],
+    ['--slug twice', ['assertions', '--slug', RUN, '--slug', RUN], dir], ['an unknown flag', ['assertions', '--slug', RUN, '--branch', 'evil'], dir],
+    ['a stray argument', ['assertions', 'evil', '--slug', RUN], dir], ['no project folder', ['assertions', '--slug', RUN], null], ['a relative project folder', ['assertions', '--slug', RUN], 'evil'],
+  ];
+  for (const [name, argv, project] of usage) {
+    const r = inProcess(argv, project);
+    check(`T8 usage error (${name}): exit 2, the fixed usage on stderr, nothing echoed, no git`, r.code === 2 && /^usage: metrics\.js /.test(r.err) && r.out === '' && !r.err.includes('evil') && r.git === 0, JSON.stringify(r));
+  }
+  const help = inProcess(['assertions'], dir).err;
+  check('T8 the usage text names the command and its two flags', help.includes('metrics.js assertions --slug <run> [--project-dir <dir>]'), JSON.stringify(help));
+
+  const noConfig = path.join(TEST_HOME, 'cmd-no-config');
+  fs.mkdirSync(noConfig);
+  check('T8 a folder without .claude/task-flow.json -> bad-config', inProcess(['assertions', '--slug', RUN], noConfig).out === 'metrics: bad-config assertions\n');
+  check('T8 a run without a state.json -> bad-state', inProcess(['assertions', '--slug', 'no-such-run'], dir).out === 'metrics: bad-state assertions\n');
+  putFile(path.join(dir, '.claude', 'task-flow', RUN, 'state.json'), '{ "branch": "feat", ');
+  check('T8 a state.json that is not JSON -> bad-state', inProcess(['assertions', '--slug', RUN], dir).out === 'metrics: bad-state assertions\n');
+  makeProject(dir, { state: runState({ branch: 'nope' }) });
+  check('T8 a branch the repository does not have -> git-failed', inProcess(['assertions', '--slug', RUN], dir).out === 'metrics: git-failed assertions\n');
+  makeProject(dir, { state: runState({ branch: 'a..b' }) });
+  const badRef = inProcess(['assertions', '--slug', RUN], dir);
+  check('T8 a branch out of shape -> bad-ref', badRef.out === 'metrics: bad-ref assertions\n', JSON.stringify(badRef));
+  makeProject(dir, { from: '-x' });
+  check('T8 a branches.from out of shape -> bad-ref (diffBase)', inProcess(['assertions', '--slug', RUN], dir).out === 'metrics: bad-ref assertions\n');
+  makeProject(dir, { state: runState({ phase: 'build', status: 'running' }) });
+  check('T8 a run still going is measured too (the command runs before the PR)', inProcess(['assertions', '--slug', RUN], dir).out === 'assertions: removed 2, added 5, files 1\n');
+}
 
 // --- INV-003: generated diffs ------------------------------------------------------------------------
 function mulberry32(a) {
