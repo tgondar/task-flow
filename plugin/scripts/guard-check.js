@@ -25,7 +25,8 @@
 //
 // What it asks git, all through metrics.js `runGit` (no shell; fsmonitor, external diff and
 // pager off; every inherited GIT_* dropped; stderr ignored; timeout and maxBuffer):
-//   1. `rev-parse --show-prefix`: is this a work tree, and where the project folder sits in it;
+//   1. `rev-parse --show-toplevel --show-prefix`: is this a work tree, is it the one git
+//      discovers from the project folder (`ownWorkTree`), and where the project folder sits in it;
 //   2. `status --porcelain=v1 -z --untracked-files=no`, against a scratch copy of the index
 //      that makes git compare every tracked file's content (`scratchStatus`), never trusting
 //      the stat cache; then `ls-files -v` over the whole index for hidden entries: tracked
@@ -153,6 +154,23 @@ function scratchStatus(projectDir, args) {
   }
 }
 
+/** Is the work tree git answers about (`--show-toplevel`) the folder git discovers from the
+ *  project folder by itself - the nearest one, the project folder included, that holds a `.git`?
+ *  `core.worktree` in the repository's config (an agent can write it) would otherwise point git
+ *  at another folder, and a clean copy there is what `status` would compare: measured `clean`
+ *  with the planted edit in the project, both with the copy elsewhere and with it in the folder
+ *  above. Submodules and linked worktrees keep a `.git` (a file) at their own root, so they pass.
+ *  Compared by realpath, so case, 8.3 names and links on the way do not tell them apart. */
+function ownWorkTree(projectDir, top) {
+  let found = projectDir;
+  while (!fs.existsSync(path.join(found, '.git'))) {
+    if (path.dirname(found) === found) return false;
+    found = path.dirname(found);
+  }
+  const real = (p) => fold(fs.realpathSync.native(p));
+  return real(top) === real(found);
+}
+
 /** NUL-separated paths of `--name-only -z`, or null when a record is not one. */
 function pathsOf(out) {
   const paths = out.split('\0');
@@ -193,9 +211,11 @@ function check(projectDir, since) {
   const loaded = loadConfig(projectDir);
   if (!loaded.ok) return ['bad-config'];
 
-  const where = gitIn(projectDir, ['rev-parse', '--show-prefix']);
+  const where = gitIn(projectDir, ['rev-parse', '--show-toplevel', '--show-prefix']);
   if (where.reason) return [where.reason === 'git-failed' ? 'not-a-repo' : gitCode(where.reason)];
-  const prefix = where.out.replace(/\n$/, '');
+  // "<top>\n<prefix>\n"; a top with a newline in it is not that shape
+  const [top, prefix, end, ...more] = where.out.split('\n');
+  if (end !== '' || more.length || !ownWorkTree(projectDir, top)) return ['not-a-repo'];
   const excused = excusedPrefixes(projectDir, prefix, [loaded.config.docsDir, loaded.config.stateDir]);
 
   const status = scratchStatus(projectDir, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=no', '--no-renames', '--ignore-submodules=none']);

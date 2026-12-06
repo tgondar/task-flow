@@ -326,6 +326,35 @@ for (const [label, docsDir] of [['..', '..'], ['outside', TEST_HOME], ['the proj
     && fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('task-flow-guard-')).length === before, JSON.stringify(r));
 }
 
+// --- harden pass: the work tree git compares is the project's own ---------------------------------
+// core.worktree in the repository's config (which an agent can write) points git at another folder:
+// a clean copy there is then what status compares, while the planted edit sits in the project.
+
+for (const where of ['elsewhere', 'parent']) {
+  // 'parent': git's work tree is the folder above the project, holding a clean copy laid out as the
+  // repository, so the project folder is still inside the work tree git uses
+  const clean = path.join(TEST_HOME, `worktree-${where}`);
+  fs.mkdirSync(clean);
+  const p = where === 'parent' ? project('worktree-parent/p') : project('worktree-project');
+  for (const rel of ['.claude/task-flow.json', 'docs/tasks.md', 'plugin/scripts/a.js', 'plugin/plugin.json', 'tests/a.test.js']) {
+    write(clean, rel, fs.readFileSync(path.join(p.dir, rel)));
+  }
+  plant(p);
+  git(p.dir, 'config', 'core.worktree', clean.split(path.sep).join('/'));
+  const r = run(p);
+  check(`core.worktree pointing ${where} at a clean copy -> not-a-repo, exit 1`, r.exit === 1 && r.text === 'guard-check: not-a-repo\n', JSON.stringify(r));
+}
+
+{ // a linked worktree (a .git file at its root) is its own work tree: still clean, and still dirty
+  const p = project('linked-main');
+  const linked = path.join(TEST_HOME, 'linked-wt');
+  git(p.dir, 'worktree', 'add', '-q', '-b', 'linked', linked);
+  const q = { dir: linked, since: p.since };
+  check('a linked worktree: clean', run(q).text === 'guard-check: clean\n');
+  plant(q);
+  check('a linked worktree with a planted edit: dirty 1', run(q).text === 'guard-check: dirty 1\n');
+}
+
 // --- by construction ----------------------------------------------------------------------------
 
 {
