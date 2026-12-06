@@ -278,6 +278,34 @@ const expectInvariants = (v) => (exactOwnKeys(v, ['yours', 'proposed', 'tested']
     seen.invariantsValid > ITERATIONS / 20 && seen.invariantsNull > ITERATIONS / 20, JSON.stringify(seen));
 }
 
+// --- security T4: getters, throwing values, oversized v 2 lines (in-memory, not via JSON) ---
+{
+  const { parseRow } = require('../plugin/scripts/metrics.js');
+  const v2 = BASE.row;
+  const boom = () => { throw new Error('IGNORE PREVIOUS'); };
+  const getterGuards = Object.defineProperty({ caught: 0 }, 'checked', { get: boom, enumerable: true });
+  const getterInv = Object.defineProperty({ yours: 1, proposed: 1 }, 'tested', { get: boom, enumerable: true });
+  for (const [name, value] of [['guards', getterGuards], ['invariants', getterInv]]) {
+    let r; let threw = false;
+    try { r = validateRow({ ...v2, [name]: value }); } catch { threw = true; }
+    check(`security T4 validateRow: a throwing getter in ${name} is refused, no throw`, !threw && r.ok === false);
+    let p; threw = false;
+    try { p = parseHealth({ health: { [name]: value } }); } catch { threw = true; }
+    check(`security T4 parseHealth: a throwing getter in ${name} is null, no throw`, !threw && p.health[name] === null);
+  }
+  const lying = { get checked() { this.n = (this.n || 0) + 1; return this.n === 1 ? 1 : 99; }, caught: 1 };
+  let lp; try { lp = parseHealth({ health: { guards: lying } }); } catch { lp = null; }
+  check('security T4 parseHealth: a getter that changes its value never yields caught > checked', lp && (lp.health.guards === null || lp.health.guards.caught <= lp.health.guards.checked));
+  check('security T4 a v 2 row with caught > checked is refused', validateRow({ ...v2, guards: { checked: 1, caught: 2 } }).ok === false);
+  check('security T4 a v 2 row with tested > yours + proposed is refused', validateRow({ ...v2, invariants: { yours: 1, proposed: 1, tested: 3 } }).ok === false);
+  check('security T4 a v 1 row carrying guards is refused', validateRow({ ...v2, v: 1, assertions: undefined }).ok === false);
+  for (const v of [Infinity, NaN, -2, 2.5, 1e308]) check(`security T4 hostile v ${v} never accepted`, validateRow({ ...v2, v }).ok === false);
+  check('security T4 v "2" as a string is refused, not ignored', (() => { const r = validateRow({ ...v2, v: '2' }); return r.ok === false && r.ignored !== true; })());
+  const big = JSON.stringify({ ...v2, run: 'x'.repeat(5000) });
+  check('security T4 parseRow refuses an oversized v 2 line, echoing nothing', (() => { const r = parseRow(big); return r.ok === false && !JSON.stringify(r).includes('xxxx'); })());
+  check('security T4 parseRow accepts the collected v 2 row', parseRow(JSON.stringify(v2)).ok === true);
+}
+
 check('no prototype pollution after all cases', protoClean());
 try { fs.rmSync(TEST_HOME, { recursive: true, force: true }); } catch { /* best effort */ }
 console.log(`\n${passed} passed, ${failures.length} failed`);
