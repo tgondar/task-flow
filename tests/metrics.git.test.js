@@ -123,15 +123,15 @@ check('isTestPath: no code path is a test', !CODE_PATHS.some(isTestPath), CODE_P
 // --- diffBase: one place resolves the base of every diff (plan 11 T1, spec FR-014) ----------------
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const NO_BASE = { base: null, reason: 'no-base' };
-const AT_ORIGIN = { base: 'origin/HEAD', reason: null };
+const AT_ORIGIN = { base: 'refs/remotes/origin/HEAD', reason: null };
 spawned = 0;
 check('diffBase: branches.from "main" is the base, git not asked', same(diffBase(REPO, { raw: { branches: { from: 'main' } } }), { base: 'main', reason: null }) && spawned === 0);
 check('diffBase: no branches.from and no origin/HEAD -> null, no-base', same(diffBase(REPO, { raw: {} }), NO_BASE), JSON.stringify(diffBase(REPO, { raw: {} })));
 git('update-ref', 'refs/remotes/origin/main', 'main');
 git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
-check('diffBase: no branches.from, local origin/HEAD -> origin/HEAD', same(diffBase(REPO, { raw: {} }), AT_ORIGIN), JSON.stringify(diffBase(REPO, { raw: {} })));
+check('diffBase: no branches.from, local origin/HEAD -> refs/remotes/origin/HEAD', same(diffBase(REPO, { raw: {} }), AT_ORIGIN), JSON.stringify(diffBase(REPO, { raw: {} })));
 check('diffBase: branches without its own `from` counts as absent', same(diffBase(REPO, { raw: { branches: {} } }), AT_ORIGIN) && same(diffBase(REPO, { raw: { branches: 'main' } }), AT_ORIGIN));
-check('diffBase: no config object at all -> origin/HEAD', same(diffBase(REPO, undefined), AT_ORIGIN));
+check('diffBase: no config object at all -> refs/remotes/origin/HEAD', same(diffBase(REPO, undefined), AT_ORIGIN));
 const viaOrigin = readCode({ projectDir: REPO, branch: 'feat/x', base: diffBase(REPO, { raw: {} }).base });
 check('readCode against origin/HEAD measures the same diff as against main', same(viaOrigin, ok), JSON.stringify(viaOrigin));
 spawned = 0;

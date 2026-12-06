@@ -18,7 +18,7 @@ const cp = require('child_process');
 const realExec = cp.execFileSync;
 const calls = [];
 cp.execFileSync = (...a) => { calls.push(a); return realExec(...a); };
-const { diffBase, runGit, isTestPath } = require('../plugin/scripts/metrics.js');
+const { diffBase, runGit, isTestPath, readCode } = require('../plugin/scripts/metrics.js');
 cp.execFileSync = realExec;
 
 let passed = 0;
@@ -68,7 +68,7 @@ git(O, 'update-ref', 'refs/remotes/origin/main', sha);
 git(O, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
 calls.length = 0;
 const ok = diffBase(O, { raw: {} });
-check('origin/HEAD on a commit -> constant origin/HEAD despite hostile GIT_* env', ok.base === 'origin/HEAD' && ok.reason === null);
+check('origin/HEAD on a commit -> constant refs/remotes/origin/HEAD despite hostile GIT_* env', ok.base === 'refs/remotes/origin/HEAD' && ok.reason === null);
 const opts = calls[0] && calls[0][2];
 check('spawn: shell false, timeout, maxBuffer, stdin+stderr ignored', !!opts && opts.shell === false && opts.timeout > 0 && opts.maxBuffer > 0 && opts.stdio[0] === 'ignore' && opts.stdio[2] === 'ignore');
 check('spawn env: no inherited GIT_DIR/GIT_WORK_TREE/GIT_CONFIG_*', !!opts && !['GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0'].some((k) => k in opts.env) && opts.env.GIT_CONFIG_NOSYSTEM === '1');
@@ -93,22 +93,28 @@ runGit(F, ['diff', '--numstat', 'HEAD', '--']);
 check('repo core.fsmonitor/core.pager program never runs', !fs.existsSync(FCANARY));
 check('no origin/HEAD -> no-base', diffBase(F, { raw: {} }).reason === 'no-base');
 
-// --- point 2: a local branch named origin/HEAD vs refs/remotes/origin/HEAD -------------
-// diffBase verifies refs/remotes/origin/HEAD but hands back the short name; readCode then
-// passes `origin/HEAD...<branch>`. git's lookup order tries refs/heads/<name> before
-// refs/remotes/<name>, so a clone's own branch `origin/HEAD` decides what is measured.
+// --- point 2: a ref the repository names origin/HEAD vs refs/remotes/origin/HEAD ---------
+// diffBase verifies refs/remotes/origin/HEAD, so it must hand back that full name: git's
+// lookup tries refs/tags/<name> and refs/heads/<name> before refs/remotes/<name>, so with the
+// short name a clone's own branch or tag `origin/HEAD` would decide what is measured.
+// A (main's first commit) is the verified base; B, one commit later, is what the repo plants.
 const S = repo('r5');
 const mainSha = git(S, 'rev-parse', 'HEAD').trim();
 git(S, 'update-ref', 'refs/remotes/origin/HEAD', mainSha);
 fs.writeFileSync(path.join(S, 'b.txt'), 'b\n'); git(S, 'add', '.'); git(S, 'commit', '-q', '-m', 'b');
+const againstA = readCode({ projectDir: S, branch: 'main', base: mainSha });
+check('fixture: main is one file past the verified base', againstA.reason === null && againstA.code.files === 1, JSON.stringify(againstA));
 git(S, 'branch', 'origin/HEAD');
 const sb = diffBase(S, { raw: {} });
-const resolved = git(S, 'rev-parse', `${sb.base}^{commit}`).trim();
-// Known finding (log of plan 261206, Seguranca T1): today the short name resolves to the local
-// branch. Reported, not asserted, so the suite stays green until the orchestrator schedules the fix;
-// what IS asserted: the returned base is the constant, never text git or the repo chose.
-check('shadowed origin/HEAD: base is still the constant', sb.base === 'origin/HEAD' && sb.reason === null);
-if (resolved !== mainSha) console.log('  note  KNOWN FINDING: refs/heads/origin/HEAD shadows refs/remotes/origin/HEAD');
+check('shadowing branch origin/HEAD: base is the full constant ref', sb.base === 'refs/remotes/origin/HEAD' && sb.reason === null, JSON.stringify(sb));
+const measured = readCode({ projectDir: S, branch: 'main', base: sb.base });
+check('shadowing branch origin/HEAD: diff measured against refs/remotes/origin/HEAD', JSON.stringify(measured) === JSON.stringify(againstA), JSON.stringify(measured));
+// the full name is git's first lookup rule, so a tag origin/HEAD or a branch literally named
+// refs/remotes/origin/HEAD (refs/heads/refs/remotes/origin/HEAD) cannot take its place either
+git(S, 'tag', 'origin/HEAD');
+git(S, 'branch', 'refs/remotes/origin/HEAD');
+const measured2 = readCode({ projectDir: S, branch: 'main', base: diffBase(S, { raw: {} }).base });
+check('tag origin/HEAD + branch refs/remotes/origin/HEAD: still measured against the remote ref', JSON.stringify(measured2) === JSON.stringify(againstA), JSON.stringify(measured2));
 
 // --- runGit input refusals ---------------------------------------------------------------
 calls.length = 0;

@@ -807,9 +807,13 @@ function runGit(projectDir, args) {
  *  (prototype keys do not count), is the base if it passes isSafeRef, and `bad-ref` if not:
  *  the configuration named a base, and numbers against another one would answer a question
  *  nobody asked, so there is no fallback then. Without the key, the clone's local
- *  `origin/HEAD` (`git clone` creates it; read without the network) when it names a commit;
- *  without that, `no-base` - never a guessed `main`. What git printed is never returned:
- *  only the constant or the already-checked configuration value. */
+ *  `refs/remotes/origin/HEAD` (`git clone` creates it; read without the network) when it
+ *  names a commit; without that, `no-base` - never a guessed `main`. What git printed is
+ *  never returned: only the constant or the already-checked configuration value. The
+ *  constant is the full ref name, never the short `origin/HEAD`: git resolves a short name
+ *  through refs/tags/ and refs/heads/ before refs/remotes/, so a cloned repository's own
+ *  branch or tag `origin/HEAD` would otherwise choose the base the diff is measured against,
+ *  while the full name is git's first lookup rule and nothing else can stand in for it. */
 function diffBase(projectDir, config) {
   try {
     const raw = isObject(config) && isObject(config.raw) ? config.raw : {};
@@ -818,7 +822,7 @@ function diffBase(projectDir, config) {
       return isSafeRef(from) ? { base: from, reason: null } : { base: null, reason: 'bad-ref' };
     }
     const git = runGit(projectDir, ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/HEAD^{commit}']);
-    if (git.reason === null) return { base: 'origin/HEAD', reason: null };
+    if (git.reason === null) return { base: 'refs/remotes/origin/HEAD', reason: null };
     // a missing ref is git's ordinary non-zero exit: no base; a git that timed out or is absent says so
     return { base: null, reason: git.reason === 'git-failed' ? 'no-base' : git.reason };
   } catch {
