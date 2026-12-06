@@ -1806,6 +1806,15 @@ confident wrong page rather than an error.
   invariant the user rejects later is undone like any rejected decision (§7), and
   the numbers stay as they were). Any field of another shape is dropped by the
   measurement, never repaired, so a wrong shape costs one number, not the run.
+  The assertion count is not one of these facts: the code measures it (§8b), and
+  a `health.assertions` is ignored.
+- **`branch`** — the run's branch (§6), written with the other fields of a phase
+  boundary once the branch exists (§8b). The measurement needs it: the close's
+  `code` block and the assertion count (`metrics.js assertions`, §8b) both read
+  `<base>...<branch>` from git, the base being `branches.from` when the
+  configuration has it, else the clone's local `origin/HEAD`
+  (`refs/remotes/origin/HEAD`, read without the network). Without a `branch`, both
+  are `null` and the command prints `metrics: no-branch assertions`.
 - **`paperclipIssueId`** — the paperclip issue a paperclip run was handed to, written
   by `send-to-paperclip.js` (§0d). Not read by the renderer.
 
@@ -1882,7 +1891,14 @@ Closing the run, after the review's Critical and Required findings are fixed:
    `node "${CLAUDE_PLUGIN_ROOT}/scripts/metrics.js" summary --slug <run>`, run right
    before: it writes nothing and prints the block for `## Changed` — tokens and
    duration per phase, the orchestrator's own tokens, the total and the review
-   rounds, never money;
+   rounds, never money. Its assertion count comes from
+   `node "${CLAUDE_PLUGIN_ROOT}/scripts/metrics.js" assertions --slug <run>`, run
+   right before too, after the branch's last commit (it reads committed work only,
+   `<base>...<branch>`, §8): it writes nothing and prints
+   `assertions: removed <n>, added <n>, files <n>` — the assertion lines the branch
+   took out of, and put into, test files that already existed on its base, counted
+   by code, never by an agent — or one `metrics: <code> assertions` line when it
+   could not measure. What it printed goes under `## Found`;
 3. update the task-list entry (§2b) — the document links, and the status only if
    the entry is one this run created;
 4. set `phase: "done"`, `status: "done"`, `pr`, and `pendingDecisions` back to 0;
@@ -1904,24 +1920,26 @@ Closing the run, after the review's Critical and Required findings are fixed:
    summary, never estimate one.
 
 The render that closes the run also measures it: `scripts/metrics.js` appends one
-row to `<stateDir>/metrics.jsonl`, appends the run's loop rows to
+row to `<stateDir>/metrics.jsonl` — its `assertions` block is step 2's count taken
+again by the same reader, removed and added only —, appends the run's loop rows to
 `<stateDir>/loops.jsonl` (§8), and the run page gets a "Run health" section and,
 when the run has loop rows, a "Loops" section: one line per loop, and the tokens
 and durations per phase. A paperclip run shows it too, from the rows
 `metrics.js paperclip` wrote (§0d). That is code: you do nothing to measure beyond
 the fields §2a, §4a-§4d, §6 and the list above already have you write, the
-`loop-result` after each subagent (§1b), and the `summary` and `time` of steps 2
-and 6. The close has a deadline: a loop cut by the close's deadline gets no row
-(never a `timeout` row for ever), and the page's "Loops" section then says how
-many loops are still to measure and names the command; on a run that is already
-closed, `node "${CLAUDE_PLUGIN_ROOT}/scripts/metrics.js" close --slug <run>`
+`loop-result` after each subagent (§1b), the `summary` and `assertions` of step 2
+and the `time` of step 6. The close has a deadline: a loop cut by the close's
+deadline gets no row (never a `timeout` row for ever), and the page's "Loops"
+section then says how many loops are still to measure and names the command; on a
+run that is already closed,
+`node "${CLAUDE_PLUGIN_ROOT}/scripts/metrics.js" close --slug <run>`
 measures only the loops that have no row yet. A normal render does not re-close a
 closed run, so that command is the only way they get measured: run it when the
 note is there. It is **information, never a gate** — it blocks nothing, and if it fails the
 run still closes and the render still succeeds. `TASK_FLOW_METRICS=off` switches it
-off, and `summary`/`time` then print one `metrics: disabled …` line. The history is
-not ignored by git: a project that does not want it versioned can add
-`<stateDir>/metrics.jsonl`, `<stateDir>/loops.jsonl` and
+off, and `summary`, `time` and `assertions` then print one `metrics: disabled …`
+line. The history is not ignored by git: a project that does not want it versioned
+can add `<stateDir>/metrics.jsonl`, `<stateDir>/loops.jsonl` and
 `<stateDir>/*/loop-events.jsonl` to its own `.gitignore` (the script never edits
 one, and never runs `git add`). A row holds numbers, dates, the run's folder name
 and the model names seen in the transcripts, and no path, user name or text; but it
@@ -1972,8 +1990,11 @@ Four headings, in this order, in `language`, in both modes:
    with the entry's `R<n>` and the question as this run wrote it, never the
    entry's words or rule (the page is untrusted), every guard no test can reach
    (`file:line` and the reason, §4a) and every incident of the guard check's hard
-   check (§4a), facts measured along the way, anything a subagent could not confirm
-   and you could not either.
+   check (§4a), the assertion count of step 2 above — the three numbers as printed,
+   or, after a `metrics: <code> assertions` line, one line saying it was not
+   measured and why (the code); never a line of the diff, a file name or an
+   assertion's text —, facts measured along the way, anything a subagent could not
+   confirm and you could not either.
 4. **`## How to revert`** — what undoes this PR once it is merged, written for
    the person who has to do it in a hurry: by default *"Revert the merge commit"*,
    and then, by name, everything a revert does **not** undo — a database migration

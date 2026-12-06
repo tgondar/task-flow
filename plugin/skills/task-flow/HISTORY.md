@@ -913,7 +913,8 @@ by luck (the "deadline already past" case of `metrics.paperclip.security`, which
 counted requests on the server side; see the section above). The task was split into
 three parts for one run: a planted bug per task (A), a detector for tests that shrink
 (B) and invariants tested with generated inputs (C). A, the guard check of SKILL.md
-§4a and §1b, comes first; C, the invariants of §6 and §4b, after it.
+§4a and §1b, comes first; B, the assertion count of §8b, next; C, the invariants of
+§6 and §4b, after it; and the run-health numbers the three leave close the section.
 
 - **The security auditor runs it** — the user's answer in the idea. It already runs
   on every task, on that task's diff, right after the build; it is not the agent that
@@ -994,6 +995,82 @@ three parts for one run: a planted bug per task (A), a detector for tests that s
   (the prose: the 5, git only, the clean tree, no auditor commit outside the tests, the
   check before the task moves on, no planting in parallel).
 
+B, the tests that shrink. A planted bug asks whether the task's tests are strong; it
+cannot see an agent that loosened a test until it went green — an assertion commented
+out, an expected value widened, a test file deleted. So right before the PR the
+orchestrator runs `metrics.js assertions` (§8b), which counts the assertion lines the
+branch took out of the test files its base already had, and the ones it put in; the
+PR carries the numbers under `## Found`, and the close records them in the row.
+
+- **Measured by code, never written by an agent.** The threat is an agent weakening
+  tests, and a number an agent writes would be that agent grading itself. So
+  `assertions` is not a field of `health` (a `health.assertions` is ignored):
+  `readAssertions` reads git, on demand before the PR and again at the close, because
+  the PR opens before the close. It never blocks: most removed lines are edits (T7,
+  below), and counting too much costs one line under `## Found`.
+- **The base falls back to `origin/HEAD`.** Measured in the spec: the `code` block had
+  never had a number — `null` in all 11 rows of task-flow and the FleetManager,
+  because this repository has no `branches.from` and the FleetManager's `state.json`
+  files had no `branch`. Requiring `branches.from` would have left B `null` here for
+  ever, in silence. So one resolver, `diffBase`, answers for both readers:
+  `branches.from` when the configuration has it (`bad-ref` when it is malformed, never
+  a fallback: numbers against another base answer a question nobody asked), else the
+  clone's local `refs/remotes/origin/HEAD`, read without the network — the full name,
+  because git resolves a short `origin/HEAD` through tags and local branches first, so
+  a cloned repository's own branch of that name would choose the base. Side effect,
+  accepted in the spec: the `code` block, and the test/code ratio with it, now have
+  numbers in a project without `branches.from`. And `branch` became part of the
+  §8 contract, because without it neither block measures.
+- **`isTestPath` widened, still one function.** .NET test projects outside a `tests/`
+  folder (`Foo.Tests`, measured in `solarc2026` and `motivo360`) were code to it; a
+  folder ending in `Tests` and Python's and Go's own names (`test_*.py`, `*_test.py`,
+  `*_test.go`) now count. A second classifier for B would have given "is this a test
+  file" two answers; `guard-check.js` asks the same one. Python and Go are their
+  languages' conventions, not measured in any configured project.
+- **Fixed patterns, comments out, raw counts.** `ASSERTION_PATTERNS` is a named
+  constant at the top of `metrics.js` — the idea's list plus `Expect` and `Verify(`,
+  measured in the FleetManager (Playwright for .NET, Moq) — and a project cannot
+  extend it: a repository's text turned into a regular expression would be one more
+  untrusted input, and a ReDoS. A comment line is never an assertion, because
+  commenting one out is the very weakening B looks for: it counts 1 removed, 0 added.
+  Removed and added are counted apart, line by line, never paired: pairing would hide
+  the one edit that matters, `===` turned into `>=` in place. A file counts when it
+  existed on the base under a test path and was modified, renamed (by its old path, so
+  a rename out of the tests counts every assertion as removed) or deleted — deleting
+  a test file is the strongest way a test shrinks; a new file never counts, nor does
+  a change of spaces or line endings.
+- **The diff is the branch author's text.** Only numbers and closed codes leave the
+  reader — never a path, a ref or a line — and every git call goes through
+  `runGit`, the defences `readCode` already had.
+- **Binary by the bytes, not by an attribute (D2, from the security pass of T6).** A
+  branch that added `tests/** -diff` to a `.gitattributes` made git print its weakened
+  test as "Binary files differ", and the removed assertions counted 0: exactly the
+  evasion B exists to see. The patch is now read with `--text`, and a file whose
+  patch holds a NUL byte is binary, all its lines 0, as the spec says of binaries.
+  Limits left as they are: the NUL is looked for in the changed lines only (`-U0`),
+  not in the whole file as git does, so a binary whose NULs sit in unchanged lines
+  reads as text and a text file with a NUL on a changed line counts 0; a branch that
+  removes assertions and adds a NUL to the same file still counts 0; and rewriting
+  more than about 0.5 MiB of binary test fixtures prints past the buffer, so that run
+  gets `too-large` and a `null` block instead of numbers.
+- **Committed work only.** It reads `<base>...<branch>`, so §8b runs it after the
+  branch's last commit; run earlier, whatever was still uncommitted would be left
+  out.
+- **Measured before it was trusted (SC-004, plan T7).** The reader ran over the 24
+  merged PRs the spec had measured (12 of task-flow, 12 of the FleetManager without
+  dependabot): all 24 gave numbers, in 26 to 93 ms each. Their 24 removed lines,
+  classified by hand: 20 edits, 3 moved, 1 weakening — a check that began to accept
+  two results where it had accepted one, its reason in the PR. The literal `expect`
+  also matches `expected…`: of the 1141 added lines, 6 were continuation lines of a
+  split `check(` that are not assertions, none among the removed. The list did not
+  change, it is the spec's decision; the noise is a fact the run reports.
+- **Anchored** by `tests/metrics.assertions.test.js` and
+  `tests/metrics.assertions.security.test.js` (the reader, the command and the row,
+  INV-001 to INV-003), `tests/metrics.diffbase.security.test.js` (the base) and, for
+  the prose (the command before the PR, after the last commit, its numbers under
+  `## Found` and never a line of the diff), `tests/skill-rules.docs.test.js` and
+  `tests/metrics.docs.test.js`.
+
 C, the invariants. The idea came from a LinkedIn post arguing that AI-written code
 should be proved, not trusted. Read critically (the idea's own reading), the title
 says formal verification, but nearly every practical tip in it is cheaper than a
@@ -1055,6 +1132,45 @@ the planted bug, and C takes the invariants and the generated inputs.
   generated-input tests in `tests/metrics.assertions.test.js`,
   `tests/metrics.assertions.security.test.js` and
   `tests/metrics.health.security.test.js`.
+
+The health numbers. The user's answer in the idea was that success is a run-health
+metric, so each part leaves its numbers in the closing row, which became `v: 2` with
+three blocks: `guards` (`{ checked, caught }`) and `invariants`
+(`{ yours, proposed, tested }`), facts the orchestrator writes into `health` when
+they happen, and `assertions` (`{ removed, added }`), measured by code at the close.
+
+- **A new row version, and the old rows stay valid.** `v: 1` rows stay valid and stay
+  in the baseline of the metrics they have; for the new ones they count as no value.
+  The validator was built for this — a row written by a newer task-flow is not an
+  error, it is not ours to read — so a 2.4.5 that meets a `v: 2` row skips it instead
+  of calling it invalid. Optional keys inside `v: 1` would have loosened a closed
+  shape every reader relies on. Each block is checked on its own: a wrong `guards` or
+  `invariants` is `null` and no other number of the row changes.
+- **Three rates judged, the raw numbers only shown (Q4).** `guardCatchRate`
+  (`caught/checked`, worse when it falls), `assertionsRemovedPerTask` (worse when it
+  rises) and `invariantsTestedRate` (`tested/(yours + proposed)`, worse when it falls)
+  are compared with the project's baseline like the others, a verdict only with 5
+  values in it, `null` when the denominator is 0. Rates and per-task values compare
+  runs of different sizes; the raw counts do not, and `added` has no worse side, so
+  the seven of them are shown as values only.
+- **Per task means `tasks.done`**, the denominator of every per-task metric: the
+  plan's tasks done, T and D, not the skipped or pending ones. "Tasks with code" or
+  "tasks that touched tests" would need a per-task field no reader measures, and per
+  run would compare runs of different sizes, what Q4 wanted to avoid.
+- **The margins are guesses**, like the others: no run had these numbers when they
+  were written. `guardCatchRate` takes `testCodeRatio`'s (`rel 0.25`, `floor 0.10`),
+  because it varies by nature (5 guards a task, tests that cannot reach some);
+  `invariantsTestedRate` takes `cacheHitRate`'s tight ones (`rel 0.10`,
+  `floor 0.05`), because it should sit near 100% and one invariant left untested has
+  to show with 2 to 4 per run; `assertionsRemovedPerTask` takes `rel 0.5` and
+  `floor 1`, because its median is near 0 (2 of the last 12 PRs here removed any, 4 of
+  12 in the FleetManager) and one assertion edited in place must not deviate. They are
+  named constants in `DEVIATION`; changing one is a decision to ask about ("Run health
+  is measured by code", above).
+- **Anchored** by `tests/metrics.health.security.test.js` (the two `health` fields,
+  INV-004), `tests/metrics.test.js` and `tests/metrics.baseline.security.test.js` (the
+  row, the three rates, the baseline with `v: 1` rows beside `v: 2` ones), and
+  `tests/metrics.docs.test.js` (this reason, the `branch` in §8, `CLAUDE.md`).
 
 ## The viewer's components, CSS and icon vendoring, decoupled from FluidPlan (2026-10-15)
 

@@ -525,6 +525,27 @@ check('HISTORY.md: part C - the post, why only calculation/parser/encoding/limit
   /post/.test(historyGuards) && /calculation[^]*parser[^]*encoding[^]*limit/.test(historyGuards)
   && /proposed\s+invariant\s+is\s+a\s+decision/.test(historyGuards) && /standard\s+library/.test(historyGuards));
 
+// Task #11.2 (run verificacao-formal-invariantes, spec FR-013, FR-021, FR-034): the tests that
+// shrink. The count is code (`metrics.js assertions`); what stays prose is that the orchestrator
+// runs it before the PR - after the last commit, since it reads committed work only - and puts
+// what it printed under ## Found. Drop the step and the PR never shows a test an agent loosened;
+// drop the security sentence and the next edit pastes the removed lines into the PR body, a
+// cloned branch's text the orchestrator was never to echo.
+check('section 8b: step 2 runs metrics.js assertions right before the PR, after the branch\'s last commit',
+  /scripts\/metrics\.js"\s+assertions\s+--slug\s+<run>`,\s+run\s+right\s+before\s+too,\s+after\s+the\s+branch's\s+last\s+commit/.test(s8b));
+check('section 8b: the assertion count is the code\'s, never an agent\'s', /counted\s+by\s+code,\s+never\s+by\s+an\s+agent/.test(s8b));
+check('section 8b: ## Found carries the three numbers as printed, or one line that it was not measured and why',
+  /assertion\s+count[^]*three\s+numbers\s+as\s+printed[^]*`metrics: <code> assertions`[^]*not\s+measured\s+and\s+why/.test(s8bFound));
+check('section 8b (security): ## Found never carries a line of the diff, a file name or an assertion\'s text',
+  /never\s+a\s+line\s+of\s+the\s+diff,\s+a\s+file\s+name\s+or\s+an\s+assertion's\s+text/.test(s8bFound));
+check('HISTORY.md: part B - measured by code because an agent would grade itself; base falls back to origin/HEAD because code never had a number',
+  /never\s+written\s+by\s+an\s+agent/.test(historyGuards) && /grading\s+itself/.test(historyGuards)
+  && /`origin\/HEAD`/.test(historyGuards) && /`code`\s+block\s+had\s+never\s+had\s+a\s+number/.test(historyGuards));
+check('HISTORY.md: part B - isTestPath widened, fixed patterns, comments out, raw counts',
+  /`isTestPath`\s+widened/.test(historyGuards) && /Fixed\s+patterns,\s+comments\s+out,\s+raw\s+counts/.test(historyGuards));
+check('HISTORY.md: part B - T7\'s measurement over the 24 PRs and the known limits of the NUL rule',
+  /24\s+merged\s+PRs/.test(historyGuards) && /20\s+edits,\s+3\s+moved,\s+1\s+weakening/.test(historyGuards) && /NUL/.test(historyGuards) && /`too-large`/.test(historyGuards));
+
 console.log(`\n${passed}/${passed + failures.length} passed`);
 if (failures.length) {
   console.log(`${failures.length} failing:`);
