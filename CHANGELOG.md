@@ -20,12 +20,16 @@ shows with the top entry to know whether your install is current.
   are committed.
 - **`guard-check.js --since <sha>`, the orchestrator's hard check, fails
   closed**: before a task is ticked it asks git whether any tracked file is
-  changed (by content, not the stat cache, hidden index entries included;
-  untracked files and the run's own files below `docsDir`/`stateDir` do not
-  count) and whether a commit since the `HEAD` recorded before the auditor
-  touched a path that is not a test file. It prints `guard-check: clean`
-  (exit 0), or `guard-check: dirty <n>`, `guard-check: non-test <sha> …` or one
-  closed code (exit 1, any error included): the task does not go on until the
+  changed (by content, not the stat cache, hidden index entries and files
+  whose mtime git stores as second 0 included; untracked files and the run's
+  own files below `docsDir`/`stateDir` do not count; a work tree other than the
+  one git discovers from the project folder, as a `core.worktree` pointing
+  elsewhere makes it, is `not-a-repo`) and whether a commit since the `HEAD`
+  recorded before the auditor touched a path that is not a test file. It
+  prints `guard-check: clean` (exit 0), or `guard-check: dirty <n>`,
+  `guard-check: non-test <sha> …` or one closed code (exit 1, any git or
+  internal error included); a wrong command line is the usage text on stderr
+  and exit 2, which is not `clean` either: the task does not go on until the
   tree is put back with git and the listed commits are reverted with new
   commits, newest first, and a new auditor has checked the guards again. It
   prints only fixed words, counts and SHAs, writes nothing in the repository,
