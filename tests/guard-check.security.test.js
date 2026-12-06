@@ -280,6 +280,52 @@ for (const [label, docsDir] of [['..', '..'], ['outside', TEST_HOME], ['the proj
   check('hostile names via the CLI: nothing on stderr, stdout closed', cli.stderr === '' && cli.stdout.split('\n').filter(Boolean).every((l) => CLOSED_LINE.test(l)), JSON.stringify([cli.stdout, cli.stderr]));
 }
 
+// --- D1 security pass: the scratch index ---------------------------------------------------------
+// A split index (core.splitIndex, sharedindex.* in .git) must still be read through the copy, the
+// real index must never be written, an inherited GIT_INDEX_FILE must not steer any git call, and
+// a git failure must still remove the scratch folder.
+
+{
+  const p = project('split-index');
+  git(p.dir, 'config', 'core.splitIndex', 'true');
+  git(p.dir, 'update-index', '--split-index');
+  const idx = path.join(p.dir, '.git', 'index');
+  const before = fs.readFileSync(idx);
+  const f = path.join(p.dir, 'plugin/scripts/a.js');
+  const st = fs.statSync(f);
+  fs.writeFileSync(f, 'module.exports = 0;\n');
+  fs.utimesSync(f, st.atime, st.mtime);
+  const r = run(p);
+  check('split index: a same-size edit with its mtime put back is dirty', r.exit === 1 && /dirty 1/.test(r.text), JSON.stringify(r));
+  check('split index: the real index is byte for byte unchanged', fs.readFileSync(idx).equals(before));
+}
+
+{
+  // An inherited GIT_INDEX_FILE pointing at an index of a clean state must not hide the planted edit.
+  const p = project('inherited-index');
+  const decoy = path.join(TEST_HOME, 'decoy-index');
+  fs.copyFileSync(path.join(p.dir, '.git', 'index'), decoy);
+  plant(p);
+  git(p.dir, 'add', '-A');
+  const saved = process.env.GIT_INDEX_FILE;
+  process.env.GIT_INDEX_FILE = decoy;
+  try {
+    const r = run(p);
+    check('inherited GIT_INDEX_FILE is ignored: the staged edit is still dirty', fails(r), JSON.stringify(r));
+  } finally {
+    if (saved === undefined) delete process.env.GIT_INDEX_FILE; else process.env.GIT_INDEX_FILE = saved;
+  }
+}
+
+{
+  const p = project('broken-head');
+  const before = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('task-flow-guard-')).length;
+  fs.writeFileSync(path.join(p.dir, '.git', 'HEAD'), 'garbage\n');
+  const r = run(p);
+  check('git failure: exit 1 and the scratch folder is still removed', r.exit === 1
+    && fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('task-flow-guard-')).length === before, JSON.stringify(r));
+}
+
 // --- by construction ----------------------------------------------------------------------------
 
 {
