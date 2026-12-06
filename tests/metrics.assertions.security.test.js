@@ -401,6 +401,33 @@ const INV_ITERATIONS = 1500; // each iteration is one readAssertions over up to 
   console.log(`      INV-001/INV-002: seed ${INV_SEED}, ${INV_ITERATIONS} iterations, ${ms.toFixed(0)} ms`);
 }
 
+// --- (8b) evasion and line-end cases (auditor T6) -----------------------------------------------------
+{
+  // FINDING (reported, not fixed here): a branch that adds `.gitattributes` with `tests/** -diff`
+  // makes git print "Binary files differ" for the weakened test, so its removed assertions count 0
+  // while the file still counts. This pins today's result so a fix shows up as a deliberate change.
+  const { dir, g } = mkRepo('attr-binary', {
+    base: { 'tests/a.test.js': 'assert(1)\nassert(2)\nassert(3)\n' },
+    feat: { 'tests/a.test.js': 'x()\n', '.gitattributes': 'tests/** -diff\n' },
+  });
+  g('checkout', '-q', 'feat'); // git reads attributes from the work tree: the branch as checked out
+  const o = measure(dir);
+  check('a branch-added `-diff` attribute: closed result, file counted (removed 0 is the open finding)',
+    !o.threw && same(o.r, counts(0, 0, 1)), JSON.stringify(o));
+}
+{
+  // only line ends changed (LF to CRLF): -w alone already hides it, nothing counted either way
+  const { dir } = mkRepo('crlf-only', { base: { 'tests/a.test.js': 'assert(1)\nassert(2)\n' }, feat: { 'tests/a.test.js': 'assert(1)\r\nassert(2)\r\n' } });
+  const o = measure(dir);
+  check('a change of line ends only: 0 removed, 0 added, 1 file', !o.threw && same(o.r, counts(0, 0, 1)), JSON.stringify(o));
+}
+{
+  // a commented-out assertion is a removal, never a kept line
+  const { dir } = mkRepo('comment-out', { base: { 'tests/a.test.js': 'assert(1)\n' }, feat: { 'tests/a.test.js': '// assert(1)\n' } });
+  const o = measure(dir);
+  check('commenting an assertion out counts as removed', !o.threw && same(o.r, counts(1, 0, 1)), JSON.stringify(o));
+}
+
 // --- (9) by construction -----------------------------------------------------------------------------
 {
   const src = fs.readFileSync(path.resolve(__dirname, '../plugin/scripts/metrics.js'), 'utf8');
