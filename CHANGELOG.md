@@ -5,6 +5,79 @@ Every change to `plugin/` raises the `version` in
 (`scripts/check-version.js` checks both in CI). Compare the version `/plugin`
 shows with the top entry to know whether your install is current.
 
+## 2.5.0 — 2026-12-06
+
+- **The guard check: a planted bug proves the green** (§4a). On every build task
+  with code, the security auditor, once its security tests are committed,
+  removes up to 5 of the task's guards (security surface first, then
+  validation, limit, the rest), one at a time, runs the affected tests and puts
+  each guard back with git. A guard no existing test caught gets the missing
+  test, proved red without the guard and green with it. `checked` and `caught`
+  (caught at the first planting) go into the plan's `_log.md` and
+  `health.guards`; a guard no test can reach is named under `## Found`. The
+  auditor never commits a file outside the tests, and an auditor running next
+  to a build does not plant: that task gets a guard check of its own once both
+  are committed.
+- **`guard-check.js --since <sha>`, the orchestrator's hard check, fails
+  closed**: before a task is ticked it asks git whether any tracked file is
+  changed (by content, not the stat cache, hidden index entries included;
+  untracked files and the run's own files below `docsDir`/`stateDir` do not
+  count) and whether a commit since the `HEAD` recorded before the auditor
+  touched a path that is not a test file. It prints `guard-check: clean`
+  (exit 0), or `guard-check: dirty <n>`, `guard-check: non-test <sha> …` or one
+  closed code (exit 1, any error included): the task does not go on until the
+  tree is put back with git and the listed commits are reverted with new
+  commits, newest first, and a new auditor has checked the guards again. It
+  prints only fixed words, counts and SHAs, writes nothing in the repository,
+  and neither `TASK_FLOW_METRICS` nor `TASK_FLOW_GATE` turns it off. Tasks a run
+  ticked before 2.5.0 are not checked and do not count.
+- **Shrinking tests are counted by code** (§8b): `metrics.js assertions --slug
+  <run>`, run right before the PR, prints `assertions: removed <n>, added <n>,
+  files <n>` — the assertion lines the branch took out of, and put into, test
+  files that already existed on its base (modified, renamed or deleted; a test
+  file the branch added never counts) — or one `metrics: <code> assertions`
+  line. The numbers go under `## Found`, never a line of the diff. A line is an
+  assertion by fixed patterns (`assert`, `Assert`, `expect`, `Expect`,
+  `Should`, `Verify(`, `check(` at the start of a word); a commented-out line
+  is not one and whitespace changes do not count. The patch is read with
+  `--text`, so a `-diff` or `binary` attribute cannot hide removed lines; a
+  file whose patch holds a NUL byte is binary and counts 0. It writes nothing,
+  and a `branch` in `state.json` that is not a plain ref is `bad-ref` before git
+  runs. The closing row's `assertions` block is the same count (removed and
+  added); a `health.assertions` is ignored.
+- **Invariants in the spec, generated-input tests in the tests phase** (§6,
+  §4b): every spec has an `### Invariants` section (or "No invariants."), each
+  line naming its origin — the user's (the idea, a standing answer `R<n>` or an
+  answered question `Q<n>`) or proposed by the spec agent, only where the spec
+  has a calculation rule, a parser or validator, an encoding or a limit. A
+  proposed invariant is a decision that goes through the question loop into
+  `questions.json`, never the user's rule. The test-engineer writes one test per
+  invariant: every input of a small domain, or a bounded number of iterations
+  from a seed fixed in the test that prints the seed and the failing input.
+  Standard library by default; a property-testing package is the
+  orchestrator's decision. `health.invariants` records `yours`, `proposed` and
+  `tested`.
+- **Run health v2**: the closing row in `metrics.jsonl` is `v: 2`, with
+  `guards`, `assertions` and `invariants` blocks (each `null` when not
+  measured). `v: 1` rows stay valid and in the baseline; a 2.4.x install
+  ignores `v: 2` rows instead of counting them as malformed. The "Run health"
+  section judges three new metrics against the project's recent runs — guards
+  caught by existing tests (rate), assertion lines removed per task, invariants
+  tested (rate) — with initial, unmeasured margins, and lists the raw counts
+  (en and pt-PT).
+- **One diff base for every measurement**: `branches.from` when the
+  configuration has it (a value that is not a plain ref is `bad-ref`, with no
+  fallback), else the clone's local `refs/remotes/origin/HEAD`, read by its
+  full name and without the network, so a branch or tag of the repository's
+  own called `origin/HEAD` cannot choose it. The close's `code` block now gets
+  numbers without `branches.from`.
+- **Wider test-file classification**, one for the `code` block, the assertion
+  count and the guard check: folders whose name ends in `Tests` (.NET
+  `Foo.Tests`, `Foo.UnitTests`) and the Python and Go names `test_*.py`,
+  `*_test.py`, `*_test.go` now count as tests, next to `test`/`tests`/
+  `__tests__` folders and `*.test.*`/`*.spec.*` files. Case-sensitive:
+  `contests/` and `latest.py` stay code.
+
 ## 2.4.5 — 2026-12-05
 
 - **Standing answers keep the user's «, » and ·**: `promote` writes them escaped
