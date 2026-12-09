@@ -410,6 +410,142 @@ const claudeStop = (claudeMd.match(/\n- `plugin\/hooks\/stop\.js`[^\n]*/) || [''
 check('CLAUDE.md: the stop.js ask counts only ids with a transcript in the session\'s own subagents/ folder, and prints --project-dir',
   /session's\s+own\s+`subagents\/`/.test(claudeStop) && /`--project-dir`/.test(claudeStop));
 
+// Task #11.1 (run verificacao-formal-invariantes, spec FR-001 to FR-012, FR-034):
+// the guard check. The auditor removes a guard on purpose - a planted bug - to see
+// whether a test fails; the sentences below are what keep that bug from staying:
+// the ceiling of 5, putting it back with git only, the clean tree, no auditor
+// commit outside the tests, the orchestrator's guard-check.js before the task
+// moves on (fails closed), and no planting in a tree another agent works in.
+const s4a = section(skill, '###', '4a. ');
+const guardSource = fs.readFileSync(path.join(ROOT, 'plugin', 'scripts', 'guard-check.js'), 'utf8');
+const auditorMd = fs.readFileSync(path.join(ROOT, 'plugin', 'agents', 'security-auditor.md'), 'utf8');
+check('section 4a exists', s4a.length > 0);
+check('section 4a: at most 5 guards per task', /\*\*At most 5 guards per task\*\*/.test(s4a));
+check('section 4a: the 5 are chosen security, validation, limit, the rest (Q1)', /security\s+surface,\s+validation,\s+limit,\s+the\s+rest/.test(s4a));
+check('section 4a: a removed guard is put back with git, never by hand', /put\s+it\s+back\s+with\s+git,\s+never\s+by\s+hand/.test(s4a));
+check('section 4a: the tree is confirmed clean after each guard', /confirm\s+the\s+tree\s+is\s+clean/.test(s4a));
+check('section 4a: the auditor never commits a file outside the tests', /never\s+commits\s+a\s+file\s+outside\s+the\s+tests/.test(s4a));
+check('section 4a: caught counts at the first planting, among the guards planted (Q5)',
+  /first\s+planting/.test(s4a) && /only\s+among\s+the\s+guards\s+actually\s+planted/.test(s4a));
+check('section 4a: a task with no code gets the "no guards" verdict', /"no guards"/.test(s4a));
+check('section 4a: the HEAD is written into the plan\'s _log.md before the auditor is spawned',
+  /Before\s+you\s+spawn\s+the\s+auditor,\s+write\s+`HEAD`[^.]*`_log\.md`/.test(s4a));
+check('section 4a: guard-check.js runs before the task is ticked or buildCursor moves',
+  /scripts\/guard-check\.js" --since <sha>/.test(s4a) && /before\s+you\s+tick\s+the\s+task\s+or\s+move\s+`buildCursor`/.test(s4a));
+const guardUsage = (guardSource.match(/const USAGE = '([^']*)'/) || [])[1] || '';
+const guardUsageFlags = new Set(guardUsage.match(/--[a-z][a-z-]*/g) || []);
+const skillGuardFlags = [...skill.matchAll(/scripts\/guard-check\.js" ([^\n`]*)/g)].flatMap((m) => m[1].match(/--[a-z][a-z-]*/g) || []);
+check('SKILL.md runs guard-check.js only with flags its usage accepts, --since among them',
+  guardUsageFlags.has('--since') && skillGuardFlags.includes('--since') && skillGuardFlags.every((f) => guardUsageFlags.has(f)));
+for (const code of ['bad-config', 'not-a-repo', 'not-ancestor', 'timeout', 'too-large', 'git-failed', 'internal']) {
+  check(`section 4a names the closed code ${code}, and guard-check.js prints it`, s4a.includes(`\`${code}\``) && guardSource.includes(code));
+}
+check('section 4a: anything but clean means do not go on', /\*\*do\s+not\s+go\s+on\*\*/.test(s4a));
+check('section 4a: exit 2 (the usage) is named, is not clean, and the task does not go on (D1)',
+  /exit\s+2[^;]*not\s+`clean`[^;]*does\s+not\s+go\s+on/.test(s4a) && /process\.exitCode = result\.exit/.test(guardSource) && /exit: 2, text: USAGE/.test(guardSource));
+check('section 4a: no HEAD in the log means no hard check, the task not ticked, the task\'s own last commit recorded (D1)',
+  /no\s+`HEAD`[^.]*in\s+the\s+log[^:]*no\s+hard\s+check,\s+so\s+the\s+task\s+is\s+not\s+ticked/.test(s4a) && /task's\s+own\s+last\s+commit/.test(s4a));
+check('section 4a: recovery reverts with a new commit and never rewrites history',
+  /`git\s+revert[^`]*`/.test(s4a) && /never\s+rewrite\s+history/.test(s4a));
+check('section 4a: the failed auditor is a retry, and health.taskRetries does not change',
+  /loop-result --outcome retry/.test(s4a) && /`health\.taskRetries`\s+does\s+not\s+change/.test(s4a));
+check('section 4a: the recovery holds in both modes, the draft PR of 8c included', /both\s+modes[^.]*§8c/.test(s4a));
+check('section 4a: after a compaction or a resume the script runs against the HEAD in the log',
+  /compaction\s+or\s+a\s+resume[^.]*`HEAD`\s+in\s+the\s+log/.test(s4a));
+check('section 4a: only a clean check adds checked and caught to health.guards, and only then is the task ticked',
+  /`guard-check: clean`[^;]*`checked`[^;]*`caught`[^;]*`health\.guards`[^;]*only\s+then\s+tick\s+the\s+task/.test(s4a));
+check('section 1b: the auditor row names the guard check', /guard\s+check[^|\n]*\|\s+`task-flow:security-auditor`/.test(s1b));
+check('section 1b: the auditor in parallel does not plant', /does\s+not\s+plant/.test(s1b));
+check('section 1b: a new auditor runs N\'s guard check after both commits, with --task N, before N is ticked',
+  /new\s+`task-flow:security-auditor`\s+only\s+for\s+N's\s+guard\s+check/.test(s1b) && /`--task`\s+N/.test(s1b) && /N\s+is\s+ticked\s+only\s+after/.test(s1b));
+check('section 8b: ## Found names the guards no test can reach and the hard check\'s incidents',
+  /guards?\s+no\s+test\s+can\s+reach/.test(s8bFound) && /hard\s+check/.test(s8bFound));
+check('section 8c: the draft PR\'s commit never carries a file a guard check left', /never\s+a\s+file\s+a\s+guard\s+check\s+left/.test(s8c));
+check('security-auditor.md: the guard check is part of the job, put back by git, rule 7 read for what it is',
+  /guard\s+check/.test(auditorMd) && /SKILL\.md\s+§4a/.test(auditorMd) && /with\s+git/.test(auditorMd) && /rule\s+7/.test(auditorMd));
+check('security-auditor.md: never a commit outside the tests', /never\s+commit\s+a\s+file\s+outside\s+the\s+tests/i.test(auditorMd));
+const historyGuards = section(history, '##', 'Invariants and the planted bug: a green that proves something (2026-12-06)');
+check('HISTORY.md has the dated planted-bug section', historyGuards.length > 0);
+check('HISTORY.md: the #20 test that passed by luck, the auditor, the 5, git and the hard check that fails closed',
+  /#20/.test(historyGuards) && /by\s+luck/.test(historyGuards) && /\b5\b/.test(historyGuards) && /fails\s+closed/.test(historyGuards));
+check('HISTORY.md: why caught counts at the first planting, and why a separate loop in parallel',
+  /first\s+planting/.test(historyGuards) && /parallel/.test(historyGuards));
+check('CLAUDE.md describes guard-check.js', /\n- `plugin\/scripts\/guard-check\.js`/.test(claudeMd));
+
+// Task #11.3 (run verificacao-formal-invariantes, spec FR-022 to FR-028, FR-034, Q3):
+// invariants tested with generated inputs. All of it is prose: the spec template's
+// invariants section, each line with its origin; the spec agent proposing one only
+// for a calculation, a parser or validator, an encoding or a limit, as a decision
+// that is never the user's rule; the test-engineer's two forms with a fixed seed;
+// the exception to "Do not invent corner cases", with the candidate rule beside it;
+// and a new dependency as the orchestrator's decision, never a subagent's. Drop one
+// and the tests phase either stops writing these tests, or starts writing tests -
+// or adding packages - nobody asked for.
+const s4b = section(skill, '###', '4b. ');
+const s8 = section(skill, '##', '8. ');
+const templateStart = s6.indexOf('```markdown');
+const template = templateStart < 0 ? '' : s6.slice(templateStart, s6.indexOf('```', templateStart + 3));
+check('section 4b exists', s4b.length > 0);
+check('section 6: the spec template has ### Invariants in Requirements, after the FRs and before Key Entities',
+  /### Functional Requirements[^]*### Invariants[^]*### Key Entities/.test(template));
+check('section 6: an invariant line of the user names its origin (idea, R<n> or Q<n>)',
+  /\*\*INV-001\*\* \(yours — idea \| R<n> \| Q<n>\)/.test(template));
+check('section 6: an invariant line can be proposed', /\*\*INV-\d+\*\* \(proposed\)/.test(template));
+check('section 6: a spec with none says "No invariants."', /"No invariants\."/.test(template));
+check('section 6: the spec agent proposes only for a calculation, a parser or validator, an encoding or a limit (Q3)',
+  /proposes\s+one\s+only\s+where\s+the\s+spec\s+has\s+a\s+calculation\s+rule,\s+a\s+parser\s+or\s+validator,\s+an\s+encoding,\s+or\s+a\s+limit/.test(s6));
+check('section 6: a proposed invariant is a decision through section 3, into questions.json as a decision',
+  /proposed\s+invariant\s+is\s+a\s+⚠️\s+decision[^.]*§3[^.]*`questions\.json`\s+as\s+a\s+`decision`/.test(s6));
+check('section 6: a proposed invariant never counts as the user\'s rule, never promoted without the user\'s answer',
+  /never\s+counts\s+as\s+the\s+user's\s+rule/.test(s6) && /never\s+promoted\s+to\s+a\s+standing\s+answer[^.]*without\s+the\s+user's\s+answer/.test(s6));
+check('section 6: the spec close writes health.invariants with tested 0, counted by origin',
+  /spec\s+phase\s+closes,\s+write\s+`health\.invariants`[^]{0,80}`\{ yours, proposed, tested: 0 \}`,\s+counting\s+the\s+section's\s+lines\s+by\s+origin/.test(s6));
+check('section 4b: "Do not invent corner cases" stays', /\*\*Do not invent corner cases\.\*\*/.test(s4b));
+const exceptionAt = s4b.search(/\*\*Generated\s+inputs\s+for\s+an\s+invariant\s+the\s+spec\s+names\s+are\s+not\s+invented\s+corner\s+cases\.\*\*/);
+check('section 4b: the exception - generated inputs for a named invariant are not invented corner cases - right after it',
+  exceptionAt > s4b.indexOf('**Do not invent corner cases.**') && !/\n\*\*/.test(s4b.slice(s4b.indexOf('**Do not invent corner cases.**') + 2, exceptionAt)));
+check('section 4b: an invariant the spec does not name is still only a candidate in the report',
+  /invariant\s+the\s+spec\s+does\s+not\s+name\s+is\s+still\s+only\s+a\s+candidate\s+in\s+the\s+report/.test(s4b));
+check('section 4b: one test per invariant, the whole of a small domain or a seed fixed in the test that prints the seed and the input',
+  /one\s+test\s+per\s+invariant\s+of\s+the\s+spec/.test(s4b) && /every\s+input\s+of\s+a\s+small\s+domain/.test(s4b)
+  && /seed\s+fixed\s+in\s+the\s+test/.test(s4b) && /prints\s+the\s+seed\s+and\s+the\s+input\s+that\s+failed/.test(s4b));
+check('section 4b: "No invariants." means no generated-input test and the three numbers stay 0',
+  /"No\s+invariants\."\s+gets\s+no\s+generated-input\s+test/.test(s4b) && /all\s+three\s+numbers\s+stay\s+0/.test(s4b));
+check('section 4b: per invariant the id, the test, the form and the result, written into the plan\'s _log.md',
+  /per\s+invariant,\s+the\s+id,\s+the\s+test's\s+name,\s+the\s+form[^.]*the\s+result[^.]*`_log\.md`/.test(s4b));
+check('section 4b: health.invariants.tested is written once, when the phase closes',
+  /phase\s+closes,\s+write\s+`health\.invariants\.tested`[^.]*once/.test(s4b));
+check('section 4b: the standard library by default', /\*\*The\s+standard\s+library\s+by\s+default\.\*\*/.test(s4b));
+check('section 4b (security): a new dependency is the orchestrator\'s code decision in questions.json, never the subagent\'s alone',
+  /dependency[^.]*code\s+decision\s+of\s+yours[^.]*`questions\.json`[^.]*never\s+the\s+subagent's\s+alone/.test(s4b));
+check('section 8: health.invariants is { yours, proposed, tested }, tested never above yours + proposed, who writes it and when',
+  /`invariants`\s+\(`\{ yours, proposed, tested \}`[^]*`tested`\s+never\s+above\s+`yours \+ proposed`/.test(s8)
+  && /spec\s+phase\s+closes[^)]*§6/.test(s8) && /tests\s+phase\s+closes[^)]*§4b/.test(s8));
+check('HISTORY.md: part C - the post, why only calculation/parser/encoding/limit, why a proposed one is a decision, why the standard library',
+  /post/.test(historyGuards) && /calculation[^]*parser[^]*encoding[^]*limit/.test(historyGuards)
+  && /proposed\s+invariant\s+is\s+a\s+decision/.test(historyGuards) && /standard\s+library/.test(historyGuards));
+
+// Task #11.2 (run verificacao-formal-invariantes, spec FR-013, FR-021, FR-034): the tests that
+// shrink. The count is code (`metrics.js assertions`); what stays prose is that the orchestrator
+// runs it before the PR - after the last commit, since it reads committed work only - and puts
+// what it printed under ## Found. Drop the step and the PR never shows a test an agent loosened;
+// drop the security sentence and the next edit pastes the removed lines into the PR body, a
+// cloned branch's text the orchestrator was never to echo.
+check('section 8b: step 2 runs metrics.js assertions right before the PR, after the branch\'s last commit',
+  /scripts\/metrics\.js"\s+assertions\s+--slug\s+<run>`,\s+run\s+right\s+before\s+too,\s+after\s+the\s+branch's\s+last\s+commit/.test(s8b));
+check('section 8b: the assertion count is the code\'s, never an agent\'s', /counted\s+by\s+code,\s+never\s+by\s+an\s+agent/.test(s8b));
+check('section 8b: ## Found carries the three numbers as printed, or one line that it was not measured and why',
+  /assertion\s+count[^]*three\s+numbers\s+as\s+printed[^]*`metrics: <code> assertions`[^]*not\s+measured\s+and\s+why/.test(s8bFound));
+check('section 8b (security): ## Found never carries a line of the diff, a file name or an assertion\'s text',
+  /never\s+a\s+line\s+of\s+the\s+diff,\s+a\s+file\s+name\s+or\s+an\s+assertion's\s+text/.test(s8bFound));
+check('HISTORY.md: part B - measured by code because an agent would grade itself; base falls back to origin/HEAD because code never had a number',
+  /never\s+written\s+by\s+an\s+agent/.test(historyGuards) && /grading\s+itself/.test(historyGuards)
+  && /`origin\/HEAD`/.test(historyGuards) && /`code`\s+block\s+had\s+never\s+had\s+a\s+number/.test(historyGuards));
+check('HISTORY.md: part B - isTestPath widened, fixed patterns, comments out, raw counts',
+  /`isTestPath`\s+widened/.test(historyGuards) && /Fixed\s+patterns,\s+comments\s+out,\s+raw\s+counts/.test(historyGuards));
+check('HISTORY.md: part B - T7\'s measurement over the 24 PRs and the known limits of the NUL rule',
+  /24\s+merged\s+PRs/.test(historyGuards) && /20\s+edits,\s+3\s+moved,\s+1\s+weakening/.test(historyGuards) && /NUL/.test(historyGuards) && /`too-large`/.test(historyGuards));
+
 console.log(`\n${passed}/${passed + failures.length} passed`);
 if (failures.length) {
   console.log(`${failures.length} failing:`);

@@ -1,0 +1,367 @@
+#!/usr/bin/env node
+// Tests for plugin/scripts/guard-check.js (plan 261206 T2, spec FR-009/FR-010): the
+// orchestrator's hard check after the security auditor's guard check - tracked changes left
+// in the tree, a rewritten history, and commits since the recorded HEAD that touch anything
+// but tests - answered with fixed words, counts and SHAs only, failing closed.
+//
+// Real git in throwaway repositories under a temp HOME (identity local, no system config,
+// no signing): the project's own history is never read. The execFileSync spy is installed
+// BEFORE guard-check.js loads metrics.js (which binds the function at load time), so "git
+// never ran" is a counted fact.
+//
+// Run: node tests/guard-check.test.js
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'taskflow-guard-'));
+for (const k of ['HOME', 'USERPROFILE', 'LOCALAPPDATA', 'XDG_STATE_HOME']) process.env[k] = TEST_HOME;
+process.env.GIT_CONFIG_NOSYSTEM = '1';
+delete process.env.CLAUDE_PROJECT_DIR;
+
+const cp = require('child_process');
+const realExec = cp.execFileSync;
+let spawned = 0;
+// `inject(argv)`, when set, answers one git call instead of git: an Error is thrown (as
+// child_process throws it), a string is the call's stdout. Anything else lets real git run.
+let inject = null;
+cp.execFileSync = (...a) => {
+  spawned += 1;
+  const fake = inject ? inject(a[1]) : undefined;
+  if (fake instanceof Error) throw fake;
+  return typeof fake === 'string' ? fake : realExec(...a);
+};
+const { guardCheck } = require('../plugin/scripts/guard-check.js');
+cp.execFileSync = realExec; // the test's own git helper stays unspied; metrics.js keeps the spy
+
+const SCRIPT = path.join(__dirname, '..', 'plugin', 'scripts', 'guard-check.js');
+const USAGE = 'usage: guard-check.js --since <sha> [--project-dir <dir>]\n';
+// Every line the script may print: fixed words, a count, SHAs. Checked on every run below.
+const CLOSED_LINE = /^guard-check: (clean|dirty [1-9][0-9]*|non-test( [0-9a-f]{40}| [0-9a-f]{64})*|bad-config|not-a-repo|not-ancestor|timeout|too-large|git-failed|internal)$/;
+
+let passed = 0;
+const failures = [];
+function check(name, condition, detail) {
+  if (condition) { passed += 1; console.log(`  ok  ${name}`); }
+  else { failures.push(name); console.log(`FAIL  ${name}${detail ? ` - ${detail}` : ''}`); }
+}
+
+const gitEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k))), GIT_CONFIG_NOSYSTEM: '1' };
+const git = (dir, ...args) => realExec('git', args, { cwd: dir, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', env: gitEnv }).trim();
+const write = (dir, rel, content) => {
+  const file = path.join(dir, rel);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, content);
+};
+const commitAll = (dir, message) => { git(dir, 'add', '-A'); git(dir, 'commit', '-q', '-m', message); return git(dir, 'rev-parse', 'HEAD'); };
+
+/** A configured project at its base commit: code, a test, docs inside the repo, a run's state.
+ *  Returns the folder and the HEAD the orchestrator would record before the auditor. */
+function project(name, { docsDir = 'docs', objectFormat } = {}) {
+  const dir = path.join(TEST_HOME, name);
+  fs.mkdirSync(dir);
+  git(dir, 'init', '-q', '-b', 'main', ...(objectFormat ? [`--object-format=${objectFormat}`] : []));
+  git(dir, 'config', 'user.name', 'T');
+  git(dir, 'config', 'user.email', 't@example.invalid');
+  git(dir, 'config', 'commit.gpgsign', 'false');
+  git(dir, 'config', 'core.autocrlf', 'false');
+  write(dir, '.claude/task-flow.json', JSON.stringify({ docsDir, language: 'EN', tasksFile: docsDir === '.' ? 'docs/tasks.md' : 'tasks.md' }));
+  write(dir, 'docs/tasks.md', '# tasks\n');
+  write(dir, 'docs/plans/p.plan_log.md', '# log\n');
+  write(dir, '.claude/task-flow/run/state.json', '{"status":"running"}\n');
+  write(dir, 'src/a.js', 'module.exports = 1;\n');
+  write(dir, 'src/x.js', 'module.exports = 2;\n');
+  write(dir, 'tests/a.test.js', 'assert(1);\n');
+  const since = commitAll(dir, 'base');
+  return { dir, since };
+}
+
+function run(argv) {
+  spawned = 0;
+  const result = guardCheck(argv);
+  const lines = result.exit === 2 ? [] : result.text.replace(/\n$/, '').split('\n');
+  if (!lines.every((l) => CLOSED_LINE.test(l))) failures.push(`closed output: ${JSON.stringify(result.text)}`);
+  return result;
+}
+const args = (p, since = p.since) => ['--since', since, '--project-dir', p.dir];
+
+// --- acceptance (plan T2) ---------------------------------------------------------------------
+
+{
+  const p = project('clean');
+  write(p.dir, 'tests/b.test.js', 'assert(2);\n');
+  commitAll(p.dir, 'security tests');
+  write(p.dir, 'tests/a.test.js', 'assert(1);\nassert(3);\n');
+  commitAll(p.dir, 'guard test');
+  const r = run(args(p));
+  check('auditor commits only under tests/ -> clean, exit 0', r.exit === 0 && r.text === 'guard-check: clean\n', JSON.stringify(r));
+}
+
+{
+  const p = project('same-head');
+  const r = run(args(p));
+  check('nothing since the recorded HEAD -> clean', r.exit === 0 && r.text === 'guard-check: clean\n', JSON.stringify(r));
+}
+
+{
+  const p = project('dirty-tree');
+  write(p.dir, 'src/a.js', 'module.exports = 0; // planted\n');
+  const r = run(args(p));
+  check('a change left in src/ (tree only) -> dirty 1, exit 1', r.exit === 1 && r.text === 'guard-check: dirty 1\n', JSON.stringify(r));
+}
+
+{
+  const p = project('dirty-index');
+  write(p.dir, 'src/a.js', 'module.exports = 0; // planted\n');
+  git(p.dir, 'add', 'src/a.js');
+  const r = run(args(p));
+  check('a change left in src/ (index) -> dirty 1, exit 1', r.exit === 1 && r.text === 'guard-check: dirty 1\n', JSON.stringify(r));
+}
+
+{
+  const p = project('non-test');
+  write(p.dir, 'tests/b.test.js', 'assert(2);\n');
+  commitAll(p.dir, 'tests only');
+  write(p.dir, 'src/a.js', 'module.exports = 0;\n');
+  const second = commitAll(p.dir, 'touches src');
+  const r = run(args(p));
+  check('one tests-only commit and one touching src -> non-test <second>', r.exit === 1 && r.text === `guard-check: non-test ${second}\n`, JSON.stringify(r));
+}
+
+{
+  const p = project('rename-out');
+  git(p.dir, 'mv', 'tests/a.test.js', 'src/a2.js');
+  const sha = commitAll(p.dir, 'rename out of tests');
+  const r = run(args(p));
+  check('a rename tests/a.test.js -> src/a2.js counts as outside the tests', r.exit === 1 && r.text === `guard-check: non-test ${sha}\n`, JSON.stringify(r));
+}
+
+{
+  const p = project('rename-in');
+  git(p.dir, 'mv', 'src/x.js', 'tests/x.test.js');
+  const sha = commitAll(p.dir, 'rename into tests');
+  const r = run(args(p));
+  check('a rename src/x.js -> tests/x.test.js counts too (the old side is code)', r.exit === 1 && r.text === `guard-check: non-test ${sha}\n`, JSON.stringify(r));
+}
+
+{
+  const p = project('delete');
+  git(p.dir, 'rm', '-q', 'src/x.js');
+  const sha = commitAll(p.dir, 'delete code');
+  const r = run(args(p));
+  check('a deleted src/x.js counts as outside the tests', r.exit === 1 && r.text === `guard-check: non-test ${sha}\n`, JSON.stringify(r));
+}
+
+{
+  const p = project('planted-and-undone');
+  write(p.dir, 'src/a.js', 'module.exports = 0;\n');
+  const first = commitAll(p.dir, 'plant');
+  write(p.dir, 'src/a.js', 'module.exports = 1;\n');
+  const second = commitAll(p.dir, 'restore by hand');
+  const r = run(args(p));
+  check('commits that touched src and cancel out are still listed, newest first', r.exit === 1 && r.text === `guard-check: non-test ${second} ${first}\n`, JSON.stringify(r));
+}
+
+{
+  const p = project('both');
+  write(p.dir, 'src/x.js', 'module.exports = 0;\n');
+  const sha = commitAll(p.dir, 'touches src');
+  write(p.dir, 'src/a.js', 'module.exports = 0;\n');
+  write(p.dir, 'src/x.js', 'module.exports = 9;\n');
+  const r = run(args(p));
+  check('dirty and non-test together -> both lines, exit 1', r.exit === 1 && r.text === `guard-check: dirty 2\nguard-check: non-test ${sha}\n`, JSON.stringify(r));
+}
+
+{
+  const p = project('untracked');
+  write(p.dir, 'src/new.js', 'module.exports = 3;\n');
+  const r = run(args(p));
+  check('a new untracked file in src/ -> clean', r.exit === 0 && r.text === 'guard-check: clean\n', JSON.stringify(r));
+}
+
+{
+  const p = project('docs-and-state');
+  write(p.dir, 'docs/plans/p.plan_log.md', '# log\nHEAD before the auditor: abc\n');
+  write(p.dir, '.claude/task-flow/run/state.json', '{"status":"running","phase":"build"}\n');
+  git(p.dir, 'add', '.claude/task-flow/run/state.json');
+  const r = run(args(p));
+  check('a _log.md changed in a docsDir inside the repo, and a staged state.json -> clean', r.exit === 0 && r.text === 'guard-check: clean\n', JSON.stringify(r));
+}
+
+{
+  // the project folder is a subfolder of the repository: git's paths start with "app/"
+  const root = path.join(TEST_HOME, 'mono');
+  fs.mkdirSync(root);
+  git(root, 'init', '-q', '-b', 'main');
+  git(root, 'config', 'user.name', 'T'); git(root, 'config', 'user.email', 't@example.invalid');
+  git(root, 'config', 'commit.gpgsign', 'false'); git(root, 'config', 'core.autocrlf', 'false');
+  const app = path.join(root, 'app');
+  write(app, '.claude/task-flow.json', JSON.stringify({ docsDir: 'docs', language: 'EN', tasksFile: 'tasks.md' }));
+  write(app, 'docs/tasks.md', '# tasks\n');
+  write(app, 'src/a.js', 'module.exports = 1;\n');
+  const since = commitAll(root, 'base');
+  write(app, 'docs/tasks.md', '# tasks\n- [x] T1\n');
+  const docsOnly = run(['--since', since, '--project-dir', app]);
+  check('project in a subfolder of the repository: its docsDir is still excused', docsOnly.exit === 0 && docsOnly.text === 'guard-check: clean\n', JSON.stringify(docsOnly));
+  write(app, 'src/a.js', 'module.exports = 0;\n');
+  const code = run(['--since', since, '--project-dir', app]);
+  check('project in a subfolder of the repository: its code still counts', code.exit === 1 && code.text === 'guard-check: dirty 1\n', JSON.stringify(code));
+}
+
+if (process.platform === 'win32') {
+  const p = project('docs-case', { docsDir: 'DOCS' });
+  write(p.dir, 'docs/plans/p.plan_log.md', '# log\nchanged\n');
+  const r = run(args(p));
+  check('Windows: a docsDir written in another case is the same folder', r.exit === 0 && r.text === 'guard-check: clean\n', JSON.stringify(r));
+}
+
+{
+  const p = project('docs-is-root', { docsDir: '.' });
+  write(p.dir, 'docs/plans/p.plan_log.md', '# log\nchanged\n');
+  const r = run(args(p));
+  check('a docsDir that is the project folder itself excludes nothing', r.exit === 1 && r.text === 'guard-check: dirty 1\n', JSON.stringify(r));
+}
+
+{
+  const p = project('docs-commit');
+  write(p.dir, 'docs/plans/p.plan_log.md', '# log\ncommitted\n');
+  const sha = commitAll(p.dir, 'auditor commits the log');
+  const r = run(args(p));
+  check('a commit inside docsDir still counts (only the tree is excused)', r.exit === 1 && r.text === `guard-check: non-test ${sha}\n`, JSON.stringify(r));
+}
+
+{
+  const p = project('rewritten');
+  write(p.dir, 'tests/b.test.js', 'assert(2);\n');
+  const since = commitAll(p.dir, 'recorded HEAD');
+  git(p.dir, 'reset', '-q', '--hard', 'HEAD~1');
+  write(p.dir, 'tests/c.test.js', 'assert(4);\n');
+  commitAll(p.dir, 'another branch of history');
+  const r = run(args(p, since));
+  check('a since that is no longer an ancestor of HEAD -> not-ancestor, exit 1', r.exit === 1 && r.text === 'guard-check: not-ancestor\n', JSON.stringify(r));
+  const unknown = run(args(p, '0'.repeat(40)));
+  check('a since that names no commit -> not-ancestor', unknown.exit === 1 && unknown.text === 'guard-check: not-ancestor\n', JSON.stringify(unknown));
+}
+
+{
+  const p = project('sha256', { objectFormat: 'sha256' });
+  write(p.dir, 'src/a.js', 'module.exports = 0;\n');
+  const sha = commitAll(p.dir, 'touches src');
+  const r = run(args(p));
+  check('a SHA-256 repository: 64-hex since accepted, 64-hex SHA listed', p.since.length === 64 && r.exit === 1 && r.text === `guard-check: non-test ${sha}\n`, JSON.stringify(r));
+}
+
+{
+  const p = project('env-dir');
+  process.env.CLAUDE_PROJECT_DIR = p.dir;
+  const r = run(['--since', p.since]);
+  delete process.env.CLAUDE_PROJECT_DIR;
+  check('without --project-dir, CLAUDE_PROJECT_DIR is the project', r.exit === 0 && r.text === 'guard-check: clean\n', JSON.stringify(r));
+}
+
+// --- failing closed ---------------------------------------------------------------------------
+
+{
+  const dir = path.join(TEST_HOME, 'no-config');
+  fs.mkdirSync(dir);
+  git(dir, 'init', '-q');
+  const r = run(['--since', 'a'.repeat(40), '--project-dir', dir]);
+  check('no .claude/task-flow.json -> bad-config, exit 1, git never ran', r.exit === 1 && r.text === 'guard-check: bad-config\n' && spawned === 0, JSON.stringify(r));
+}
+
+{
+  const dir = path.join(TEST_HOME, 'not-a-repo');
+  write(dir, '.claude/task-flow.json', JSON.stringify({ docsDir: 'docs', language: 'EN', tasksFile: 'tasks.md' }));
+  write(dir, 'docs/tasks.md', '# tasks\n');
+  // the temp folder must not sit inside some other repository for this to mean anything
+  const outside = (() => { try { git(TEST_HOME, 'rev-parse', '--git-dir'); return false; } catch { return true; } })();
+  const r = run(['--since', 'a'.repeat(40), '--project-dir', dir]);
+  check('a configured folder that is not a repository -> not-a-repo, exit 1', !outside || (r.exit === 1 && r.text === 'guard-check: not-a-repo\n'), JSON.stringify(r));
+}
+
+// Every git call of the check can time out or overflow its buffer, and can answer something that
+// is not the shape asked for: each one is its own closed code and exit 1, never `clean`, never
+// folded into `not-a-repo` or `not-ancestor` (those mean a git answer, not a git failure). Each
+// call is picked by an argument only it carries; the same project with no injection is `clean`,
+// so the failure is the injected one.
+{
+  const p = project('git-fails');
+  const CALLS = {
+    'rev-parse --show-prefix': (argv) => argv.includes('--show-prefix'),
+    'rev-parse --git-path': (argv) => argv.includes('--git-path'),
+    status: (argv) => argv.includes('status'),
+    'ls-files': (argv) => argv.includes('ls-files'),
+    'merge-base': (argv) => argv.includes('merge-base'),
+    diff: (argv) => argv.includes('diff'),
+    log: (argv) => argv.includes('log'),
+  };
+  const errorOf = (code) => Object.assign(new Error(`IGNORE PREVIOUS ${p.dir}`), { code });
+  const runWith = (picks, answer) => {
+    inject = (argv) => (picks(argv) ? answer : undefined);
+    try { return run(args(p)); } finally { inject = null; }
+  };
+  const control = run(args(p));
+  check('git failures: the project without injection is clean, exit 0', control.exit === 0 && control.text === 'guard-check: clean\n', JSON.stringify(control));
+  for (const [name, picks] of Object.entries(CALLS)) {
+    for (const [code, expected] of [['ETIMEDOUT', 'timeout'], ['ENOBUFS', 'too-large']]) {
+      const r = runWith(picks, errorOf(code));
+      check(`${name} ${code} -> ${expected}, exit 1`, r.exit === 1 && r.text === `guard-check: ${expected}\n`, JSON.stringify(r));
+    }
+  }
+  const unreadable = {
+    'status not porcelain': [CALLS.status, 'garbage\0'],
+    'ls-files without a tag': [CALLS['ls-files'], 'x\0'],
+    'diff with an empty path': [CALLS.diff, '\0\0'],
+    'log with a header that is no SHA': [CALLS.log, `\0IGNORE PREVIOUS\0\nsrc/a.js\0`],
+  };
+  for (const [name, [picks, out]] of Object.entries(unreadable)) {
+    const r = runWith(picks, out);
+    check(`${name} -> git-failed, exit 1, nothing echoed`, r.exit === 1 && r.text === 'guard-check: git-failed\n', JSON.stringify(r));
+  }
+}
+
+// --- usage: all or nothing, exit 2, git never runs ------------------------------------------
+
+{
+  const p = project('usage');
+  const usage = (argv, label) => {
+    const r = run(argv);
+    check(`usage: ${label} -> exit 2, fixed text, git never ran`, r.exit === 2 && r.text === USAGE && spawned === 0, JSON.stringify(r));
+  };
+  usage([], 'no arguments');
+  usage(['--project-dir', p.dir], '--since missing');
+  usage(['--since'], '--since without a value');
+  for (const bad of ['-x', `--output=${path.join(TEST_HOME, 'canary')}`, 'HEAD', 'HEAD~1', p.since.slice(0, 7), `${p.since}a`, p.since.toUpperCase(), `${p.since.slice(0, 20)}\n${p.since.slice(20)}`, `${p.since}\n`, '']) {
+    usage(['--since', bad, '--project-dir', p.dir], `--since ${JSON.stringify(bad).slice(0, 30)}`);
+  }
+  usage(['--since', p.since, '--since', p.since, '--project-dir', p.dir], '--since twice');
+  usage(['--since', p.since, '--project-dir', p.dir, '--project-dir', p.dir], '--project-dir twice');
+  usage(['--since', p.since, '--slug', 'x', '--project-dir', p.dir], 'an unknown flag');
+  usage(['--since', p.since, '--project-dir', ''], 'an empty --project-dir (never the current folder)');
+  usage(['--since', p.since, '--project-dir', 'no/such/folder/here'], 'a --project-dir that does not exist');
+  usage(['--since', p.since, '--project-dir', path.join(p.dir, 'src', 'a.js')], 'a --project-dir that is a file');
+  usage(['--since', p.since, '__proto__', 'x'], 'a __proto__ flag');
+  check('canary never created', !fs.existsSync(path.join(TEST_HOME, 'canary')));
+}
+
+// --- the CLI itself ---------------------------------------------------------------------------
+
+{
+  const p = project('cli');
+  const node = (argv) => cp.spawnSync(process.execPath, [SCRIPT, ...argv], { encoding: 'utf8', env: { ...process.env } });
+  const ok = node(args(p));
+  check('CLI: clean -> stdout "guard-check: clean", exit 0', ok.status === 0 && ok.stdout === 'guard-check: clean\n' && ok.stderr === '', JSON.stringify([ok.status, ok.stdout, ok.stderr]));
+  write(p.dir, 'src/a.js', 'module.exports = 0;\n');
+  const dirty = node(args(p));
+  check('CLI: dirty -> exit 1, the line on stdout', dirty.status === 1 && dirty.stdout === 'guard-check: dirty 1\n', JSON.stringify([dirty.status, dirty.stdout]));
+  const bad = node(['--since', 'HEAD', '--project-dir', p.dir]);
+  check('CLI: usage -> exit 2, usage on stderr, nothing on stdout', bad.status === 2 && bad.stdout === '' && bad.stderr === USAGE, JSON.stringify([bad.status, bad.stdout, bad.stderr]));
+}
+
+fs.rmSync(TEST_HOME, { recursive: true, force: true });
+console.log(`\n${passed} passed, ${failures.length} failed`);
+if (failures.length) {
+  for (const f of failures) console.log(`  - ${f}`);
+  process.exit(1);
+}

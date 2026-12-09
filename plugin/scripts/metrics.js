@@ -120,6 +120,15 @@ const DEVIATION = Object.freeze([
   { id: 'explainedPerRun', per: null, worse: 'higher', rel: 0.5, floor: 1 },
   { id: 'maxRound', per: null, worse: 'higher', rel: 0.5, floor: 1 },
   { id: 'testCodeRatio', per: null, worse: 'lower', rel: 0.25, floor: 0.10 },
+  // Run verificacao-formal-invariantes (plan T5, FR-031, Q4): three more initial,
+  // unmeasured guesses - no run had these numbers when they were written (the reasons
+  // are in that plan's log). guardCatchRate varies by nature: testCodeRatio's margins.
+  // invariantsTestedRate should sit near 100% and one invariant left untested must show:
+  // cacheHitRate's tight margins. assertionsRemovedPerTask has a median near 0: floor 1
+  // keeps one in-place edit of an assertion from deviating.
+  { id: 'guardCatchRate', per: null, worse: 'lower', rel: 0.25, floor: 0.10 },
+  { id: 'assertionsRemovedPerTask', per: 'task', worse: 'higher', rel: 0.5, floor: 1 },
+  { id: 'invariantsTestedRate', per: null, worse: 'lower', rel: 0.10, floor: 0.05 },
 ].map((metric) => Object.freeze(metric)));
 
 /** Boundary values are computed in floating point (0.94 - 0.094 is not exactly
@@ -132,6 +141,19 @@ const MAX_COUNT = 1e12;
 
 const MAX_PHASE_LOG = 16;
 const MAX_TASK_RETRY_KEYS = 200;
+
+/** What makes a line of a test file an assertion (run verificacao-formal-invariantes, spec FR-017;
+ *  read by `readAssertions`). Fixed here and never configurable: a repository's text turned into a
+ *  regular expression would be one more untrusted input (and a ReDoS). A pattern counts only at the
+ *  start of a word - not after a letter, digit or `_` - so `reassert`, `checker(` and `unexpect` do
+ *  not, while names that start with one do (`assertEquals`, `Assert.Equal`, `.Should()`, `ShouldBe`)
+ *  and so, literally, does `expected` (the noise plan T7 measures). A comment line - `//`, `#`,
+ *  `/*`, `*` or `--` after the leading spaces - is never an assertion: commenting one out is
+ *  exactly the weakening this looks for. Both expressions are anchored or literal: linear. */
+const ASSERTION_PATTERNS = Object.freeze({
+  assertion: /(?<![\p{L}\p{N}_])(?:assert|Assert|expect|Expect|Should|Verify\(|check\()/u,
+  comment: /^\s*(?:\/\/|#|\/\*|\*|--)/,
+});
 
 // --- closed shapes -------------------------------------------------------------
 
@@ -157,6 +179,14 @@ const ROW_KEYS = [
   'v', 'run', 'created', 'closedAt', 'outcome', 'mode', 'primaryModel', 'models', 'sizePoints',
   'tasks', 'tests', 'review', 'hardenFindings', 'questions', 'code', 'tokens', 'tokensNull', 'agent',
 ];
+// v 2 (run verificacao-formal-invariantes, plan T4, FR-030) = v 1 plus three blocks, each null
+// when not measured: guards (the planted-bug check), assertions (test lines removed/added) and
+// invariants (spec invariants tested). WHY a new version and not three optional keys: a task-flow
+// 2.4.5 reading a v 2 line sees another version and IGNORES it (validateRow's `ignored`), instead
+// of counting it as a malformed line; and each version stays ONE closed shape - a v 1 line keeps
+// exactly its old keys (one of the new ones in it is invalid), a v 2 line must carry all three.
+// v 1 lines already written stay valid and stay in the baseline of today's metrics.
+const ROW_KEYS_V2 = [...ROW_KEYS, 'guards', 'assertions', 'invariants'];
 
 const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -215,8 +245,17 @@ function isModels(value) {
   return Array.isArray(value) && value.length <= 8 && value.every((model) => typeof model === 'string' && SHAPE.model.test(model));
 }
 
+/** `guards: { checked, caught }` (FR-029): exact own keys, counts, and a guard can only be
+ *  caught if it was checked. The ONE definition: the row validator and parseHealth both use it. */
+const isGuards = (value) => hasExactKeys(value, ['checked', 'caught']) && isCount(value.checked) && isCount(value.caught) && value.caught <= value.checked;
+
+/** `invariants: { yours, proposed, tested }` (FR-029): exact own keys, counts, and no more
+ *  invariants tested than the spec has. Shared like isGuards. */
+const isInvariants = (value) => hasExactKeys(value, ['yours', 'proposed', 'tested']) &&
+  isCount(value.yours) && isCount(value.proposed) && isCount(value.tested) && value.tested <= value.yours + value.proposed;
+
 /**
- * Is `row` a valid version-1 metrics line? Never throws.
+ * Is `row` a valid version-1 or version-2 metrics line? Never throws.
  *
  * `{ ok: true, row }`, or `{ ok: false }` for a wrong shape, or
  * `{ ok: false, ignored: true }` for another version: a row written by a newer
@@ -228,8 +267,9 @@ function isModels(value) {
 function validateRow(row) {
   try {
     if (!isObject(row)) return { ok: false };
-    if (hasOwn(row, 'v') && row.v !== 1 && typeof row.v === 'number') return { ok: false, ignored: true };
-    if (!hasExactKeys(row, ROW_KEYS) || row.v !== 1) return { ok: false };
+    if (hasOwn(row, 'v') && row.v !== 1 && row.v !== 2 && typeof row.v === 'number') return { ok: false, ignored: true };
+    const v2 = row.v === 2;
+    if (!hasExactKeys(row, v2 ? ROW_KEYS_V2 : ROW_KEYS) || (row.v !== 1 && !v2)) return { ok: false };
 
     const scalar =
       isSlug(row.run) &&
@@ -248,7 +288,8 @@ function validateRow(row) {
       isBlock(row.questions, counts('total', 'open', 'explained', 'maxRound')) &&
       isBlock(row.code, counts('added', 'removed', 'files', 'testAdded', 'codeAdded')) &&
       isBlock(row.agent, counts('requests', 'toolCalls', 'toolErrors', 'contextPeak')) &&
-      isBlock(row.tokens, { ...counts('input', 'cacheCreate', 'cacheRead', 'output'), cacheHitRate: orNull(isRate), byPhase: isByPhase });
+      isBlock(row.tokens, { ...counts('input', 'cacheCreate', 'cacheRead', 'output'), cacheHitRate: orNull(isRate), byPhase: isByPhase }) &&
+      (!v2 || (orNull(isGuards)(row.guards) && isBlock(row.assertions, counts('removed', 'added')) && orNull(isInvariants)(row.invariants)));
     if (!blocks) return { ok: false };
 
     // tokensNull explains a missing tokens block, and only that: both together, or
@@ -318,13 +359,19 @@ function parsePhaseLog(value) {
   return entries;
 }
 
+/** A fresh object with only `keys` of an already validated `value`, in that order. */
+const copyKeys = (value, keys) => Object.fromEntries(keys.map((key) => [key, value[key]]));
+
 /**
- * What metrics.js takes from a state.json: `startedAt`, `phaseLog` and the four
+ * What metrics.js takes from a state.json: `startedAt`, `phaseLog` and the six
  * `health` facts, each independently null when absent or malformed. Never throws,
  * never mutates `state`, and copies (nothing returned aliases the input).
+ * `health.guards`/`health.invariants` (plan T4, FR-029) are all or nothing per field;
+ * a `health.assertions` is NOT read: that block is measured from git (T8), never taken
+ * from a file the repository carries.
  */
 function parseHealth(state) {
-  const none = { startedAt: null, phaseLog: null, health: { taskRetries: null, testsGreenFirstRun: null, review: null, hardenFindings: null } };
+  const none = { startedAt: null, phaseLog: null, health: { taskRetries: null, testsGreenFirstRun: null, review: null, hardenFindings: null, guards: null, invariants: null } };
   try {
     if (!isObject(state)) return none;
     const health = hasOwn(state, 'health') && isObject(state.health) ? state.health : null;
@@ -337,6 +384,8 @@ function parseHealth(state) {
         testsGreenFirstRun: isBool(own('testsGreenFirstRun')) ? own('testsGreenFirstRun') : null,
         review: parseReview(own('review')),
         hardenFindings: isCount(own('hardenFindings')) ? own('hardenFindings') : null,
+        guards: isGuards(own('guards')) ? copyKeys(own('guards'), ['checked', 'caught']) : null,
+        invariants: isInvariants(own('invariants')) ? copyKeys(own('invariants'), ['yours', 'proposed', 'tested']) : null,
       },
     };
   } catch {
@@ -475,7 +524,7 @@ function readHistory(projectDir, stateDir) {
  * `{ ok: false, code }` with code `invalid-row`, `unsafe-path` or `write-failed`;
  * never throws, never creates `stateDir` (no state folder means no run to measure).
  *
- * The row is re-validated here so that nothing that is not a closed-shape v1 row can
+ * The row is re-validated here so that nothing that is not a closed-shape v1 or v2 row can
  * reach the file, whoever the caller is, and it is serialised from the validated
  * object, then written by appendLine (no size cap on the file: the reader reads a
  * bounded tail of it).
@@ -703,6 +752,13 @@ function appendLine(projectDir, stateDir, file, body, maxFileBytes) {
 // Only numbers leave this function. Paths are read to classify a file as test or code
 // and dropped. Every failure ends as `{ code: null, reason }` with a closed reason;
 // nothing here throws and nothing here can fail a run.
+//
+// Defences (2) to (5) live in `runGit`, the one way this file asks git anything, so the
+// readers that came later (the base of the diff here, the guard check and the assertion
+// reader of task #11) get the same ones by construction instead of by copy. `diffBase`
+// is the one answer to "against what is this branch measured", and `isTestPath` the one
+// answer to "is this a test file": the `code` block and everything after it share both
+// (spec 261206 FR-014, FR-016), so two readers can never disagree about either.
 
 const { execFileSync } = require('child_process');
 
@@ -714,11 +770,15 @@ function isSafeRef(value) {
   return typeof value === 'string' && SAFE_REF.test(value) && !value.includes('..') && !value.includes('//') && !value.endsWith('/') && !value.endsWith('.lock');
 }
 
-/** Fixed patterns from the spec: a `test`/`tests`/`__tests__` folder, or *.test.* / *.spec.* */
+/** Fixed patterns: a `test`/`tests`/`__tests__` folder or one whose name ends in `Tests`
+ *  (.NET's `Foo.Tests`, `Foo.UnitTests`: measured in two configured projects, outside any
+ *  `tests/`); a `*.test.*` / `*.spec.*` file, or the Python and Go conventions `test_*.py`,
+ *  `*_test.py`, `*_test.go`. Case-sensitive and anchored, so `Testsuite/`, `contests/`,
+ *  `contest_x.py` and `latest.py` stay code. */
 function isTestPath(file) {
   const parts = file.split('/');
   const name = parts[parts.length - 1];
-  return parts.slice(0, -1).some((p) => p === 'test' || p === 'tests' || p === '__tests__') || /\.(test|spec)\.[^./]+$/.test(name);
+  return parts.slice(0, -1).some((p) => /^(test|tests|__tests__)$|Tests$/.test(p)) || /\.(test|spec)\.[^./]+$|^test_.*\.py$|_test\.(py|go)$/.test(name);
 }
 
 /** Inherited GIT_* variables (GIT_DIR, GIT_WORK_TREE, GIT_CONFIG_*, GIT_OBJECT_DIRECTORY, ...) could point git at another repo or inject config: none reach the child. */
@@ -733,26 +793,11 @@ const noCode = (reason) => ({ code: null, reason });
 function readCode(options) {
   try {
     const { projectDir, branch, base } = options && typeof options === 'object' ? options : {};
-    if (typeof projectDir !== 'string' || projectDir === '' || projectDir.includes('\0')) return noCode('bad-input');
     if (!isSafeRef(branch) || !isSafeRef(base)) return noCode('bad-ref');
-    let out;
-    try {
-      out = execFileSync(
-        'git',
-        ['--no-pager', '-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'core.pager=cat',
-          'diff', '--numstat', '-z', '-M', '--no-ext-diff', '--no-textconv', `${base}...${branch}`, '--'],
-        {
-          cwd: projectDir, shell: false, timeout: CONSTANTS.GIT_TIMEOUT_MS, maxBuffer: CONSTANTS.GIT_MAX_BUFFER,
-          stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, encoding: 'utf8',
-          env: { ...cleanEnv(), GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_EXTERNAL_DIFF: '', GIT_PAGER: 'cat' },
-        },
-      );
-    } catch (error) {
-      const c = error && error.code;
-      return noCode(c === 'ETIMEDOUT' ? 'timeout' : c === 'ENOBUFS' ? 'too-large' : c === 'ENOENT' ? 'no-git' : 'git-failed');
-    }
+    const git = runGit(projectDir, ['diff', '--numstat', '-z', '-M', '--no-ext-diff', '--no-textconv', `${base}...${branch}`, '--']);
+    if (git.reason) return noCode(git.reason);
     // -z records: "<added>\t<removed>\t<path>\0"; a rename is "<a>\t<r>\t\0<old>\0<new>\0".
-    const tokens = out.split('\0');
+    const tokens = git.out.split('\0');
     if (tokens[tokens.length - 1] === '') tokens.pop();
     const total = { added: 0, removed: 0, files: 0, testAdded: 0, codeAdded: 0 };
     for (let i = 0; i < tokens.length; i += 1) {
@@ -776,6 +821,160 @@ function readCode(options) {
     return { code: total, reason: null };
   } catch {
     return noCode('internal');
+  }
+}
+
+/** One read-only git call in `projectDir`: `{ out, reason: null }` with stdout as text, or
+ *  `{ out: null, reason }` with a closed reason. The caller has already shape-checked every
+ *  untrusted argument. No shell; config that could run a program (fsmonitor, an external
+ *  diff, a pager) is off on the command line and every inherited GIT_* variable is dropped;
+ *  stdin and stderr are ignored (git's messages can quote paths); bounded by a timeout and
+ *  maxBuffer. The error itself is never kept, only what kind it was. An empty or NUL dir is
+ *  refused before git runs: an empty cwd would silently mean the current folder.
+ *  `indexFile`, when a string, is the one GIT_* variable a caller may set (GIT_INDEX_FILE):
+ *  guard-check.js points `status` at a scratch copy of the index so it can compare content
+ *  without trusting, or ever writing, the real one. Every other caller leaves it out, so
+ *  their environment is cleaned exactly as before. `timeoutMs`, when given, is the caller's time
+ *  left (readAssertions' deadline): it can only shorten GIT_TIMEOUT_MS, in whole milliseconds
+ *  (child_process refuses a fraction), and with less than 1 ms left git never starts - a timeout
+ *  of 0 would mean no timeout at all. */
+function runGit(projectDir, args, indexFile, timeoutMs) {
+  if (typeof projectDir !== 'string' || projectDir === '' || projectDir.includes('\0')) return { out: null, reason: 'bad-input' };
+  const timeout = timeoutMs === undefined ? CONSTANTS.GIT_TIMEOUT_MS : Math.min(CONSTANTS.GIT_TIMEOUT_MS, Math.floor(timeoutMs));
+  if (!(timeout >= 1)) return { out: null, reason: 'timeout' };
+  try {
+    const out = execFileSync(
+      'git',
+      ['--no-pager', '-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'core.pager=cat', ...args],
+      {
+        cwd: projectDir, shell: false, timeout, maxBuffer: CONSTANTS.GIT_MAX_BUFFER,
+        stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, encoding: 'utf8',
+        env: { ...cleanEnv(), ...(typeof indexFile === 'string' ? { GIT_INDEX_FILE: indexFile } : {}),
+          GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_EXTERNAL_DIFF: '', GIT_PAGER: 'cat' },
+      },
+    );
+    return { out, reason: null };
+  } catch (error) {
+    const c = error && error.code;
+    return { out: null, reason: c === 'ETIMEDOUT' ? 'timeout' : c === 'ENOBUFS' ? 'too-large' : c === 'ENOENT' ? 'no-git' : 'git-failed' };
+  }
+}
+
+/** The base every diff of a run is measured against: `{ base, reason: null }` or
+ *  `{ base: null, reason }`. `branches.from`, when the configuration has that key of its own
+ *  (prototype keys do not count), is the base if it passes isSafeRef, and `bad-ref` if not:
+ *  the configuration named a base, and numbers against another one would answer a question
+ *  nobody asked, so there is no fallback then. Without the key, the clone's local
+ *  `refs/remotes/origin/HEAD` (`git clone` creates it; read without the network) when it
+ *  names a commit; without that, `no-base` - never a guessed `main`. What git printed is
+ *  never returned: only the constant or the already-checked configuration value. The
+ *  constant is the full ref name, never the short `origin/HEAD`: git resolves a short name
+ *  through refs/tags/ and refs/heads/ before refs/remotes/, so a cloned repository's own
+ *  branch or tag `origin/HEAD` would otherwise choose the base the diff is measured against,
+ *  while the full name is git's first lookup rule and nothing else can stand in for it. */
+function diffBase(projectDir, config) {
+  try {
+    const raw = isObject(config) && isObject(config.raw) ? config.raw : {};
+    if (hasOwn(raw, 'branches') && isObject(raw.branches) && hasOwn(raw.branches, 'from')) {
+      const from = raw.branches.from;
+      return isSafeRef(from) ? { base: from, reason: null } : { base: null, reason: 'bad-ref' };
+    }
+    const git = runGit(projectDir, ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/HEAD^{commit}']);
+    if (git.reason === null) return { base: 'refs/remotes/origin/HEAD', reason: null };
+    // a missing ref is git's ordinary non-zero exit: no base; a git that timed out or is absent says so
+    return { base: null, reason: git.reason === 'git-failed' ? 'no-base' : git.reason };
+  } catch {
+    return { base: null, reason: 'internal' };
+  }
+}
+
+// --- assertion lines a branch removed from its base's tests (spec 261206 FR-015..FR-020; plan T6) --
+//
+// `readAssertions({ projectDir, branch, base, deadline })` -> `{ assertions: { removed, added,
+// files }, reason: null }` or `{ assertions: null, reason }` with a closed reason. WHY: an agent
+// that loosens a test until it is green is the one threat no agent can be asked to report on itself,
+// so the count is the code's (story 2). It never blocks, never throws, and never returns a byte of
+// the diff - only three counts or a code (FR-019, FR-020).
+//
+// Two reads, both through runGit (its defences are this reader's) and both shape-checked refs first:
+//   1. `--name-status -z -M`: which files count. A file counts when its path IN THE BASE is a test
+//      path (isTestPath, the one classification) and it was modified (M), changed type (T), renamed
+//      (R) or deleted (D); a file the branch added (A, or C, a copy) never does (FR-015).
+//   2. `-U0 -w` over exactly those paths, `--literal-pathspecs` so no name is a glob or magic. A
+//      file renamed inside the tests is given by both paths (git pairs them, only the edits show); a
+//      file renamed OUT of the tests by its old path alone, so git shows it deleted and every
+//      assertion counts as removed - a pathspec filters before rename detection (proven by a test
+//      before anything here relied on it). `-w` drops changes of spaces and of line ends (it already
+//      ignores a CR; `--ignore-cr-at-eol` says so out loud).
+//   `--relative` on the first read: its names are relative to the project folder, as a pathspec
+//   always is, also when the project is a folder below the repository root.
+// The patch is read with state: a header up to its first `@@`, then `+`/`-` lines are content up to
+// the next `diff --git` (a removed `-- note` prints as `--- note` and is content, not a header);
+// context lines and `\ No newline at end of file` are skipped.
+// Binary (plan D2): the second read runs with `--text`, because an attribute (`-diff`, `binary`; from
+// the branch, the base, the work tree or .git/info) would otherwise make git print a weakened test as
+// "Binary files differ" and hide its removed lines - the very evasion this count exists to see.
+// Instead a file whose patch holds a NUL byte is binary, git's own sign read from the bytes and not
+// from an attribute, and ALL its lines count 0, those before the NUL too (spec: binary = 0 lines).
+// The sign is read in the PATCH, not the whole blob as git does: under `-U0` a binary whose NULs all
+// sit in unchanged lines reads as text (pinned by a test, reported with D2). A big binary printed by
+// `--text` can pass GIT_MAX_BUFFER: `too-large`, as a big text test is.
+// Removed and added are counted apart, line by line, never paired (FR-018). Each count is at most
+// the number of lines of an output bounded by GIT_MAX_BUFFER, so far below MAX_CODE_COUNT.
+// `deadline` (ms since the epoch) can only bring BUDGET_MS forward, and each git call gets
+// min(GIT_TIMEOUT_MS, the time left), taken again before the second one.
+
+const noAssertions = (reason) => ({ assertions: null, reason });
+const NAME_STATUS = /^([ACDMRTUXB])[0-9]{0,3}$/;
+const isAssertionLine = (text) => !ASSERTION_PATTERNS.comment.test(text) && ASSERTION_PATTERNS.assertion.test(text);
+
+function readAssertions(options) {
+  try {
+    const { projectDir, branch, base, deadline: given } = options && typeof options === 'object' ? options : {};
+    if (!isSafeRef(branch) || !isSafeRef(base)) return noAssertions('bad-ref');
+    const deadline = deadlineWithin(given, CONSTANTS.BUDGET_MS);
+    const range = `${base}...${branch}`;
+    const names = runGit(projectDir, ['diff', '--name-status', '-z', '-M', '--relative', '--no-ext-diff', '--no-textconv', range, '--'], undefined, deadline - Date.now());
+    if (names.reason) return noAssertions(names.reason);
+    // -z records: "<status>\0<path>\0", a rename or copy "<R|C><score>\0<old>\0<new>\0"
+    const tokens = names.out.split('\0');
+    if (tokens.pop() !== '') return noAssertions('unreadable-output');
+    const paths = [];
+    let files = 0;
+    for (let i = 0; i < tokens.length; i += 1) {
+      const m = NAME_STATUS.exec(tokens[i]);
+      const pair = !!m && (m[1] === 'R' || m[1] === 'C');
+      const old = tokens[i + 1];
+      const now = pair ? tokens[i + 2] : old;
+      if (!m || !old || !now) return noAssertions('unreadable-output');
+      i += pair ? 2 : 1;
+      if (!'MTDR'.includes(m[1]) || !isTestPath(old)) continue;
+      files += 1;
+      paths.push(old);
+      if (m[1] === 'R' && isTestPath(now)) paths.push(now);
+    }
+    // nothing counted: no second read (with no pathspec it would be the whole diff)
+    if (files === 0) return { assertions: { removed: 0, added: 0, files: 0 }, reason: null };
+    const patch = runGit(projectDir, ['--literal-pathspecs', 'diff', '--text', '-U0', '-M', '-w', '--ignore-cr-at-eol', '--no-color', '--no-ext-diff', '--no-textconv', range, '--', ...paths], undefined, deadline - Date.now());
+    if (patch.reason) return noAssertions(patch.reason);
+    const sections = []; // one per file, so a NUL drops that file's lines and no other's
+    let state = 'none';
+    for (const line of patch.out.split('\n')) {
+      const at = sections[sections.length - 1];
+      if (line.startsWith('diff --git ')) { sections.push({ removed: 0, added: 0, nul: false }); state = 'header'; }
+      else if (state !== 'none' && line.includes('\0')) at.nul = true;
+      else if (state !== 'none' && line.startsWith('@@')) state = 'hunk';
+      else if (state === 'hunk' && (line[0] === '+' || line[0] === '-')) {
+        if (isAssertionLine(line.slice(1))) at[line[0] === '+' ? 'added' : 'removed'] += 1;
+      } else if ((state === 'none' && line !== '') || (state === 'hunk' && !(line === '' || line[0] === ' ' || line[0] === '\\'))) {
+        return noAssertions('unreadable-output'); // a header line is anything up to its first `@@`
+      }
+    }
+    const text = sections.filter((s) => !s.nul);
+    const sum = (key) => text.reduce((n, s) => n + s[key], 0);
+    return { assertions: { removed: sum('removed'), added: sum('added'), files }, reason: null };
+  } catch {
+    return noAssertions('internal');
   }
 }
 
@@ -808,7 +1007,7 @@ const { readQuestionsFile } = require('./questions.js');
 
 const MAX_SMALL_FILE = 1024 * 1024;
 const MAX_OTHER_RUNS = 200;
-const NULLABLE_BLOCKS = ['tasks', 'tests', 'review', 'questions', 'code', 'tokens', 'agent'];
+const NULLABLE_BLOCKS = ['tasks', 'tests', 'review', 'questions', 'code', 'tokens', 'agent', 'guards', 'assertions', 'invariants'];
 const OFFSET_INSTANT = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3})?(?:Z|[+-][0-9]{2}:[0-9]{2})$/;
 
 const failure = (code) => ({ ok: false, code });
@@ -947,6 +1146,7 @@ function collect(options) {
       readPlanTasks: pick('readPlanTasks', readPlanTasks),
       readQuestions: pick('readQuestions', readQuestionsFile),
       readCode: pick('readCode', readCode),
+      readAssertions: pick('readAssertions', readAssertions),
       readTokens: pick('readTokens', readTokens),
     };
 
@@ -972,9 +1172,17 @@ function collect(options) {
     const review = isObject(health.review) ? { critical: health.review.critical, required: health.review.required, optional: health.review.optional, nit: health.review.nit } : null;
     const questions = attempt(() => questionsBlock(path.join(stateDir, slug, 'questions.json'), stateDir, slug, readers.readQuestions));
 
-    const base = isObject(config.raw) && isObject(config.raw.branches) ? config.raw.branches.from : null;
+    // the base comes from diffBase, the one place every diff of a run gets it (FR-014)
+    const resolved = attempt(() => diffBase(projectDir, config));
+    const base = isObject(resolved) ? resolved.base : null;
     const codeResult = plain(() => readers.readCode({ projectDir, branch: state.branch, base }));
     const code = isObject(codeResult) && isObject(codeResult.code) ? codeResult.code : null;
+
+    // the assertion lines (plan T8, FR-013): the same branch and base, after code and before the
+    // tokens; its git calls get GIT_TIMEOUT_MS at most, and never more than is left of the budget
+    // (FR-019). The row keeps removed/added: `files` is the command's, for the PR.
+    const assertionResult = plain(() => readers.readAssertions({ projectDir, branch: state.branch, base, deadline: Math.min(Date.now() + CONSTANTS.GIT_TIMEOUT_MS, started + CONSTANTS.BUDGET_MS) }));
+    const counted = isObject(assertionResult) && isObject(assertionResult.assertions) ? assertionResult.assertions : null;
 
     // tokens last: they are the slow source and get whatever is left of the budget
     const budgetMs = Math.max(0, CONSTANTS.BUDGET_MS - (Date.now() - started));
@@ -990,7 +1198,7 @@ function collect(options) {
     const models = usable && Array.isArray(tokenResult.models) ? tokenResult.models.filter((m) => typeof m === 'string' && SHAPE.model.test(m)).slice(0, 8) : [];
 
     const row = {
-      v: 1,
+      v: 2,
       run: slug,
       created: state.created,
       closedAt,
@@ -1008,11 +1216,17 @@ function collect(options) {
       tokens: usable ? tokenResult.tokens : null,
       tokensNull: usable ? null : (isObject(tokenResult) && TOKENS_NULL.includes(tokenResult.reason) ? tokenResult.reason : 'unreadable-format'),
       agent: usable && isObject(tokenResult.agent) ? tokenResult.agent : null,
+      // FR-029: health's two closed-shape fields; the probe below re-checks whatever came
+      guards: isObject(health.guards) ? health.guards : null,
+      // measured from git just above (plan T8); never read from the state.json's health
+      assertions: counted ? { removed: counted.removed, added: counted.added } : null,
+      invariants: isObject(health.invariants) ? health.invariants : null,
     };
 
     // Each block on its own: a reader that returned something off-shape loses its own
     // block, not the row. The probe is the row with every block null except the one tested.
-    const probe = { ...row, tasks: null, tests: null, review: null, questions: null, code: null, agent: null, tokens: null, tokensNull: 'unreadable-format' };
+    const probe = { ...row, tokensNull: 'unreadable-format' };
+    for (const key of NULLABLE_BLOCKS) probe[key] = null;
     for (const key of NULLABLE_BLOCKS) {
       if (row[key] === null) continue;
       const candidate = key === 'tokens' ? { ...probe, tokens: row.tokens, tokensNull: null } : { ...probe, [key]: row[key] };
@@ -1413,11 +1627,16 @@ function metricValue(row, id) {
   const done = count(tasks, 'done');
   const perTask = (total) => (total === null || !done ? null : total / done);
   const sum = (...parts) => (parts.some((part) => part === null) ? null : parts.reduce((a, b) => a + b, 0));
+  // a rate in [0, 1] or null: no 0/0 and no x/0, and a part above its whole (a row that skipped
+  // validation: FR-029 says caught <= checked, tested <= yours + proposed) is not a rate either
+  const rate = (part, whole) => (whole && part !== null && part <= whole ? part / whole : null);
   const tokens = block('tokens');
   const agent = block('agent');
   const review = block('review');
   const questions = block('questions');
   const code = block('code');
+  const guards = block('guards');
+  const invariants = block('invariants');
   switch (id) {
     case 'freshTokensPerTask': return perTask(sum(count(tokens, 'input'), count(tokens, 'cacheCreate'), count(tokens, 'output')));
     case 'toolCallsPerTask': return perTask(count(agent, 'toolCalls'));
@@ -1434,6 +1653,9 @@ function metricValue(row, id) {
       const testAdded = count(code, 'testAdded');
       return codeAdded && testAdded !== null ? testAdded / codeAdded : null;
     }
+    case 'guardCatchRate': return rate(count(guards, 'caught'), count(guards, 'checked'));
+    case 'assertionsRemovedPerTask': return perTask(count(block('assertions'), 'removed'));
+    case 'invariantsTestedRate': return rate(count(invariants, 'tested'), sum(count(invariants, 'yours'), count(invariants, 'proposed')));
     default: return null;
   }
 }
@@ -1536,6 +1758,13 @@ module.exports = {
   baseline,
   readTokens,
   readCode,
+  isTestPath,
+  isSafeRef,
+  cleanEnv,
+  runGit,
+  diffBase,
+  ASSERTION_PATTERNS,
+  readAssertions,
   collect,
   closeRun,
 };
@@ -2256,6 +2485,7 @@ const CLI_USAGE = [
   '       metrics.js summary --slug <run> [--project-dir <dir>]',
   '       metrics.js paperclip --issue <n> [--paperclip-issue <id>] [--project-dir <dir>]',
   '       metrics.js backfill [--project-dir <dir>]',
+  '       metrics.js assertions --slug <run> [--project-dir <dir>]',
   '',
 ].join('\n');
 
@@ -2358,6 +2588,7 @@ function runCommand(argv, projectDir) {
     // plan T12, below: asynchronous (HTTP), so this one returns a promise; it never rejects
     if (args[0] === 'paperclip') return paperclipCommand(args.slice(1), projectDir, exit);
     if (args[0] === 'backfill') return backfillCommand(args.slice(1), projectDir, exit); // plan T13, below
+    if (args[0] === 'assertions') return assertionsCommand(args.slice(1), projectDir, exit); // run verificacao-formal-invariantes, plan T8, below
     if (args[0] !== 'loop-result') return exit(2, process.stderr, CLI_USAGE);
     if (metricsOff(process.env)) return exit(0, process.stdout, 'metrics: disabled loop-result\n');
     const code = appendLoopResult(projectDir, args.slice(1));
@@ -2583,14 +2814,22 @@ function inRunWindow(row, window) {
   }
 }
 
-/** The run's window `{ startedAt, closedAt, startMs, endMs }` from its state.json (runWindowOf,
- *  both ends known), or `{ code }` (`bad-state`, `no-window`, `unsafe-path`). */
-function runWindow(projectDir, stateDir, slug) {
+/** Run `slug`'s state.json as `{ state }`, or `{ code }`: `unsafe-path` unless it is inside the
+ *  state folder and the project with no link on the way, `bad-state` unless readSmallObject reads a
+ *  plain object from it (a plain file, capped, never echoed). Shared by the on-demand commands. */
+function runState(projectDir, stateDir, slug) {
   const statePath = path.join(stateDir, slug, 'state.json');
   if (!isInside(stateDir, statePath) || !isInside(projectDir, statePath) || crossesLink(projectDir, statePath)) return { code: 'unsafe-path' };
   const state = readSmallObject(projectDir, statePath);
-  if (!state) return { code: 'bad-state' };
-  const { startMs, endMs } = runWindowOf(state, Date.now());
+  return state ? { state } : { code: 'bad-state' };
+}
+
+/** The run's window `{ startedAt, closedAt, startMs, endMs }` from its state.json (runWindowOf,
+ *  both ends known), or `{ code }` (`bad-state`, `no-window`, `unsafe-path`). */
+function runWindow(projectDir, stateDir, slug) {
+  const read = runState(projectDir, stateDir, slug);
+  if (read.code) return { code: read.code };
+  const { startMs, endMs } = runWindowOf(read.state, Date.now());
   if (startMs === null || endMs === null || startMs > endMs) return { code: 'no-window' };
   return { startedAt: new Date(startMs).toISOString(), closedAt: new Date(endMs).toISOString(), startMs, endMs };
 }
@@ -3262,6 +3501,61 @@ function backfillCommand(args, projectDir, exit) {
 }
 
 Object.assign(module.exports, { backfillLoops });
+
+// --- metrics.js assertions: the assertion lines a branch took out of its tests, before the PR ------
+// (run verificacao-formal-invariantes, spec 261206 FR-013, FR-014, FR-019..FR-021; plan T8)
+//
+//   node plugin/scripts/metrics.js assertions --slug <run> [--project-dir <dir>]
+//   -> assertions: removed <n>, added <n>, files <n>      or      metrics: <code> assertions
+//
+// WHY a command and not only the close: the close measures after `phase: "done"`, when the PR is
+// already open. An agent that loosened a test until it went green is the one thing no agent can be
+// asked to report on itself (story 2), so the orchestrator runs this before it opens the PR and puts
+// the three numbers - or the code - in the `## Found` section (FR-021, SKILL.md section 8b). The
+// close then records the same reader's removed/added in the metrics.jsonl row (collect, above).
+//
+// The run's branch is state.json's `branch` and the base is diffBase's (FR-014): the code block's
+// own answers, so the two blocks never measure different diffs. It runs on a run still going.
+//
+// Trust: the configuration and the state.json are the repository's files, and git's output is the
+// branch author's text. So: TASK_FLOW_METRICS=off first, nothing read; the arguments all or nothing
+// (time's two flags), else the usage and exit 2; the state.json through runState (contained, no
+// link, a plain capped file), of which only an own `branch` is read - not a string is `no-branch`,
+// out of isSafeRef's shape is `bad-ref` BEFORE diffBase, so a hostile branch never gets git to run
+// at all; then readAssertions with its own BUDGET_MS. It prints one of two fixed lines: three
+// integers, or a code of the closed set the readers answer with (bad-config, bad-state,
+// unsafe-path, no-branch, no-base, bad-ref, timeout, too-large, no-git, git-failed,
+// unreadable-output, internal) - never a path, a ref or a byte of the diff (FR-019, INV-001).
+// Exit 0 either way (FR-020: information, never a gate). It writes nothing.
+
+/** The three counts of run `slug` as `{ counts }`, or `{ code }`. Reads only; never throws. */
+function assertionsOf(projectDir, slug) {
+  try {
+    const config = stateConfig(projectDir);
+    if (!config) return { code: 'bad-config' };
+    const read = runState(projectDir, config.stateDir, slug);
+    if (read.code) return { code: read.code };
+    const branch = ownValue(read.state, 'branch');
+    if (typeof branch !== 'string') return { code: 'no-branch' };
+    if (!isSafeRef(branch)) return { code: 'bad-ref' };
+    const resolved = diffBase(projectDir, config);
+    if (resolved.base === null) return { code: resolved.reason };
+    const measured = readAssertions({ projectDir, branch, base: resolved.base });
+    return measured.assertions ? { counts: measured.assertions } : { code: measured.reason };
+  } catch {
+    return { code: 'internal' };
+  }
+}
+
+/** runCommand's `assertions`, the shape of timeCommand: the switch first (metricsOff: nothing read),
+ *  then the arguments (all or nothing: the usage and 2), then one of the two lines, exit 0. */
+function assertionsCommand(args, projectDir, exit) {
+  if (metricsOff(process.env)) return exit(0, process.stdout, 'metrics: disabled assertions\n');
+  const given = parseFlags(args, TIME_FLAGS); // the same two flags as time
+  if (!given || !given.has('--slug') || typeof projectDir !== 'string' || !path.isAbsolute(projectDir)) return exit(2, process.stderr, CLI_USAGE);
+  const { counts: n, code } = assertionsOf(projectDir, given.get('--slug'));
+  return exit(0, process.stdout, n ? `assertions: removed ${n.removed}, added ${n.added}, files ${n.files}\n` : `metrics: ${code} assertions\n`);
+}
 
 // --- closeRun and the CLI (spec R3, R4, R9; plan T7) -----------------------------------------------
 //

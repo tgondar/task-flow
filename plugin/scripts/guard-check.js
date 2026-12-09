@@ -1,0 +1,301 @@
+#!/usr/bin/env node
+// The orchestrator's hard check after a security auditor's guard check (spec 261206 FR-009,
+// FR-010; SKILL.md §4a):
+//
+//   node plugin/scripts/guard-check.js --since <sha> [--project-dir <dir>]
+//
+// Why it exists. The guard check removes a guard from the code on purpose - a planted bug -
+// to see whether a test fails. If the auditor puts it back by hand, or forgets one, or
+// commits it, the bug ships with a green suite. So before the orchestrator ticks the task or
+// moves the buildCursor it asks two questions the auditor's own report cannot answer for
+// it: (1) is any tracked file changed, in the tree or the index? (2) since the HEAD it wrote
+// in the plan's _log.md before the auditor started, did any commit touch anything but test
+// files? And, when the answer is yes, which commits to revert.
+//
+// Why in code and not prose. "Is this a test file" already has one answer, metrics.js
+// `isTestPath` (FR-016): an orchestrator reading `git diff --name-only` against patterns in
+// its head would be a second, informal answer, exactly where the spec puts priority 1 (a
+// planted bug never in a commit). Why not in metrics.js: that module is information that
+// fails open and that TASK_FLOW_METRICS=off switches off; this one must fail CLOSED - any
+// error is exit 1, because here "I don't know" has to mean "do not go on". It reads neither
+// TASK_FLOW_METRICS nor TASK_FLOW_GATE: it is no measurement and no hook. It writes nothing
+// in the repository and repairs nothing: putting the tree back and reverting is the
+// orchestrator's (FR-010). The one file it writes is a scratch copy of the index in the OS
+// temp folder, removed before it answers.
+//
+// What it asks git, all through metrics.js `runGit` (no shell; fsmonitor, external diff and
+// pager off; every inherited GIT_* dropped; stderr ignored; timeout and maxBuffer):
+//   1. `rev-parse --show-toplevel --show-prefix`: is this a work tree, is it the one git
+//      discovers from the project folder (`ownWorkTree`), and where the project folder sits in it;
+//   2. `status --porcelain=v1 -z --untracked-files=no`, against a scratch copy of the index
+//      that makes git compare every tracked file's content (`scratchStatus`), never trusting
+//      the stat cache; then `ls-files -v` over the whole index for hidden entries: tracked
+//      changes. Untracked files do not count (FR-009 says tracked). Changes below the docsDir
+//      or the stateDir do not count either when they sit inside the project folder: the
+//      orchestrator writes the recorded HEAD into the _log.md and the run's state.json
+//      there, and putting those back would erase the very line the check is measured from.
+//      Commits there still count;
+//   3. `merge-base --is-ancestor <since> HEAD`: a rewritten history is `not-ancestor`;
+//   4. `diff <since> HEAD`: every path, both sides of a rename, must pass isTestPath;
+//   5. `log <since>..HEAD` without merges: the commits whose own change touches a non-test
+//      path, newest first - the order the orchestrator reverts them in.
+// Renames are off everywhere (`--no-renames`): a rename is its deleted old path plus its new
+// one, so both sides are classified and the repository's diff.renames cannot hide one.
+// Options the repository's config could flip are pinned on the command line
+// (`--no-relative`, `--ignore-submodules=none`, `--no-show-signature`, `--no-color`, and the
+// stat options `core.checkStat`, `core.trustctime`, `core.ignoreStat`).
+//
+// What it prints, on stdout, one line each: `guard-check: clean` (exit 0); `guard-check:
+// dirty <n>` and/or `guard-check: non-test <sha> ...` (exit 1); or one closed code (exit 1):
+// bad-config, not-a-repo, not-ancestor, timeout, too-large, git-failed, internal. A wrong
+// command line is the fixed usage text on stderr and exit 2. Never a path, never git's text:
+// file names are chosen by whoever wrote the commits, and the output reaches the model. The
+// only things that leave are counts and SHAs re-checked against the closed shape.
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { loadConfig } = require('./config.js');
+const { runGit, isTestPath } = require('./metrics.js');
+
+const USAGE = 'usage: guard-check.js --since <sha> [--project-dir <dir>]\n';
+/** A full object name, SHA-1 or SHA-256, lower case: the only shape --since takes, checked
+ *  before any git runs, so `-x`, `HEAD~1` or a short name never reach git; and the only
+ *  shape a SHA read back from git may have to be printed. */
+const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const FLAGS = new Set(['--since', '--project-dir']);
+/** The largest .git/index scratchStatus copies (see there). */
+const MAX_INDEX_BYTES = 64 * 1024 * 1024;
+
+const fold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+/** A closed code for a failed git call; `no-git` and `bad-input` cannot be told apart from a
+ *  git that failed as far as the orchestrator's next step goes. */
+const gitCode = (reason) => (reason === 'timeout' || reason === 'too-large' ? reason : 'git-failed');
+
+/** `--flag value` pairs, every flag known, at most once, with a string value; `--since`
+ *  required and in shape. All or nothing: null. */
+function parseArgs(argv) {
+  const given = new Map();
+  for (let i = 0; i < argv.length; i += 2) {
+    const flag = argv[i];
+    const value = argv[i + 1];
+    if (!FLAGS.has(flag) || given.has(flag) || typeof value !== 'string') return null;
+    given.set(flag, value);
+  }
+  return given.has('--since') && SHA.test(given.get('--since')) ? given : null;
+}
+
+/** As metrics.js's CLI: --project-dir, else CLAUDE_PROJECT_DIR, else the cwd; an explicit
+ *  empty value is not the current folder (path.resolve('') would be), and it must be a folder. */
+function projectDirOf(given) {
+  try {
+    const explicit = given.has('--project-dir') ? given.get('--project-dir') : null;
+    if (explicit === '') return null;
+    const candidate = path.resolve(explicit !== null ? explicit : (process.env.CLAUDE_PROJECT_DIR || process.cwd()));
+    return fs.statSync(candidate).isDirectory() ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The repo-relative prefixes ("<dir>/", folded on Windows) whose tracked changes do not make
+ *  the tree dirty: the docsDir and the stateDir, only when strictly inside the project folder.
+ *  The project folder itself or anything above it would excuse every change, so never. */
+function excusedPrefixes(projectDir, prefix, dirs) {
+  const excused = [];
+  for (const dir of dirs) {
+    if (typeof dir !== 'string') continue;
+    const rel = path.relative(projectDir, dir);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+    excused.push(fold(`${prefix}${rel.split(path.sep).join('/')}/`));
+  }
+  return excused;
+}
+
+/** Only the kinds of file the run itself writes under the docsDir and stateDir (pages, logs,
+ *  state, questions, metrics) are excused there. The excuse list comes from the working tree's
+ *  own .claude/task-flow.json - the tree being audited - and that file may be untracked, so an
+ *  edit to it never shows as dirty: a config rewritten to `"docsDir": "plugin"` would otherwise
+ *  excuse a planted edit to plugin/*.js. What a hostile configuration can still excuse: tracked
+ *  .md/.json/.jsonl files below the folder it names (e.g. a plugin.json). A tracked
+ *  .claude/task-flow.json is never excused, wherever the stateDir points. */
+const RUN_FILE = /\.(md|json|jsonl)$/i;
+
+/** Every git call of this check: replace refs (`git replace`) could make diff and log read
+ *  another commit than the one HEAD names, so they are off; and the stat options the
+ *  repository's config could loosen (`core.checkStat=minimal`, `core.trustctime=false`,
+ *  `core.ignoreStat=true` make git trust size and mtime alone) are pinned to git's defaults.
+ *  The pins alone are not enough - Git for Windows reads no change time, so a same-size edit
+ *  with its mtime put back passes them (measured) - which is why `status` also compares
+ *  content (`scratchStatus`). `indexFile`: see metrics.js runGit. */
+const gitIn = (projectDir, args, indexFile) => runGit(projectDir, ['--no-replace-objects', '-c', 'core.checkStat=default', '-c', 'core.trustctime=true', '-c', 'core.ignoreStat=false', ...args], indexFile);
+
+/** `status` against a scratch copy of the index whose mtime is 1 s after the epoch. Git calls
+ *  an entry "racily clean" when its mtime is not older than the index file's, and then compares
+ *  the file's content instead of trusting the stat cache (git's racy-git rule): with this copy
+ *  every entry is racy, so a same-size edit with its mtime put back still reads as modified.
+ *  The real index is never written (only read once, to copy it, and only from a plain file:
+ *  a link to a FIFO or a device would hang a copy no git timeout bounds); the copy lives in a
+ *  fresh folder of the OS temp folder and is removed before the answer. ponytail: this hashes
+ *  every tracked file on each call, deliberately - a fail-closed check, run once per task; in
+ *  a repository too big for runGit's timeout it answers `timeout` (exit 1), upgrade path: a
+ *  per-call timeout in runGit. */
+function scratchStatus(projectDir, args) {
+  const where = gitIn(projectDir, ['rev-parse', '--git-path', 'index']);
+  if (where.reason) return where;
+  const index = path.resolve(projectDir, where.out.replace(/\n$/, ''));
+  const stat = fs.lstatSync(index);
+  if (!stat.isFile()) return { out: null, reason: 'git-failed' };
+  // No timeout bounds the copy, and an agent can grow .git/index (sparse) to fill the temp folder.
+  // An index this big lists far more than runGit's 1 MiB buffer holds for `ls-files`: too-large anyway.
+  if (stat.size > MAX_INDEX_BYTES) return { out: null, reason: 'too-large' };
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'task-flow-guard-'));
+  try {
+    const copy = path.join(scratch, 'index');
+    fs.copyFileSync(index, copy);
+    fs.utimesSync(copy, 1, 1);
+    return gitIn(projectDir, args, copy);
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+/** Is the work tree git answers about (`--show-toplevel`) the folder git discovers from the
+ *  project folder by itself - the nearest one, the project folder included, that holds a `.git`?
+ *  `core.worktree` in the repository's config (an agent can write it) would otherwise point git
+ *  at another folder, and a clean copy there is what `status` would compare: measured `clean`
+ *  with the planted edit in the project, both with the copy elsewhere and with it in the folder
+ *  above. Submodules and linked worktrees keep a `.git` (a file) at their own root, so they pass.
+ *  Compared by realpath, so case, 8.3 names and links on the way do not tell them apart. */
+function ownWorkTree(projectDir, top) {
+  let found = projectDir;
+  while (!fs.existsSync(path.join(found, '.git'))) {
+    if (path.dirname(found) === found) return false;
+    found = path.dirname(found);
+  }
+  const real = (p) => fold(fs.realpathSync.native(p));
+  return real(top) === real(found);
+}
+
+/** NUL-separated paths of `--name-only -z`, or null when a record is not one. */
+function pathsOf(out) {
+  const paths = out.split('\0');
+  if (paths[paths.length - 1] === '') paths.pop();
+  return paths.every((p) => p !== '') ? paths : null;
+}
+
+/** The SHAs, in log order, of the commits in `log --format=%x00%H --name-only -z` output that
+ *  touch a non-test path; null when the output is not that shape. The format's leading NUL
+ *  makes an empty token, which no path can be, so a commit boundary can never be mistaken for
+ *  a file name (a file may well be named like a SHA); the first path after a header carries
+ *  git's newline. */
+function nonTestCommits(out) {
+  const tokens = out.split('\0');
+  const found = [];
+  let sha = null;
+  let first = false;
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (tokens[i] === '') {
+      if (i === tokens.length - 1) break;
+      sha = tokens[i + 1];
+      if (!SHA.test(sha)) return null;
+      first = true;
+      i += 1;
+      continue;
+    }
+    if (sha === null || (first && !tokens[i].startsWith('\n'))) return null;
+    const file = first ? tokens[i].slice(1) : tokens[i];
+    first = false;
+    if (file === '') return null;
+    if (!isTestPath(file) && found[found.length - 1] !== sha) found.push(sha);
+  }
+  return found;
+}
+
+/** The answer's lines (without the `guard-check: ` prefix) for a checked since and folder. */
+function check(projectDir, since) {
+  const loaded = loadConfig(projectDir);
+  if (!loaded.ok) return ['bad-config'];
+
+  const where = gitIn(projectDir, ['rev-parse', '--show-toplevel', '--show-prefix']);
+  if (where.reason) return [where.reason === 'git-failed' ? 'not-a-repo' : gitCode(where.reason)];
+  // "<top>\n<prefix>\n"; a top with a newline in it is not that shape
+  const [top, prefix, end, ...more] = where.out.split('\n');
+  if (end !== '' || more.length || !ownWorkTree(projectDir, top)) return ['not-a-repo'];
+  const excused = excusedPrefixes(projectDir, prefix, [loaded.config.docsDir, loaded.config.stateDir]);
+
+  const status = scratchStatus(projectDir, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=no', '--no-renames', '--ignore-submodules=none']);
+  if (status.reason) return [gitCode(status.reason)];
+  const entries = pathsOf(status.out);
+  // "XY <path>": two status letters and a space; anything else is not git's porcelain
+  if (!entries || !entries.every((e) => e.length > 3 && e[2] === ' ')) return ['git-failed'];
+  const configPath = fold(`${prefix}.claude/task-flow.json`);
+  const isExcused = (file) => RUN_FILE.test(file) && fold(file) !== configPath && excused.some((x) => fold(file).startsWith(x));
+  let dirty = entries.filter((e) => !isExcused(e.slice(3))).length;
+
+  // An index entry marked assume-unchanged (lower-case tag) or skip-worktree (`S`) hides a
+  // modified tracked file from status. Fail closed on any: a sparse checkout therefore always
+  // fails this check. ponytail: clean/smudge filters (filter.<driver>.clean) can also make a
+  // changed file read as unchanged, and are NOT neutralised - failing on any filter would fail
+  // every git-lfs repository; upgrade path: compare blobs with --no-filters when that matters.
+  // The whole index (`:/`, top-relative names), as status/diff/log see the whole repository: from
+  // a project folder that is a subfolder, ls-files would list only that subtree, and a hidden
+  // entry outside it would hide a planted edit there. Its paths are only counted, never
+  // compared with the excused prefixes, so their form does not matter to that logic.
+  const flags = gitIn(projectDir, ['ls-files', '-v', '-z', '--full-name', '--', ':/']);
+  if (flags.reason) return [gitCode(flags.reason)];
+  const tagged = pathsOf(flags.out);
+  if (!tagged || !tagged.every((e) => e.length > 2 && e[1] === ' ')) return ['git-failed'];
+  // The scratch copy cannot make every entry racy: git's rule needs a non-zero index time and
+  // catches only entries not older than it, so an entry whose mtime, as git stores it (32-bit
+  // seconds), is second 0 keeps its stat trusted - and on Windows git reads no ctime a write
+  // changes. Only a file at second 0 can match such an entry, so a tracked file at second 0
+  // counts (measured: an index refreshed at second 0 and a same-size edit put back there read
+  // `clean`). A legitimate one is rare and fails closed, like the hidden entries.
+  const atSecondZero = (name) => {
+    try { return (Math.floor(fs.lstatSync(path.join(top, name)).mtimeMs / 1000) >>> 0) === 0; } catch { return false; }
+  };
+  dirty += tagged.filter((e) => /^[a-zS]$/.test(e[0]) || atSecondZero(e.slice(2))).length;
+
+  const ancestor = gitIn(projectDir, ['merge-base', '--is-ancestor', since, 'HEAD']);
+  if (ancestor.reason) return [ancestor.reason === 'git-failed' ? 'not-ancestor' : gitCode(ancestor.reason)];
+
+  const diff = gitIn(projectDir, ['diff', '--no-renames', '--name-only', '-z', '--no-relative', '--ignore-submodules=none', since, 'HEAD', '--']);
+  if (diff.reason) return [gitCode(diff.reason)];
+  const changed = pathsOf(diff.out);
+  if (!changed) return ['git-failed'];
+
+  const log = gitIn(projectDir, ['log', '--root', '--no-merges', '--no-renames', '--name-only', '-z', '--no-relative', '--ignore-submodules=none',
+    '--no-show-signature', '--no-color', '--format=%x00%H', `${since}..HEAD`, '--']);
+  if (log.reason) return [gitCode(log.reason)];
+  const commits = nonTestCommits(log.out);
+  if (!commits) return ['git-failed'];
+
+  const lines = [];
+  if (dirty > 0) lines.push(`dirty ${dirty}`);
+  // a non-test path in the net diff with no plain commit to blame (a merge brought it) still fails
+  if (commits.length > 0 || !changed.every(isTestPath)) lines.push(['non-test', ...commits].join(' '));
+  return lines.length ? lines : ['clean'];
+}
+
+/** The whole command: `{ exit, text }`, exit 2 meaning `text` is the usage for stderr. Never
+ *  throws; any failure is `internal` and exit 1. */
+function guardCheck(argv) {
+  try {
+    const given = Array.isArray(argv) ? parseArgs(argv) : null;
+    const projectDir = given ? projectDirOf(given) : null;
+    if (!given || projectDir === null) return { exit: 2, text: USAGE };
+    const lines = check(projectDir, given.get('--since'));
+    return { exit: lines[0] === 'clean' ? 0 : 1, text: lines.map((l) => `guard-check: ${l}\n`).join('') };
+  } catch {
+    return { exit: 1, text: 'guard-check: internal\n' };
+  }
+}
+
+module.exports = { guardCheck };
+
+if (require.main === module) {
+  const result = guardCheck(process.argv.slice(2));
+  (result.exit === 2 ? process.stderr : process.stdout).write(result.text);
+  process.exitCode = result.exit;
+}

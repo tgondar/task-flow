@@ -128,6 +128,9 @@ const STRINGS = {
         explainedPerRun: 'Explanation requests per run',
         maxRound: 'Highest second-opinion round',
         testCodeRatio: 'Test to code ratio',
+        guardCatchRate: 'Guards caught by existing tests',
+        assertionsRemovedPerTask: 'Assertion lines removed per task',
+        invariantsTestedRate: 'Invariants tested (rate)',
       },
       valueOnly: {
         greenFirstRun: 'Tests green on the first run',
@@ -136,6 +139,13 @@ const STRINGS = {
         removed: 'Lines removed',
         files: 'Files touched',
         sizePoints: 'Size (points)',
+        guardsChecked: 'Guards checked',
+        guardsCaught: 'Guards caught',
+        assertionsRemoved: 'Assertion lines removed',
+        assertionsAdded: 'Assertion lines added',
+        invariantsYours: 'Invariants (yours)',
+        invariantsProposed: 'Invariants (proposed)',
+        invariantsTested: 'Invariants tested',
       },
     },
     loops: {
@@ -235,6 +245,9 @@ const STRINGS = {
         explainedPerRun: 'Pedidos de explicação por run',
         maxRound: 'Rondas máximas de segunda opinião',
         testCodeRatio: 'Razão teste/código',
+        guardCatchRate: 'Guardas apanhadas pelos testes que já existiam',
+        assertionsRemovedPerTask: 'Linhas de asserção tiradas por task',
+        invariantsTestedRate: 'Invariantes testados (taxa)',
       },
       valueOnly: {
         greenFirstRun: 'Testes verdes à primeira',
@@ -243,6 +256,13 @@ const STRINGS = {
         removed: 'Linhas removidas',
         files: 'Ficheiros tocados',
         sizePoints: 'Tamanho (pontos)',
+        guardsChecked: 'Guardas verificadas',
+        guardsCaught: 'Guardas apanhadas',
+        assertionsRemoved: 'Linhas de asserção tiradas',
+        assertionsAdded: 'Linhas de asserção acrescentadas',
+        invariantsYours: 'Invariantes (teus)',
+        invariantsProposed: 'Invariantes (propostos)',
+        invariantsTested: 'Invariantes testados',
       },
     },
     loops: {
@@ -661,12 +681,15 @@ function healthSection(health, t) {
     const whole = (value) => (Number.isInteger(value) && value >= 0 && value <= 1e12 ? value : null);
     const finite = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
     const decimal = (value) => value.toFixed(2).replace('.', h.decimal);
+    const percent = (v) => `${Math.round(v * 100)}%`;
     const KIND = {
       freshTokensPerTask: (v) => String(Math.round(v)),
       contextPeak: (v) => String(Math.round(v)),
       explainedPerRun: (v) => String(Math.round(v)),
       maxRound: (v) => String(Math.round(v)),
-      cacheHitRate: (v) => `${Math.round(v * 100)}%`,
+      cacheHitRate: percent,
+      guardCatchRate: percent,
+      invariantsTestedRate: percent,
     };
     // a finite input can still overflow when scaled (1e308 * 100): shown as a dash, never "Infinity%"
     const show = (value, id) => {
@@ -708,7 +731,12 @@ function healthSection(health, t) {
     }
     // measured but never judged (spec R7): value only
     const count = (value) => (whole(value) === null ? '—' : String(value));
-    const code = row.code && typeof row.code === 'object' ? row.code : {};
+    // no object check: count() prints only a whole number, so any property of a primitive
+    // block reads as '—', exactly as a missing block does
+    const code = row.code || {};
+    const guards = row.guards || {};
+    const assertions = row.assertions || {};
+    const invariants = row.invariants || {};
     const green = row.tests && typeof row.tests === 'object' ? row.tests.greenFirstRun : null;
     const only = [
       [h.valueOnly.greenFirstRun, green === true ? h.yes : green === false ? h.no : '—'],
@@ -717,6 +745,13 @@ function healthSection(health, t) {
       [h.valueOnly.removed, count(code.removed)],
       [h.valueOnly.files, count(code.files)],
       [h.valueOnly.sizePoints, count(row.sizePoints)],
+      [h.valueOnly.guardsChecked, count(guards.checked)],
+      [h.valueOnly.guardsCaught, count(guards.caught)],
+      [h.valueOnly.assertionsRemoved, count(assertions.removed)],
+      [h.valueOnly.assertionsAdded, count(assertions.added)],
+      [h.valueOnly.invariantsYours, count(invariants.yours)],
+      [h.valueOnly.invariantsProposed, count(invariants.proposed)],
+      [h.valueOnly.invariantsTested, count(invariants.tested)],
     ];
     for (const [label, value] of only) rows.push([label, value, '—', '—']);
 

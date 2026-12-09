@@ -903,6 +903,285 @@ made the request, carrying the token, behind a 0 ms timer, and a fast local serv
 could answer first. A past deadline now returns `timeout` before any request; the
 test counts calls at `http.request`, since a server-side count passed by luck.
 
+## Invariants and the planted bug: a green that proves something (2026-12-06)
+
+Task #11 asked how a green suite at the end of a run can prove the new code is
+checked at all. A test that stays green with its guard removed protects nothing, and
+an agent that loosens a test to get green must not go unnoticed. The pain was
+measured, not guessed: in #20, taking the fix out by hand showed a test that passed
+by luck (the "deadline already past" case of `metrics.paperclip.security`, which
+counted requests on the server side; see the section above). The task was split into
+three parts for one run: a planted bug per task (A), a detector for tests that shrink
+(B) and invariants tested with generated inputs (C). A, the guard check of SKILL.md
+§4a and §1b, comes first; B, the assertion count of §8b, next; C, the invariants of
+§6 and §4b, after it; and the run-health numbers the three leave close the section.
+
+- **The security auditor runs it** — the user's answer in the idea. It already runs
+  on every task, on that task's diff, right after the build; it is not the agent that
+  wrote the tests it is checking; and it costs no extra spawn. Being the security
+  auditor, it plants the security guards first.
+- **What a guard is, and why at most 5.** The idea left "guard" to the spec: code the
+  task added or changed that refuses, limits or validates, and in a feature with none
+  of that, the new result (Q1). Removing it is the smallest edit that still compiles,
+  because a planting that does not compile proves nothing about the tests. 5 per task
+  is the user's answer; planting on every changed line, and Stryker or any other
+  mutation tool (an install per project and long runs, against "only the affected
+  tests"), were on the idea's "do not" list.
+- **Put back with git, never by hand, and a clean tree after each guard.** A put-back
+  by git is byte for byte, and `git status` proves it without running more tests
+  (costly in .NET, where they may need Testcontainers). A put-back by hand is
+  exactly how a planted bug ships under a green suite. The affected tests run green
+  on the clean tree before the first planting, so a test already red never counts as
+  having caught anything.
+- **A hard check in code that fails closed.** The auditor's report cannot vouch for
+  its own tree. The idea's "HEAD unchanged" became "only test files changed since
+  before the auditor", because the auditor commits its tests in the same loop and
+  `HEAD` always moves. It is a script, `guard-check.js`, so that "is this a test file"
+  keeps one answer (`metrics.js` `isTestPath`) instead of a second, informal one in
+  the orchestrator's head, exactly where a planted bug must never reach a commit. It
+  is not in `metrics.js`, which is information that fails open and that
+  `TASK_FLOW_METRICS=off` switches off: this one fails closed, any error is exit 1,
+  because here "I don't know" has to mean "do not go on". The recorded `HEAD` lives in
+  the plan's `_log.md`, not in memory or `state.json`, so it survives a compaction or
+  a resume. The recovery reverts with new commits and never rewrites history; it then
+  runs the script with the `HEAD` after the reverts, because the script judges
+  commits, not only the net diff, and lists a commit outside the tests and its revert
+  alike, so against the old `HEAD` it would never print `clean` again. A failed check
+  is not a build retry (`taskRetries` does not move): the auditor's loop is redone,
+  not the build.
+- **The run's own writes are not "dirty".** The orchestrator writes the `HEAD` into
+  the `_log.md`; with the `docsDir` inside the repository that would always be dirty,
+  and the recovery's put-back would erase the very line the check is measured from.
+  Only `.md`/`.json`/`.jsonl` files below a `docsDir` or `stateDir` strictly inside the
+  project are excused, because the configuration comes from the tree being audited: a
+  configuration rewritten to `"docsDir": "plugin"` must not excuse a planted
+  `plugin/*.js`.
+- **Content, not the stat cache, and the whole index (D1, after an automated security
+  review of the first version).** With `core.checkStat=minimal` or `core.trustctime=false`
+  in the repository's config, a same-size edit with its mtime put back read as
+  unchanged; Git for Windows reads no change time, so even git's defaults let it
+  through (measured), and `update-index --really-refresh` only ignores the
+  assume-unchanged bit, it still trusts the stat. So `status` reads a scratch copy of
+  the index dated 1 s after the epoch, which makes every entry "racily clean" and git
+  compares content; the real index is never written. It costs a read of every tracked
+  file, once per task, deliberately. And `ls-files -v` covers the whole index (`:/`),
+  because status, diff and log already see the whole repository while a project folder
+  in a subfolder saw only its own hidden entries.
+- **The project's own work tree, and second 0 (the run's harden pass).** Two more ways
+  to read `clean` with a planted edit, both measured: a `core.worktree` in the
+  repository's config pointing at a clean copy (elsewhere, or in the folder above), and
+  an index refreshed with the file's mtime at second 0 — git's racy rule needs a
+  non-zero index time, so the scratch copy cannot reach that entry, and on Windows no
+  ctime betrays the edit. So the work tree git reports must be the folder git
+  discovers from the project folder (a disagreement is `not-a-repo`; `-c core.worktree`
+  does not override the repository's own, measured), and a tracked file at second 0
+  counts as changed. The copy of the index is capped at 64 MiB (`too-large`): no
+  timeout bounds a copy.
+- **Exit 2 and a missing `HEAD` are named too.** Only `clean` lets a task go on, so the
+  usage error (exit 2) already stopped it; §4a now says so instead of leaving it to be
+  inferred. With no `HEAD` in the log there is nothing to check against, so the task
+  is not ticked; the commit to check from is the task's own last commit, the one the
+  `HEAD` would have been, so the lost auditor's commits are still judged — recording
+  the current `HEAD` instead would have let them through unchecked.
+- **`caught` counts at the first planting (Q5).** It measures the strength of the
+  tests the task brought, which is what #20 lacked. Counted at the end, after the
+  auditor's own new tests, it would be close to 100% almost every time and its verdict
+  would never fire. The final protection stays visible, per guard, in the log and
+  under `## Found`.
+- **A separate loop in the parallel case.** §1b item 1 runs N's auditor beside N+1's
+  build. Planting there would put a bug in a tree another agent works in, which N+1's
+  build could take for its own failure or carry into a commit. The security tests,
+  the long part, stay parallel; the guard check is short and runs in series once both
+  are committed.
+- **A guard no test can reach goes under `## Found` (Q2)**, not `## Needs you`: it is
+  a fact the run learned, not something waiting on the user.
+- **Known ceilings.** Clean/smudge filters are not neutralised (failing on any filter
+  would fail every git-lfs repository); a sparse checkout always fails the check
+  (`skip-worktree` entries count as dirty); and `caught` is reported by the auditor
+  about itself, at low effort — the first two or three runs after this version are
+  checked by hand, one guard per run against the log, before the number is trusted.
+- **Anchored** by `tests/guard-check.test.js` and `tests/guard-check.security.test.js`
+  (the script) and by `tests/skill-rules.docs.test.js` and `tests/metrics.docs.test.js`
+  (the prose: the 5, git only, the clean tree, no auditor commit outside the tests, the
+  check before the task moves on, no planting in parallel).
+
+B, the tests that shrink. A planted bug asks whether the task's tests are strong; it
+cannot see an agent that loosened a test until it went green — an assertion commented
+out, an expected value widened, a test file deleted. So right before the PR the
+orchestrator runs `metrics.js assertions` (§8b), which counts the assertion lines the
+branch took out of the test files its base already had, and the ones it put in; the
+PR carries the numbers under `## Found`, and the close records them in the row.
+
+- **Measured by code, never written by an agent.** The threat is an agent weakening
+  tests, and a number an agent writes would be that agent grading itself. So
+  `assertions` is not a field of `health` (a `health.assertions` is ignored):
+  `readAssertions` reads git, on demand before the PR and again at the close, because
+  the PR opens before the close. It never blocks: most removed lines are edits (T7,
+  below), and counting too much costs one line under `## Found`.
+- **The base falls back to `origin/HEAD`.** Measured in the spec: the `code` block had
+  never had a number — `null` in all 11 rows of task-flow and the FleetManager,
+  because this repository has no `branches.from` and the FleetManager's `state.json`
+  files had no `branch`. Requiring `branches.from` would have left B `null` here for
+  ever, in silence. So one resolver, `diffBase`, answers for both readers:
+  `branches.from` when the configuration has it (`bad-ref` when it is malformed, never
+  a fallback: numbers against another base answer a question nobody asked), else the
+  clone's local `refs/remotes/origin/HEAD`, read without the network — the full name,
+  because git resolves a short `origin/HEAD` through tags and local branches first, so
+  a cloned repository's own branch of that name would choose the base. Side effect,
+  accepted in the spec: the `code` block, and the test/code ratio with it, now have
+  numbers in a project without `branches.from`. And `branch` became part of the
+  §8 contract, because without it neither block measures.
+- **`isTestPath` widened, still one function.** .NET test projects outside a `tests/`
+  folder (`Foo.Tests`, measured in `solarc2026` and `motivo360`) were code to it; a
+  folder ending in `Tests` and Python's and Go's own names (`test_*.py`, `*_test.py`,
+  `*_test.go`) now count. A second classifier for B would have given "is this a test
+  file" two answers; `guard-check.js` asks the same one. Python and Go are their
+  languages' conventions, not measured in any configured project.
+- **Fixed patterns, comments out, raw counts.** `ASSERTION_PATTERNS` is a named
+  constant at the top of `metrics.js` — the idea's list plus `Expect` and `Verify(`,
+  measured in the FleetManager (Playwright for .NET, Moq) — and a project cannot
+  extend it: a repository's text turned into a regular expression would be one more
+  untrusted input, and a ReDoS. A comment line is never an assertion, because
+  commenting one out is the very weakening B looks for: it counts 1 removed, 0 added.
+  Removed and added are counted apart, line by line, never paired: pairing would hide
+  the one edit that matters, `===` turned into `>=` in place. A file counts when it
+  existed on the base under a test path and was modified, renamed (by its old path, so
+  a rename out of the tests counts every assertion as removed) or deleted — deleting
+  a test file is the strongest way a test shrinks; a new file never counts, nor does
+  a change of spaces or line endings.
+- **The diff is the branch author's text.** Only numbers and closed codes leave the
+  reader — never a path, a ref or a line — and every git call goes through
+  `runGit`, the defences `readCode` already had.
+- **Binary by the bytes, not by an attribute (D2, from the security pass of T6).** A
+  branch that added `tests/** -diff` to a `.gitattributes` made git print its weakened
+  test as "Binary files differ", and the removed assertions counted 0: exactly the
+  evasion B exists to see. The patch is now read with `--text`, and a file whose
+  patch holds a NUL byte is binary, all its lines 0, as the spec says of binaries.
+  Limits left as they are: the NUL is looked for in the changed lines only (`-U0`),
+  not in the whole file as git does, so a binary whose NULs sit in unchanged lines
+  reads as text and a text file with a NUL on a changed line counts 0; a branch that
+  removes assertions and adds a NUL to the same file still counts 0; and rewriting
+  more than about 0.5 MiB of binary test fixtures prints past the buffer, so that run
+  gets `too-large` and a `null` block instead of numbers.
+- **Committed work only.** It reads `<base>...<branch>`, so §8b runs it after the
+  branch's last commit; run earlier, whatever was still uncommitted would be left
+  out.
+- **Measured before it was trusted (SC-004, plan T7).** The reader ran over the 24
+  merged PRs the spec had measured (12 of task-flow, 12 of the FleetManager without
+  dependabot): all 24 gave numbers, in 26 to 93 ms each. Their 24 removed lines,
+  classified by hand: 20 edits, 3 moved, 1 weakening — a check that began to accept
+  two results where it had accepted one, its reason in the PR. The literal `expect`
+  also matches `expected…`: of the 1141 added lines, 6 were continuation lines of a
+  split `check(` that are not assertions, none among the removed. The list did not
+  change, it is the spec's decision; the noise is a fact the run reports.
+- **Anchored** by `tests/metrics.assertions.test.js` and
+  `tests/metrics.assertions.security.test.js` (the reader, the command and the row,
+  INV-001 to INV-003), `tests/metrics.diffbase.security.test.js` (the base) and, for
+  the prose (the command before the PR, after the last commit, its numbers under
+  `## Found` and never a line of the diff), `tests/skill-rules.docs.test.js` and
+  `tests/metrics.docs.test.js`.
+
+C, the invariants. The idea came from a LinkedIn post arguing that AI-written code
+should be proved, not trusted. Read critically (the idea's own reading), the title
+says formal verification, but nearly every practical tip in it is cheaper than a
+proof: people write the rules (invariants) and agents write the code and the checks;
+property tests on money, parsers and encoders; boundary values; a planted bug. Those
+fit task-flow; proofs and TLA+ do not, and are on the idea's "do not" list. So A took
+the planted bug, and C takes the invariants and the generated inputs.
+
+- **Every spec has the section, and every line names its origin.** The post's rule is
+  that people write the rules, not agents; task-flow already keeps that line for
+  standing answers (only `promote`, only from an answer the user gave). An invariant
+  is the user's only when it comes from the idea, a standing answer `R<n>` or an
+  answered question `Q<n>`; anything else the spec agent wrote is `proposed`, and the
+  two are counted apart, so a run that proposed all its rules does not read like one
+  where the user gave them.
+- **Proposed only for a calculation, a parser or validator, an encoding or a limit
+  (Q3).** That is where the post points (money, parsers, encoders) and where tests by
+  example miss: the idea found this repository's parsers (`validateQuestions`,
+  `parsePage`, `readRunState`, the viewer's `feed-logic.js`) with example tests only,
+  until #20 added an exhaustive one to `parsePage`. The limit is the spec's addition,
+  not the post's. Proposing anywhere else fills `## Needs you` with decisions worth
+  nothing and writes tests nobody asked for — what "Do not invent corner cases" is
+  there to stop.
+- **A proposed invariant is a decision.** It is a rule of the product the user has
+  not stated, so it goes through the question loop of §3 like any other and reaches
+  `questions.json` as a `decision` they can overrule: never counted as their rule,
+  never promoted to a standing answer without their answer. Rejected after its test
+  exists, it is undone like any rejected decision (§7), and the numbers stay.
+- **The exception to "Do not invent corner cases".** That rule keeps the
+  test-engineer from banking guesses about what the product should do. Generated
+  inputs for an invariant the spec names are not a guess: the rule is already in
+  front of the user, as theirs or as a decision to review, and the generator only
+  tries it on more inputs than an example would. An invariant the spec does not name
+  stays a candidate in the report.
+- **Two forms, and a fixed seed.** A small domain is tested whole; anything else is a
+  bounded loop from a seed that is a constant of the test, so a red run is the same
+  red run on every machine, and the seed and input it prints reproduce it. A seed
+  drawn at each run would make the suite flaky.
+- **The standard library by default; a dependency is the orchestrator's decision.**
+  task-flow itself has no npm dependencies, and the rule has to serve every project,
+  whatever its language. A seeded loop is a few lines anywhere; a library (FsCheck,
+  CsCheck) changes the project's dependencies, so it is a code decision the user
+  reviews in `questions.json`, never one a subagent takes inside the tests phase.
+  Which one a .NET project uses is left, as the idea says, to the first FleetManager
+  run that needs it.
+- **The orchestrator writes `health.invariants`, each number when it happens** —
+  `yours` and `proposed` when the spec closes, `tested` once when the tests phase
+  closes, like `testsGreenFirstRun`. The alternative, `metrics.js` reading the spec's
+  section at the close, was one more parser of untrusted markdown for three counts
+  the orchestrator already has. `tested` is the test-engineer's report about itself,
+  checked against the log; like `caught`, one invariant per run is confirmed by hand
+  in the first two or three runs after this version, before the number is trusted.
+- **Not measured yet:** how many tasks have an invariant at all. The idea leaves it
+  to the last ~10 FleetManager specs; where none has one, C costs one line per spec.
+- **Anchored** by `tests/skill-rules.docs.test.js` and `tests/metrics.docs.test.js`
+  (the §6 section and its origins, the spec agent's four kinds, the §4b forms and the
+  exception beside "Do not invent corner cases", the dependency as the orchestrator's
+  decision, `invariants` in §8), and, for this run's own INV-001 to INV-004, by the
+  generated-input tests in `tests/metrics.assertions.test.js`,
+  `tests/metrics.assertions.security.test.js` and
+  `tests/metrics.health.security.test.js`.
+
+The health numbers. The user's answer in the idea was that success is a run-health
+metric, so each part leaves its numbers in the closing row, which became `v: 2` with
+three blocks: `guards` (`{ checked, caught }`) and `invariants`
+(`{ yours, proposed, tested }`), facts the orchestrator writes into `health` when
+they happen, and `assertions` (`{ removed, added }`), measured by code at the close.
+
+- **A new row version, and the old rows stay valid.** `v: 1` rows stay valid and stay
+  in the baseline of the metrics they have; for the new ones they count as no value.
+  The validator was built for this — a row written by a newer task-flow is not an
+  error, it is not ours to read — so a 2.4.5 that meets a `v: 2` row skips it instead
+  of calling it invalid. Optional keys inside `v: 1` would have loosened a closed
+  shape every reader relies on. Each block is checked on its own: a wrong `guards` or
+  `invariants` is `null` and no other number of the row changes.
+- **Three rates judged, the raw numbers only shown (Q4).** `guardCatchRate`
+  (`caught/checked`, worse when it falls), `assertionsRemovedPerTask` (worse when it
+  rises) and `invariantsTestedRate` (`tested/(yours + proposed)`, worse when it falls)
+  are compared with the project's baseline like the others, a verdict only with 5
+  values in it, `null` when the denominator is 0. Rates and per-task values compare
+  runs of different sizes; the raw counts do not, and `added` has no worse side, so
+  the seven of them are shown as values only.
+- **Per task means `tasks.done`**, the denominator of every per-task metric: the
+  plan's tasks done, T and D, not the skipped or pending ones. "Tasks with code" or
+  "tasks that touched tests" would need a per-task field no reader measures, and per
+  run would compare runs of different sizes, what Q4 wanted to avoid.
+- **The margins are guesses**, like the others: no run had these numbers when they
+  were written. `guardCatchRate` takes `testCodeRatio`'s (`rel 0.25`, `floor 0.10`),
+  because it varies by nature (5 guards a task, tests that cannot reach some);
+  `invariantsTestedRate` takes `cacheHitRate`'s tight ones (`rel 0.10`,
+  `floor 0.05`), because it should sit near 100% and one invariant left untested has
+  to show with 2 to 4 per run; `assertionsRemovedPerTask` takes `rel 0.5` and
+  `floor 1`, because its median is near 0 (2 of the last 12 PRs here removed any, 4 of
+  12 in the FleetManager) and one assertion edited in place must not deviate. They are
+  named constants in `DEVIATION`; changing one is a decision to ask about ("Run health
+  is measured by code", above).
+- **Anchored** by `tests/metrics.health.security.test.js` (the two `health` fields,
+  INV-004), `tests/metrics.test.js` and `tests/metrics.baseline.security.test.js` (the
+  row, the three rates, the baseline with `v: 1` rows beside `v: 2` ones), and
+  `tests/metrics.docs.test.js` (this reason, the `branch` in §8, `CLAUDE.md`).
+
 ## The viewer's components, CSS and icon vendoring, decoupled from FluidPlan (2026-10-15)
 
 - **`js/dom.js`, `i18n.js`, `icons.js`'s wrapper functions, `ui.js`, `css/tokens.css`,

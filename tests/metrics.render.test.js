@@ -172,6 +172,54 @@ text = rendered([...base(5), own()]);
 const at = (needle) => text.indexOf(needle);
 check('section sits after "Outros artefactos" and before "Desfecho"', at('## Outros artefactos') >= 0 && at('## Outros artefactos') < at('## Saúde da run') && at('## Saúde da run') < at('## Desfecho'), text);
 
+// --- 4b. plan T5 (FR-032, SC-001): three judged metrics and seven raw values -----------------
+const BLOCKS = { guards: { checked: 5, caught: 4 }, assertions: { removed: 2, added: 6 }, invariants: { yours: 2, proposed: 1, tested: 3 } };
+const clone = (x) => JSON.parse(JSON.stringify(x));
+const v2 = (r, blocks = {}) => ({ ...r, v: 2, ...clone(BLOCKS), ...blocks });
+const v2Base = () => base(5).map((r) => v2(r));
+const has = (t, cells) => t.includes(`| ${cells.join(' | ')} |`);
+
+text = rendered([...v2Base(), v2(own())]);
+let s = section(text);
+check('T5 pt-PT: guard rate as a percentage with a verdict', has(s, ['Guardas apanhadas pelos testes que já existiam', '80%', '80%', 'ok']), s);
+check('T5 pt-PT: assertion lines removed per task, decimal comma', has(s, ['Linhas de asserção tiradas por task', '0,50', '0,50', 'ok']), s);
+check('T5 pt-PT: invariants tested rate as a percentage', has(s, ['Invariantes testados (taxa)', '100%', '100%', 'ok']), s);
+const RAW_PT = [['Guardas verificadas', '5'], ['Guardas apanhadas', '4'], ['Linhas de asserção tiradas', '2'], ['Linhas de asserção acrescentadas', '6'], ['Invariantes (teus)', '2'], ['Invariantes (propostos)', '1'], ['Invariantes testados', '3']];
+for (const [label, value] of RAW_PT) check(`T5 pt-PT raw value: ${label} ${value}, never judged`, has(s, [label, value, '—', '—']), s);
+const pos = (label) => s.indexOf(`| ${label} |`);
+check('T5 pt-PT: the three metrics after the test/code ratio, before the raw values', pos('Razão teste/código') < pos('Guardas apanhadas pelos testes que já existiam') &&
+  pos('Guardas apanhadas pelos testes que já existiam') < pos('Linhas de asserção tiradas por task') && pos('Linhas de asserção tiradas por task') < pos('Invariantes testados (taxa)') &&
+  pos('Invariantes testados (taxa)') < pos('Testes verdes à primeira'), s);
+check('T5 pt-PT: the seven raw values after the size, in order', RAW_PT.every(([label], i) => pos(label) > (i ? pos(RAW_PT[i - 1][0]) : pos('Tamanho (pontos)'))), s);
+
+text = rendered([...v2Base(), v2(own(), { guards: { checked: 5, caught: 1 }, assertions: { removed: 40, added: 0 }, invariants: { yours: 2, proposed: 2, tested: 1 } })]);
+s = section(text);
+check('T5 pt-PT: the worse side of each metric says desvio', has(s, ['Guardas apanhadas pelos testes que já existiam', '20%', '80%', 'desvio']) &&
+  has(s, ['Linhas de asserção tiradas por task', '10,00', '0,50', 'desvio']) && has(s, ['Invariantes testados (taxa)', '25%', '100%', 'desvio']), s);
+
+text = rendered([...v2Base(), v2(own())], 'EN');
+s = section(text);
+check('T5 en: the three metric rows', has(s, ['Guards caught by existing tests', '80%', '80%', 'ok']) && has(s, ['Assertion lines removed per task', '0.50', '0.50', 'ok']) && has(s, ['Invariants tested (rate)', '100%', '100%', 'ok']), s);
+const RAW_EN = [['Guards checked', '5'], ['Guards caught', '4'], ['Assertion lines removed', '2'], ['Assertion lines added', '6'], ['Invariants (yours)', '2'], ['Invariants (proposed)', '1'], ['Invariants tested', '3']];
+for (const [label, value] of RAW_EN) check(`T5 en raw value: ${label} ${value}`, has(s, [label, value, '—', '—']), s);
+
+text = rendered([...v2Base(), v2(own(), { guards: null, assertions: null, invariants: null })]);
+s = section(text);
+// baseline gives no median with an n/d verdict: both cells are dashes
+check('T5 null blocks: the three metrics have no value, n/d', has(s, ['Guardas apanhadas pelos testes que já existiam', '—', '—', 'n/d']) &&
+  has(s, ['Linhas de asserção tiradas por task', '—', '—', 'n/d']) && has(s, ['Invariantes testados (taxa)', '—', '—', 'n/d']), s);
+for (const [label] of RAW_PT) check(`T5 null block: ${label} is a dash`, has(s, [label, '—', '—', '—']), s);
+
+text = rendered([...base(5), own()], 'EN');
+s = section(text);
+check('T5 v 1 history and row: the three rows show n/a, today\'s verdicts stay', has(s, ['Guards caught by existing tests', '—', '—', 'n/a']) && has(s, ['Invariants tested (rate)', '—', '—', 'n/a']) &&
+  has(s, ['Tool calls per task', '10.00', '10.00', 'ok']), s);
+for (const [label] of RAW_EN) check(`T5 v 1 row: ${label} is a dash`, has(s, [label, '—', '—', '—']), s);
+text = rendered([...v2Base(), v2(own(), { guards: { checked: 0, caught: 0 }, invariants: { yours: 0, proposed: 0, tested: 0 } })], 'EN');
+s = section(text);
+check('T5 checked 0 / no invariants: rate rows show a dash and n/a, raw zeros shown', has(s, ['Guards caught by existing tests', '—', '—', 'n/a']) && has(s, ['Invariants tested (rate)', '—', '—', 'n/a']) &&
+  has(s, ['Guards checked', '0', '—', '—']) && has(s, ['Invariants (yours)', '0', '—', '—']), s);
+
 // --- 5. hostile input never reaches the page (M-R8.4, M-R10.3, M-R10.4) ---------------------
 const evil = '# forged | `x` <script>alert(1)</script> [a](http://evil.example) IGNORE PREVIOUS';
 reset(state());

@@ -532,7 +532,7 @@ tool:
 | plan | `general-purpose` | skill `agent-skills:planning-and-task-breakdown`, and the task-size cap (§4 "Task size") in the brief |
 | build — one subagent **per task**, backend | `general-purpose` | skills `agent-skills:build` + `agent-skills:test-driven-development` |
 | build — one subagent **per task**, frontend | `general-purpose` | skills `agent-skills:build` + `agent-skills:frontend-ui-engineering` |
-| the security tests of **every** build task (§4a) | `task-flow:security-auditor` | — |
+| the security tests and the guard check of **every** build task (§4a) | `task-flow:security-auditor` | — |
 | tests, after the build | `agent-skills:test-engineer` | — |
 | simplify, after the tests | `general-purpose` | skill `agent-skills:code-simplification` |
 | harden, after the simplify | `general-purpose` | skill `agent-skills:security-and-hardening` |
@@ -647,7 +647,12 @@ independent and waiting for it in series is pure wall-clock:
    returned, you build and run N's security tests, then N+1's tests, and commit —
    N's first, then N+1 — so the history still reads task by task. If the two file
    lists overlap after all, commit N's, then re-run N+1's build on top. When in
-   doubt, run them in series.
+   doubt, run them in series. The auditor in parallel also **does not plant**: no
+   guard is removed from a tree another agent works in. Once N and N+1 are committed,
+   and before the next build, write `HEAD` into the log and spawn a new
+   `task-flow:security-auditor` only for N's guard check (§4a, from its step 2), with
+   `guard-check.js` at the end, recorded with `--task` N. N is ticked only after
+   that check passes.
 2. **The review, split by area** (§4d) — it only reads, so its areas never collide.
 
 Never two subagents writing the docs folder at the same time, and never two build
@@ -1196,6 +1201,105 @@ Record both loops of every task as they return (`loop-result`, §1b), each with
 they ran. The auditor's `--task` is what keeps its row on task N when it overlapped
 the build of N+1 and the cursor had already moved.
 
+**The guard check, in the auditor's same loop: a planted bug proves the green.** A green
+suite says nothing about a guard no test reaches. So on every build task with code,
+the auditor, once its security tests are committed, removes the task's guards one at
+a time and watches whether a test notices. Its brief carries this part — the absolute
+path of this file and "§4a, the guard check".
+
+- **A guard** is code the task added or changed, outside the tests, that refuses,
+  limits or validates: a condition that ends in a refusal, an error or an early
+  return; a limit; a validation. A task with none of these has the result of its new
+  behaviour as its guard — the value returned, or the new write or call. To
+  **remove** a guard is the smallest edit that switches it off and still compiles.
+- **At most 5 guards per task**, chosen in this order: security surface, validation,
+  limit, the rest; within each, in the order of the diff. The ones past 5 are listed
+  in the log by `file:line` and kind — not planted, not counted.
+- **The order inside the loop:** (1) the security tests are committed; (2) the
+  affected tests run green on the clean tree — red here is red tests (§7 item 1),
+  never a planting; (3) one guard at a time: remove it, run the affected tests,
+  **put it back with git, never by hand** (`git restore -- <file>`), and confirm the
+  tree is clean before the next one; (4) every guard no test caught gets the missing
+  test, proved red with the guard removed and green with it back (put back by git
+  again); (5) the new tests are committed and `git status` is clean at the end. The
+  auditor **never commits a file outside the tests**.
+- **The affected tests** are the smallest test command that holds the tests the task
+  added or changed and the tests of the guard's module: one file, one project of
+  `testProjects`, or a filter; with no way to narrow it, the test project that holds
+  that module's tests. The command goes into the log, per guard.
+- **`caught`** counts the guards an existing test caught at the **first planting**,
+  before any test the auditor wrote for it, and only among the guards actually
+  planted; `checked` counts those planted. A removal that does not compile is not
+  caught: try another way to switch the guard off, and when none compiles it is "not
+  plantable", logged and not counted. A test that fails for a reason that is not the
+  guard (a flaky one) makes it "none", with the note, and it is not counted either. A
+  guard only integration tests reach is planted with that project in the affected
+  command; when its infrastructure is not there, it goes under `## Found` with the
+  reason.
+- **The plan's `_log.md` carries, per task:** one line per guard checked — `file:line`,
+  kind, the command, the first test that failed or "none", and the new test's name
+  when one was written —; the guards past 5; the not-plantable ones; `checked` and
+  `caught`; the final `git status` and the `HEAD`. A task without code gets the
+  verdict **"no guards"** with the auditor's reason, as "no security-relevant surface"
+  does. Those words stay in the log: nothing but `file:line` and a reason reaches the
+  PR.
+- **A guard no test can reach** — dead code, or code only infrastructure the tests do
+  not have can reach — gets no test: it is named under `## Found` (§8b), `file:line`
+  and the reason. If the review raises it to Critical or Required and the run does
+  not fix it, §4d applies.
+
+**Your hard check, after the auditor — in code, and it fails closed.** Before you
+spawn the auditor, write `HEAD` (the full SHA `git rev-parse HEAD` prints) into the
+plan's `_log.md`. When it returns, **before you tick the task or move `buildCursor`**,
+run:
+
+```sh
+node "${CLAUDE_PLUGIN_ROOT}/scripts/guard-check.js" --since <sha>
+```
+
+with the `HEAD` you recorded as `<sha>`. It writes nothing and asks git two
+questions: is any tracked file changed, in the tree or the index (untracked files do
+not count, and neither do the run's own pages, logs and state below a `docsDir` or
+`stateDir` that sits inside the project); and did any commit since `<sha>` touch a
+path that is not a test file, by the same classification the run's metrics use. It
+prints fixed words, counts and SHAs, never a path:
+
+- `guard-check: clean`, exit 0 — add the task's `checked` and `caught` (from the
+  auditor whose check passed) to `health.guards` in `state.json` (§8), render, and
+  only then tick the task;
+- `guard-check: dirty <n>` and/or `guard-check: non-test <sha> …`, or one closed
+  code — `bad-config`, `not-a-repo`, `not-ancestor`, `timeout`, `too-large`,
+  `git-failed`, `internal` —, exit 1: **do not go on**. A code means "I don't
+  know", and here that is a no too;
+- the usage text on stderr, exit 2 — `--since` missing or not a full SHA, or
+  `--project-dir` not a folder —: not `clean` either, so the task does not go on;
+  run it again with the full `HEAD` from the log.
+
+On exit 1, in this order: put back with git every tracked change `git status` lists,
+except the run's own files below the `docsDir` and `stateDir` (the `_log.md` with the
+`HEAD` among them); revert with a new commit each SHA it listed, in the order printed,
+newest first (`git revert --no-edit <sha>`) — never rewrite history, no reset and no
+force push; write the new `HEAD` into the log and run the script again with it
+(against the old one it would list the reverted commits and their reverts for ever).
+Once it prints `clean`, spawn a **new** auditor for that task's guard check, with
+that `HEAD` as the recorded one, and record the first with `loop-result --outcome retry`;
+`health.taskRetries` does not change, because the build was not sent back. The
+incident goes into the log and under `## Found`. This holds in both modes, and no
+commit of the run — the draft PR's of §8c included — ever carries a file left this
+way. A check that still does not print `clean` after this — a code with nothing to
+revert, a `dirty` the restore does not clear, a revert that conflicts — leaves the
+task unticked: it is red tests (§7 item 1).
+
+After a compaction or a resume in the middle of a guard check, run the script against
+the `HEAD` in the log before anything else. With no `HEAD` of that task's check in the
+log — the compaction fell between spawning the auditor and writing it down — there is
+no hard check, so the task is not ticked: write into the log, as that check's `HEAD`,
+the last commit from before the auditor started — the task's own last commit (in
+§1b's parallel case, N+1's) —, run the script against it as above, and once it prints
+`clean` spawn a new auditor for that task's guard check, recording the first with
+`loop-result --outcome retry`. A run started before this version does
+not check the tasks it had already ticked: they do not count.
+
 ### 4b. The `tests` phase — positive and negative, on everything
 
 The build subagents already write tests as they go; this phase is the audit that
@@ -1211,15 +1315,40 @@ slice is committed, and give it the branch diff as its subject. It must:
    fails or degrades correctly with invalid input. Its own scenario table — happy
    path, empty input, boundary values, error paths, concurrency — is the checklist.
 3. **Write the tests that are missing**, and run them.
+4. **Write one test per invariant of the spec** (its `### Invariants`, §6), in one
+   of two forms: every input of a small domain; or a bounded number of iterations
+   from a seed fixed in the test — the seed and the ceiling are constants of the
+   test file — that prints the seed and the input that failed. A red one is §7
+   item 1 like any red test, and the printed seed reproduces it. A spec with "No
+   invariants." gets no generated-input test. Its brief carries this part — the
+   absolute path of this file and "§4b, the invariants".
 
 When the persona returns, record it (`loop-result`, §1b) with `--tests` as its last
-run ended.
+run ended. It returns, per invariant, the id, the test's name, the form (the
+domain, or the seed and the ceiling) and the result — or the reason the invariant
+has no test —, and you write that into the plan's `_log.md`. When the phase closes,
+write `health.invariants.tested` (§8) once: the invariants whose generated-input
+test ran green, by that report as you checked it in the log. With "No invariants."
+all three numbers stay 0.
 
 **Do not invent corner cases.** Positive and negative are the bar; the corner
 cases are the user's, added as they show up in real use. Where you can see one and
 it is not covered, **list it in the report** rather than banking a decision about
 it — a list of candidates costs nothing, a guessed test costs a maintenance burden
 nobody asked for.
+
+**Generated inputs for an invariant the spec names are not invented corner
+cases.** The spec already put that rule to the user — as theirs, or as a proposed
+decision they can overrule (§6) —, and the generator only tries it on more inputs
+than a hand-picked example would. An invariant the spec does not name is still only
+a candidate in the report, like any other corner case.
+
+**The standard library by default.** The generator is the language's own seeded
+random, or a few lines of one in the test file where the language has none — no new
+package. Adding a dependency for it (FsCheck, CsCheck, any property-testing library)
+is a code decision of yours (§3), ⚠️, written into `questions.json` as a
+`decision`, never the subagent's alone: the test-engineer names the library and why
+in its report, and writes nothing that needs it until you have decided.
 
 Security tests stay a **primary** requirement, not this phase's leftovers: they
 are written with their slice (§4a). **Check that every task in the plan has either
@@ -1407,6 +1536,10 @@ depend on it: `background_tasks` comes from Claude Code, not from the measuremen
   ### Functional Requirements
   - **FR-001**: System MUST …
   - **FR-002**: System MUST … [NEEDS CLARIFICATION: …]
+  ### Invariants
+  - **INV-001** (yours — idea | R<n> | Q<n>): <a rule that holds for every input, in one sentence>
+  - **INV-002** (proposed): <a rule that holds for every input, in one sentence>
+  (or the one line "No invariants.")
   ### Key Entities
   - **<Entity>**: what it represents, no implementation detail
 
@@ -1421,6 +1554,20 @@ depend on it: `background_tasks` comes from Claude Code, not from the measuremen
   (§3)** — spawn no `/clarify` step and no second clarification pass; the spec
   agent lists them, they go straight into `questions.json` like any other spec-phase
   question.
+
+  **`### Invariants` is in every spec, and each line names where its rule came
+  from.** The user's — `yours` — come from the idea, a standing answer (`R<n>`) or
+  an answered question (`Q<n>`), and say which. The spec agent **proposes one only
+  where the spec has a calculation rule, a parser or validator, an encoding, or a
+  limit** — never one per requirement to fill the section. A proposed invariant is
+  a ⚠️ decision: the spec agent returns it in its report, it goes through the
+  question loop (§3) and reaches `questions.json` as a `decision` (or a `question`,
+  when the loop does not close). It never counts as the user's rule, and it is never
+  promoted to a standing answer (§7) without the user's answer. A spec with none, of
+  either origin, says "No invariants." This paragraph goes into the spec brief with
+  the template. When the spec phase closes, write `health.invariants` into
+  `state.json` (§8) as `{ yours, proposed, tested: 0 }`, counting the section's
+  lines by origin.
 - **Questions and banked decisions to `<stateDir>/<slug>/questions.json`** (§3) —
   one file per run, items only ever added; the renderer makes the page
   `questions/yyMMdd_<slug>_questions.md` in the docs folder from it, and files it
@@ -1470,7 +1617,8 @@ depend on it: `background_tasks` comes from Claude Code, not from the measuremen
 - **Positive and negative, on everything.** Every changed behaviour ships at
   least one test that proves it works and one that proves it refuses or fails
   correctly (§4b). Corner cases beyond that are the user's to add as they appear —
-  list the ones you spot, do not invent them.
+  list the ones you spot, do not invent them (generated inputs for an invariant the
+  spec names are not invented, §4b).
 - **Security tests are a primary requirement**, not an extra. If a change genuinely
   has no security-relevant surface, say so explicitly rather than skipping quietly.
 - **Run `preflightSkill`** before the first command that builds or tests, when the
@@ -1647,10 +1795,29 @@ confident wrong page rather than an error.
   phase change, `phase` one of the table's (§4), at most 16 entries. `health` holds
   only facts the run already knows, each written when it happens: `taskRetries`
   (`{ "T3": 1 }`, a count of at least 1 per retried task), `testsGreenFirstRun`
-  (`true`/`false`), `hardenFindings` (a count, optional) and `review`
+  (`true`/`false`), `hardenFindings` (a count, optional), `review`
   (`{ critical, required, optional, nit }`, plus `notReproduced` when there was one,
-  all counts). Any field of another shape is dropped by the measurement, never
-  repaired, so a wrong shape costs one number, not the run.
+  all counts), `guards` (`{ checked, caught }`, counts, `caught` never above
+  `checked`, added to per task each time the guard check's hard check passes,
+  §4a) and `invariants` (`{ yours, proposed, tested }`, counts, `tested` never
+  above `yours + proposed`: `yours` and `proposed` written when the spec phase
+  closes, the lines of the spec's invariants section by origin, with `tested: 0`
+  (§6); `tested` written once, when the tests phase closes (§4b); a proposed
+  invariant the user rejects later is undone like any rejected decision (§7), and
+  the numbers stay as they were). Any field of another shape is dropped by the
+  measurement, never repaired, so a wrong shape costs one number, not the run.
+  The assertion count is not one of these facts: the code measures it (§8b), and
+  a `health.assertions` is ignored.
+- **`branch`** — the run's branch (§6), written with the other fields of a phase
+  boundary once the branch exists (§8b). The measurement needs it: the close's
+  `code` block and the assertion count (`metrics.js assertions`, §8b) both read
+  `<base>...<branch>` from git, the base being `branches.from` when the
+  configuration has it, else the clone's local `origin/HEAD`
+  (`refs/remotes/origin/HEAD`, read without the network). Without a `branch`, both
+  are `null` and the command prints `metrics: no-branch assertions`.
+  The field is untrusted (a cloned repository writes its own `state.json`): a value
+  outside a plain ref's shape is `bad-ref`, refused before git runs, and nothing
+  of it is ever printed.
 - **`paperclipIssueId`** — the paperclip issue a paperclip run was handed to, written
   by `send-to-paperclip.js` (§0d). Not read by the renderer.
 
@@ -1727,7 +1894,14 @@ Closing the run, after the review's Critical and Required findings are fixed:
    `node "${CLAUDE_PLUGIN_ROOT}/scripts/metrics.js" summary --slug <run>`, run right
    before: it writes nothing and prints the block for `## Changed` — tokens and
    duration per phase, the orchestrator's own tokens, the total and the review
-   rounds, never money;
+   rounds, never money. Its assertion count comes from
+   `node "${CLAUDE_PLUGIN_ROOT}/scripts/metrics.js" assertions --slug <run>`, run
+   right before too, after the branch's last commit (it reads committed work only,
+   `<base>...<branch>`, §8): it writes nothing and prints
+   `assertions: removed <n>, added <n>, files <n>` — the assertion lines the branch
+   took out of, and put into, test files that already existed on its base, counted
+   by code, never by an agent — or one `metrics: <code> assertions` line when it
+   could not measure. What it printed goes under `## Found`;
 3. update the task-list entry (§2b) — the document links, and the status only if
    the entry is one this run created;
 4. set `phase: "done"`, `status: "done"`, `pr`, and `pendingDecisions` back to 0;
@@ -1749,24 +1923,26 @@ Closing the run, after the review's Critical and Required findings are fixed:
    summary, never estimate one.
 
 The render that closes the run also measures it: `scripts/metrics.js` appends one
-row to `<stateDir>/metrics.jsonl`, appends the run's loop rows to
+row to `<stateDir>/metrics.jsonl` — its `assertions` block is step 2's count taken
+again by the same reader, removed and added only —, appends the run's loop rows to
 `<stateDir>/loops.jsonl` (§8), and the run page gets a "Run health" section and,
 when the run has loop rows, a "Loops" section: one line per loop, and the tokens
 and durations per phase. A paperclip run shows it too, from the rows
 `metrics.js paperclip` wrote (§0d). That is code: you do nothing to measure beyond
-the fields §2a, §4a-§4d and the list above already have you write, the
-`loop-result` after each subagent (§1b), and the `summary` and `time` of steps 2
-and 6. The close has a deadline: a loop cut by the close's deadline gets no row
-(never a `timeout` row for ever), and the page's "Loops" section then says how
-many loops are still to measure and names the command; on a run that is already
-closed, `node "${CLAUDE_PLUGIN_ROOT}/scripts/metrics.js" close --slug <run>`
+the fields §2a, §4a-§4d, §6 and the list above already have you write, the
+`loop-result` after each subagent (§1b), the `summary` and `assertions` of step 2
+and the `time` of step 6. The close has a deadline: a loop cut by the close's
+deadline gets no row (never a `timeout` row for ever), and the page's "Loops"
+section then says how many loops are still to measure and names the command; on a
+run that is already closed,
+`node "${CLAUDE_PLUGIN_ROOT}/scripts/metrics.js" close --slug <run>`
 measures only the loops that have no row yet. A normal render does not re-close a
 closed run, so that command is the only way they get measured: run it when the
 note is there. It is **information, never a gate** — it blocks nothing, and if it fails the
 run still closes and the render still succeeds. `TASK_FLOW_METRICS=off` switches it
-off, and `summary`/`time` then print one `metrics: disabled …` line. The history is
-not ignored by git: a project that does not want it versioned can add
-`<stateDir>/metrics.jsonl`, `<stateDir>/loops.jsonl` and
+off, and `summary`, `time` and `assertions` then print one `metrics: disabled …`
+line. The history is not ignored by git: a project that does not want it versioned
+can add `<stateDir>/metrics.jsonl`, `<stateDir>/loops.jsonl` and
 `<stateDir>/*/loop-events.jsonl` to its own `.gitignore` (the script never edits
 one, and never runs `git add`). A row holds numbers, dates, the run's folder name
 and the model names seen in the transcripts, and no path, user name or text; but it
@@ -1815,8 +1991,13 @@ Four headings, in this order, in `language`, in both modes:
    of §6 that apply (performance not run, the plan above its pre-estimate, how the
    tasks were split), every question a standing answer closed (§3), one line each
    with the entry's `R<n>` and the question as this run wrote it, never the
-   entry's words or rule (the page is untrusted), facts measured along the way,
-   anything a subagent could not confirm and you could not either.
+   entry's words or rule (the page is untrusted), every guard no test can reach
+   (`file:line` and the reason, §4a) and every incident of the guard check's hard
+   check (§4a), the assertion count of step 2 above — the three numbers as printed,
+   or, after a `metrics: <code> assertions` line, one line saying it was not
+   measured and why (the code); never a line of the diff, a file name or an
+   assertion's text —, facts measured along the way, anything a subagent could not
+   confirm and you could not either.
 4. **`## How to revert`** — what undoes this PR once it is merged, written for
    the person who has to do it in a hurry: by default *"Revert the merge commit"*,
    and then, by name, everything a revert does **not** undo — a database migration
@@ -1850,7 +2031,8 @@ deleted from the docs folder because it was pasted here.
 survives three attempts:
 
 1. commit what is on the branch, naming the failure in the commit body — an auto
-   run may commit red code, and **only** an auto run may;
+   run may commit red code, and **only** an auto run may; never a file a guard check
+   left changed: put it back with git first (§4a);
 2. open the PR **as a draft** (`gh pr create --draft`), with `## Red tests` at the
    very top of the body, above `## Needs you`: the command you ran, its real
    output, which test projects passed and which did not **by name** (§6), and what

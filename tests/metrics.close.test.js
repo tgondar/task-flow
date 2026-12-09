@@ -134,6 +134,28 @@ async function main() {
   const timeoutRun = close({ readers: { readTokens: () => ({ tokens: null, reason: 'timeout' }) } });
   check('token reader out of budget: row written with tokensNull timeout', timeoutRun.code === 'closed' && JSON.parse(lines()[0]).tokensNull === 'timeout', JSON.stringify(timeoutRun));
 
+  // plan T8 (FR-013, FR-030): the close writes the assertion counts in the v 2 row; a reader that
+  // fails writes null there and changes no other number
+  {
+    fs.rmSync(HISTORY, { force: true });
+    writeRun(state());
+    const plain = close();
+    const plainRow = JSON.parse(lines()[0]);
+    check('T8 this project is no git repository: the row is still written, assertions null', plain.code === 'closed' && plainRow.v === 2 && plainRow.assertions === null, JSON.stringify(plainRow.assertions));
+    fs.rmSync(HISTORY, { force: true });
+    const measured = close({ readers: { readAssertions: () => ({ assertions: { removed: 2, added: 5, files: 1 }, reason: null }) } });
+    const row = JSON.parse(lines()[0]);
+    check('T8 the close writes the reader\'s counts as assertions { removed, added } in the v 2 row', measured.code === 'closed' && row.v === 2 && JSON.stringify(row.assertions) === '{"removed":2,"added":5}', JSON.stringify(row.assertions));
+    check('T8 ... and every other field is the row without them', Object.keys(row).every((k) => k === 'assertions' || JSON.stringify(row[k]) === JSON.stringify(plainRow[k])));
+    for (const [name, reader] of [['throws', boom], ['answers off-shape', () => ({ assertions: { removed: -2, added: 'x' }, reason: null })]]) {
+      fs.rmSync(HISTORY, { force: true });
+      const failed = close({ readers: { readAssertions: reader } });
+      const bad = JSON.parse(lines()[0]);
+      check(`T8 an assertion reader that ${name}: closed, assertions null, no other field changes, nothing quoted`, failed.code === 'closed' && bad.assertions === null &&
+        Object.keys(bad).every((k) => JSON.stringify(bad[k]) === JSON.stringify(plainRow[k])) && !lines()[0].includes('secret'), JSON.stringify(bad));
+    }
+  }
+
   // --- 5. unusable arguments and unusable state never throw (M-R9.2) ---------------------------------
   for (const [name, args] of [
     ['slug with traversal', { projectDir: PROJECT, slug: '../x' }],

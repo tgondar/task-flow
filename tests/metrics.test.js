@@ -173,7 +173,8 @@ const rejected = (row) => {
   };
   for (const [name, row] of Object.entries(cases)) check(`M-R2.2 rejected without throwing: ${name}`, rejected(row));
 
-  check('M-R2.2 v: 2 is IGNORED, not an error', (() => { const r = validateRow(rowWith((x) => { x.v = 2; })); return r.ok === false && r.ignored === true; })());
+  // changed by run verificacao-formal-invariantes (plan T4): v 2 is ours now, v 3 is the next unknown one
+  check('M-R2.2 v: 3 is IGNORED, not an error', (() => { const r = validateRow(rowWith((x) => { x.v = 3; })); return r.ok === false && r.ignored === true; })());
   check('M-R2.2 v: "1" is not version 1', rejected(rowWith((r) => { r.v = '1'; })));
   check('M-R2.2 a real error is not flagged as ignored', validateRow(cases['extra top-level field']).ignored !== true);
 
@@ -193,6 +194,69 @@ const rejected = (row) => {
   }
   check('M-R2.2 parseRow does not echo the JSON.parse message or the input', !JSON.stringify(parseRow('{"secret":')).includes('secret'));
   check('M-R2.2 parseRow on a non-string never throws', quiet(() => parseRow(undefined)) && quiet(() => parseRow({})));
+}
+
+// --- plan T4 (FR-029, FR-030): the v 2 row - guards, assertions, invariants ---------------
+{
+  const MAX = 1e12; // metrics.js MAX_COUNT
+  const V2_ROW = { ...clone(FULL_ROW), v: 2, guards: { checked: 4, caught: 3 }, assertions: { removed: 1, added: 6 }, invariants: { yours: 2, proposed: 2, tested: 3 } };
+  const v2With = (fn) => { const row = clone(V2_ROW); fn(row); return row; };
+  check('T4 a full v 2 row is valid', accepted(V2_ROW), JSON.stringify(validateRow(V2_ROW)));
+  check('T4 a v 1 row of today is still valid', accepted(FULL_ROW) && accepted(NULL_ROW));
+  check('T4 a v 2 row with the three new blocks null is valid', accepted(v2With((r) => { r.guards = null; r.assertions = null; r.invariants = null; })));
+  check('T4 a v 2 row with every block null is valid', accepted({ ...clone(NULL_ROW), v: 2, guards: null, assertions: null, invariants: null }));
+  const limits = {
+    'all zeros': (r) => { r.guards = { checked: 0, caught: 0 }; r.assertions = { removed: 0, added: 0 }; r.invariants = { yours: 0, proposed: 0, tested: 0 }; },
+    'caught = checked': (r) => { r.guards = { checked: 5, caught: 5 }; },
+    'tested = yours + proposed': (r) => { r.invariants = { yours: 2, proposed: 3, tested: 5 }; },
+    'tested 0 with invariants': (r) => { r.invariants = { yours: 2, proposed: 3, tested: 0 }; },
+    'MAX_COUNT everywhere': (r) => { r.guards = { checked: MAX, caught: MAX }; r.assertions = { removed: MAX, added: MAX }; r.invariants = { yours: MAX, proposed: MAX, tested: MAX }; },
+    'tested above yours alone, within the sum': (r) => { r.invariants = { yours: 1, proposed: 4, tested: 4 }; },
+  };
+  for (const [name, edit] of Object.entries(limits)) check(`T4 v 2 at the limit is valid: ${name}`, accepted(v2With(edit)), JSON.stringify(v2With(edit).invariants));
+
+  const bad = {
+    'v 2 without guards': (r) => { delete r.guards; },
+    'v 2 without assertions': (r) => { delete r.assertions; },
+    'v 2 without invariants': (r) => { delete r.invariants; },
+    'caught > checked': (r) => { r.guards = { checked: 2, caught: 3 }; },
+    'tested > yours + proposed': (r) => { r.invariants = { yours: 1, proposed: 1, tested: 3 }; },
+    'guards extra key': (r) => { r.guards.extra = 0; },
+    'guards missing caught': (r) => { delete r.guards.caught; },
+    'assertions extra key': (r) => { r.assertions.files = 2; },
+    'assertions missing added': (r) => { delete r.assertions.added; },
+    'invariants extra key': (r) => { r.invariants.extra = 0; },
+    'invariants missing tested': (r) => { delete r.invariants.tested; },
+    'guards negative': (r) => { r.guards.caught = -1; },
+    'assertions negative': (r) => { r.assertions.removed = -1; },
+    'invariants negative': (r) => { r.invariants.yours = -1; },
+    'guards 1.5': (r) => { r.guards.checked = 1.5; },
+    'assertions "1"': (r) => { r.assertions.added = '1'; },
+    'invariants true': (r) => { r.invariants.proposed = true; },
+    'guards null field': (r) => { r.guards.caught = null; },
+    'assertions null field': (r) => { r.assertions.removed = null; },
+    'invariants null field': (r) => { r.invariants.tested = null; },
+    'guards an array': (r) => { r.guards = [4, 3]; },
+    'assertions an array': (r) => { r.assertions = [1, 6]; },
+    'invariants an array': (r) => { r.invariants = [2, 2, 3]; },
+    'guards MAX_COUNT + 1': (r) => { r.guards = { checked: MAX + 1, caught: 0 }; },
+    'assertions MAX_COUNT + 1': (r) => { r.assertions.added = MAX + 1; },
+    'invariants MAX_COUNT + 1': (r) => { r.invariants = { yours: MAX + 1, proposed: 0, tested: 0 }; },
+    'v "2" (a string)': (r) => { r.v = '2'; },
+  };
+  for (const [name, edit] of Object.entries(bad)) {
+    const row = v2With(edit);
+    check(`T4 rejected without throwing: ${name}`, rejected(row) && validateRow(row).ignored !== true);
+  }
+  for (const key of ['guards', 'assertions', 'invariants']) {
+    check(`T4 a v 1 row carrying ${key} is invalid`, rejected({ ...clone(FULL_ROW), [key]: V2_ROW[key] }));
+    check(`T4 a v 1 row carrying ${key}: null is invalid`, rejected({ ...clone(FULL_ROW), [key]: null }));
+  }
+  check('T4 a v 2 row with only the v 1 keys is invalid, not ignored', (() => { const r = validateRow({ ...clone(FULL_ROW), v: 2 }); return r.ok === false && r.ignored !== true; })());
+  check('T4 v 3 (even with the v 2 keys) is ignored', (() => { const r = validateRow({ ...clone(V2_ROW), v: 3 }); return r.ok === false && r.ignored === true; })());
+  check('T4 v 0 and v 1.5 are ignored as other versions', [0, 1.5, -1].every((v) => validateRow({ ...clone(V2_ROW), v }).ignored === true));
+  check('T4 parseRow reads a serialised v 2 row', parseRow(JSON.stringify(V2_ROW)).ok === true);
+  check('T4 a __proto__ key inside guards is refused', rejected(JSON.parse(JSON.stringify(V2_ROW).replace('"guards":{', '"guards":{"__proto__":1,'))) && ({}).polluted === undefined);
 }
 
 // --- M-R10.2: prototype pollution --------------------------------------------
@@ -231,7 +295,8 @@ const rejected = (row) => {
   check('M-R5.1 the review block keeps notReproduced apart', ok.health.review.notReproduced === 1);
   check('M-R5.1 PHASES is the renderer PHASES', PHASES === render.PHASES || JSON.stringify(PHASES) === JSON.stringify(render.PHASES));
 
-  const NOTHING = { startedAt: null, phaseLog: null, health: { taskRetries: null, testsGreenFirstRun: null, review: null, hardenFindings: null } };
+  // changed by run verificacao-formal-invariantes (plan T4): health carries guards and invariants too
+  const NOTHING = { startedAt: null, phaseLog: null, health: { taskRetries: null, testsGreenFirstRun: null, review: null, hardenFindings: null, guards: null, invariants: null } };
   for (const bad of [undefined, null, 'str', 7, [], {}, { health: null }, { health: [] }, { health: 'x' }, { health: 5 }]) {
     check(`M-R5.1 state ${JSON.stringify(bad)} gives every metric null`, quiet(() => parseHealth(bad)) && JSON.stringify(parseHealth(bad)) === JSON.stringify(NOTHING), JSON.stringify(parseHealth(bad)));
   }
@@ -289,6 +354,73 @@ const rejected = (row) => {
   each('hardenFindings NaN', { health: { hardenFindings: NaN } }, (p) => p.health.hardenFindings);
   each('hardenFindings 1e13', { health: { hardenFindings: 1e13 } }, (p) => p.health.hardenFindings);
   check('M-R5.1 hardenFindings 0 is a value, not "absent"', hp({ hardenFindings: 0 }).hardenFindings === 0);
+
+  // plan T4 (FR-029): guards and invariants, all or nothing per field, copies of validated values
+  const MAX = 1e12;
+  const g = (guards) => hp({ guards }).guards;
+  const inv = (invariants) => hp({ invariants }).invariants;
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  for (const value of [{ checked: 0, caught: 0 }, { checked: 5, caught: 5 }, { checked: 5, caught: 2 }, { checked: MAX, caught: MAX }]) {
+    check(`T4 health.guards ${JSON.stringify(value)} is read as is`, same(g(value), value), JSON.stringify(g(value)));
+  }
+  for (const value of [{ yours: 0, proposed: 0, tested: 0 }, { yours: 2, proposed: 2, tested: 4 }, { yours: 3, proposed: 0, tested: 1 }, { yours: MAX, proposed: MAX, tested: MAX }]) {
+    check(`T4 health.invariants ${JSON.stringify(value)} is read as is`, same(inv(value), value), JSON.stringify(inv(value)));
+  }
+  check('T4 the read guards/invariants are copies, not the state objects', (() => {
+    const health = { guards: { checked: 2, caught: 1 }, invariants: { yours: 1, proposed: 1, tested: 2 } };
+    const p = parseHealth({ health }).health;
+    return p.guards !== health.guards && p.invariants !== health.invariants && same(p.guards, health.guards);
+  })());
+  check('T4 the read guards keep the key order checked, caught', Object.keys(g({ caught: 1, checked: 2 }) || {}).join() === 'checked,caught');
+  check('T4 health: {} gives guards and invariants null', hp({}).guards === null && hp({}).invariants === null);
+  const badGuards = {
+    'caught > checked': { checked: 2, caught: 3 },
+    'extra key': { checked: 2, caught: 1, extra: 0 },
+    'missing key': { checked: 2 },
+    negative: { checked: -1, caught: 0 },
+    '1.5': { checked: 1.5, caught: 1 },
+    '"1"': { checked: '1', caught: 0 },
+    true: { checked: true, caught: 0 },
+    'null field': { checked: 2, caught: null },
+    'an array': [2, 1],
+    'MAX_COUNT + 1': { checked: MAX + 1, caught: 0 },
+    NaN: { checked: NaN, caught: 0 },
+    'a number': 3,
+    'a string': 'checked: 3',
+    null: null,
+  };
+  for (const [name, value] of Object.entries(badGuards)) check(`T4 health.guards ${name} -> null, no throw`, quiet(() => g(value)) && g(value) === null, JSON.stringify(g(value)));
+  const badInvariants = {
+    'tested > yours + proposed': { yours: 1, proposed: 1, tested: 3 },
+    'extra key': { yours: 1, proposed: 1, tested: 1, extra: 0 },
+    'missing key': { yours: 1, proposed: 1 },
+    negative: { yours: -1, proposed: 1, tested: 0 },
+    '1.5': { yours: 1, proposed: 1.5, tested: 0 },
+    '"1"': { yours: '1', proposed: 1, tested: 0 },
+    true: { yours: 1, proposed: 1, tested: true },
+    'null field': { yours: 1, proposed: null, tested: 0 },
+    'an array': [1, 1, 2],
+    'MAX_COUNT + 1': { yours: 0, proposed: MAX + 1, tested: 0 },
+    'a boolean': false,
+  };
+  for (const [name, value] of Object.entries(badInvariants)) check(`T4 health.invariants ${name} -> null, no throw`, quiet(() => inv(value)) && inv(value) === null, JSON.stringify(inv(value)));
+  check('T4 a bad guards leaves the other health fields alone', (() => {
+    const p = parseHealth({ health: { guards: { checked: 1, caught: 2 }, invariants: { yours: 1, proposed: 0, tested: 1 }, hardenFindings: 2, testsGreenFirstRun: true } }).health;
+    return p.guards === null && same(p.invariants, { yours: 1, proposed: 0, tested: 1 }) && p.hardenFindings === 2 && p.testsGreenFirstRun === true;
+  })());
+  check('T4 a bad invariants leaves guards alone', (() => {
+    const p = parseHealth({ health: { guards: { checked: 1, caught: 1 }, invariants: { yours: 1 } } }).health;
+    return same(p.guards, { checked: 1, caught: 1 }) && p.invariants === null;
+  })());
+  check('T4 health.assertions is not read (FR-029)', (() => {
+    const p = parseHealth({ health: { assertions: { removed: 1, added: 2 } } }).health;
+    return !('assertions' in p) && same(p, NOTHING.health);
+  })());
+  check('T4 inherited guards/invariants do not count', (() => {
+    const h = Object.create({ guards: { checked: 1, caught: 1 }, invariants: { yours: 1, proposed: 0, tested: 1 } });
+    const p = parseHealth({ health: h }).health;
+    return p.guards === null && p.invariants === null;
+  })());
 
   check('M-R5.1 one bad field leaves the good ones alone', (() => {
     const p = parseHealth({ startedAt: 'bad', health: { taskRetries: { x: 1 }, testsGreenFirstRun: true, hardenFindings: 2 } });
@@ -637,6 +769,104 @@ const rejected = (row) => {
   const before = JSON.stringify(nine);
   baseline(nine, cur);
   check('S-R7 the inputs are not mutated', JSON.stringify(nine) === before);
+}
+
+// --- plan T5 (FR-031, Q4): three judged metrics in the baseline ------------------------------
+{
+  const { baseline } = metrics;
+  const NEW = ['guardCatchRate', 'assertionsRemovedPerTask', 'invariantsTestedRate'];
+  const OLD = metrics.DEVIATION.map((d) => d.id).filter((id) => !NEW.includes(id));
+  let seq = 0;
+  // a v 2 row: FULL_ROW (9 tasks done) plus the three blocks
+  const v2 = (over = {}) => {
+    seq += 1;
+    return {
+      ...clone(FULL_ROW), v: 2, run: `t5-${seq}`, closedAt: `2026-10-01T10:00:${String(seq % 60).padStart(2, '0')}Z`,
+      guards: { checked: 5, caught: 4 }, assertions: { removed: 0, added: 3 }, invariants: { yours: 2, proposed: 2, tested: 4 }, ...over,
+    };
+  };
+  const v1 = (over = {}) => { seq += 1; return { ...clone(FULL_ROW), run: `t5-${seq}`, closedAt: `2026-10-01T09:00:${String(seq % 60).padStart(2, '0')}Z`, ...over }; };
+  const five = (over) => Array.from({ length: 5 }, () => v2(over));
+  const find = (r, id) => r.metrics.find((m) => m.id === id) || {};
+  const verdictOf = (r, id) => find(r, id).verdict;
+  const dev = (id) => metrics.DEVIATION.find((d) => d.id === id) || {};
+
+  // the table: three entries at the END, in page order, with the plan's margins
+  check('T5 DEVIATION ends with the three new metrics, in page order', metrics.DEVIATION.slice(-3).map((d) => d.id).join() === NEW.join() && metrics.DEVIATION.length === 14);
+  check('T5 guardCatchRate: per run, worse lower, rel .25, floor .10', JSON.stringify(dev('guardCatchRate')) === JSON.stringify({ id: 'guardCatchRate', per: null, worse: 'lower', rel: 0.25, floor: 0.10 }));
+  check('T5 assertionsRemovedPerTask: per task, worse higher, rel .5, floor 1', JSON.stringify(dev('assertionsRemovedPerTask')) === JSON.stringify({ id: 'assertionsRemovedPerTask', per: 'task', worse: 'higher', rel: 0.5, floor: 1 }));
+  check('T5 invariantsTestedRate: per run, worse lower, rel .10, floor .05', JSON.stringify(dev('invariantsTestedRate')) === JSON.stringify({ id: 'invariantsTestedRate', per: null, worse: 'lower', rel: 0.10, floor: 0.05 }));
+  check('T5 the source marks the new margins as unmeasured guesses', /unmeasured guesses[\s\S]{0,400}guardCatchRate/i.test(fs.readFileSync(SCRIPT, 'utf8')));
+
+  // values
+  let r = baseline(five(), v2({ guards: { checked: 4, caught: 3 }, assertions: { removed: 18, added: 1 }, invariants: { yours: 3, proposed: 1, tested: 3 } }));
+  check('T5 values: caught/checked, removed/tasks.done, tested/(yours+proposed)', find(r, 'guardCatchRate').value === 0.75 && find(r, 'assertionsRemovedPerTask').value === 2 && find(r, 'invariantsTestedRate').value === 0.75, JSON.stringify(r.metrics.slice(-3)));
+  check('T5 medians of the base', find(r, 'guardCatchRate').median === 0.8 && find(r, 'assertionsRemovedPerTask').median === 0 && find(r, 'invariantsTestedRate').median === 1);
+
+  // denominator 0 or no block: null, n/d
+  const nd = (over, id) => { const x = baseline(five(), v2(over)); return find(x, id).value === null && verdictOf(x, id) === 'n/d'; };
+  check('T5 checked 0: guardCatchRate null, n/d', nd({ guards: { checked: 0, caught: 0 } }, 'guardCatchRate'));
+  check('T5 yours + proposed 0: invariantsTestedRate null, n/d', nd({ invariants: { yours: 0, proposed: 0, tested: 0 } }, 'invariantsTestedRate'));
+  check('T5 guards null: guardCatchRate null, n/d', nd({ guards: null }, 'guardCatchRate'));
+  check('T5 assertions null: assertionsRemovedPerTask null, n/d', nd({ assertions: null }, 'assertionsRemovedPerTask'));
+  check('T5 invariants null: invariantsTestedRate null, n/d', nd({ invariants: null }, 'invariantsTestedRate'));
+  check('T5 tasks.done 0: assertionsRemovedPerTask null, n/d', nd({ tasks: { total: 3, done: 0, skipped: 0, pending: 3, retries: 0, firstTime: 0 } }, 'assertionsRemovedPerTask'));
+  check('T5 a zero numerator over a real denominator is 0, not null', find(baseline(five(), v2({ guards: { checked: 5, caught: 0 }, invariants: { yours: 1, proposed: 1, tested: 0 } })), 'guardCatchRate').value === 0 &&
+    find(baseline(five(), v2({ invariants: { yours: 1, proposed: 1, tested: 0 } })), 'invariantsTestedRate').value === 0);
+  // a current row is not validated by baseline: an impossible rate (> 1) is no value
+  check('T5 caught > checked in the current row: null, not a rate above 1', nd({ guards: { checked: 2, caught: 3 } }, 'guardCatchRate'));
+  check('T5 tested > yours + proposed in the current row: null, not a rate above 1', nd({ invariants: { yours: 1, proposed: 1, tested: 3 } }, 'invariantsTestedRate'));
+
+  // history of v 1 rows only (story 4, scenario 3): the three new are n/d, today's unchanged
+  const oldBase = Array.from({ length: 5 }, () => v1());
+  const high = { agent: { requests: 210, toolCalls: 388 * 3, toolErrors: 7, contextPeak: 141000 } };
+  const fromV1 = baseline(oldBase, v1(high));
+  const fromV2 = baseline(oldBase, v2(high));
+  check('T5 v 1 history, v 1 current: the three new are n/d with no value', NEW.every((id) => verdictOf(fromV1, id) === 'n/d' && find(fromV1, id).value === null && find(fromV1, id).median === null));
+  check('T5 v 1 history, v 2 current: the three new are n/d (no base values)', NEW.every((id) => verdictOf(fromV2, id) === 'n/d' && find(fromV2, id).median === null));
+  check('T5 v 1 history: today\'s metrics keep their order and verdicts (toolCalls deviates, the rest ok)', fromV1.hasVerdict === true &&
+    fromV1.metrics.slice(0, OLD.length).map((m) => m.id).join() === OLD.join() &&
+    fromV1.metrics.slice(0, OLD.length).every((m) => m.verdict === (m.id === 'toolCallsPerTask' ? 'deviation' : 'ok')), JSON.stringify(fromV1.metrics.map((m) => m.verdict)));
+  check('T5 a v 2 current changes nothing in today\'s metrics', JSON.stringify(fromV1.metrics.slice(0, OLD.length)) === JSON.stringify(fromV2.metrics.slice(0, OLD.length)));
+
+  // n/d under 5 values in the base, even when the base itself has a verdict
+  r = baseline([...Array.from({ length: 4 }, () => v2()), v1()], v2());
+  check('T5 4 v 2 + 1 v 1 rows: a verdict for the run, the three new n/d', r.hasVerdict === true && r.have === 5 && NEW.every((id) => verdictOf(r, id) === 'n/d' && find(r, id).median === null));
+  r = baseline([...Array.from({ length: 5 }, () => v2()), v1()], v2());
+  check('T5 5 v 2 + 1 v 1 rows: the three new get a verdict', NEW.every((id) => verdictOf(r, id) === 'ok'));
+  r = baseline([...Array.from({ length: 4 }, () => v2()), v2({ guards: { checked: 0, caught: 0 }, invariants: null, assertions: null })], v2());
+  check('T5 a v 2 row without values does not count towards the 5', NEW.every((id) => verdictOf(r, id) === 'n/d'));
+
+  // guardCatchRate (worse lower): median .8, slack max(.2, .1) -> limit .6
+  const guards = (checked, caught, base = five()) => verdictOf(baseline(base, v2({ guards: { checked, caught } })), 'guardCatchRate');
+  check('T5 guardCatchRate on the limit (.6) is ok', guards(5, 3) === 'ok');
+  check('T5 guardCatchRate just below the limit deviates', guards(100, 59) === 'deviation');
+  check('T5 guardCatchRate higher than the median is never a deviation', guards(5, 5) === 'ok');
+  // the floor: median .2, rel part .05 < floor .1 -> limit .1
+  const lowGuards = five({ guards: { checked: 10, caught: 2 } });
+  check('T5 guardCatchRate floor .10 decides on a small median', guards(10, 1, lowGuards) === 'ok' && guards(100, 9, lowGuards) === 'deviation');
+
+  // assertionsRemovedPerTask (worse higher): median 0, floor 1 per task -> limit 1
+  const removed = (n, base = five()) => verdictOf(baseline(base, v2({ assertions: { removed: n, added: 0 } })), 'assertionsRemovedPerTask');
+  check('T5 assertionsRemovedPerTask median 0: 9 over 9 tasks (on the floor) is ok', removed(9) === 'ok');
+  check('T5 assertionsRemovedPerTask median 0: 10 over 9 tasks deviates', removed(10) === 'deviation');
+  // the relative part: median 4 per task, slack max(2, 1) -> limit 6
+  const manyRemoved = five({ assertions: { removed: 36, added: 0 } });
+  check('T5 assertionsRemovedPerTask rel .5: 6 per task ok, a bit more deviates', removed(54, manyRemoved) === 'ok' && removed(55, manyRemoved) === 'deviation');
+  check('T5 assertionsRemovedPerTask lower than the median is never a deviation', removed(0, manyRemoved) === 'ok');
+
+  // invariantsTestedRate (worse lower): median 1, slack max(.1, .05) -> limit .9
+  const inv = (yours, proposed, tested, base = five()) => verdictOf(baseline(base, v2({ invariants: { yours, proposed, tested } })), 'invariantsTestedRate');
+  check('T5 invariantsTestedRate on the limit (.9) is ok', inv(5, 5, 9) === 'ok');
+  check('T5 invariantsTestedRate just below the limit deviates', inv(50, 50, 89) === 'deviation');
+  // the floor: median .4, rel part .04 < floor .05 -> limit .35
+  const lowInv = five({ invariants: { yours: 5, proposed: 5, tested: 4 } });
+  check('T5 invariantsTestedRate floor .05 decides on a small median', inv(10, 10, 7, lowInv) === 'ok' && inv(25, 25, 17, lowInv) === 'deviation');
+  check('T5 invariantsTestedRate higher than the median is never a deviation', inv(10, 10, 10, lowInv) === 'ok');
+
+  // a failed run: values, never a verdict
+  r = baseline(five(), v2({ outcome: 'failed', guards: { checked: 10, caught: 0 } }));
+  check('T5 a failed current run: the new values, no verdict', r.reason === 'failed' && find(r, 'guardCatchRate').value === 0 && NEW.every((id) => verdictOf(r, id) === null));
 }
 
 // --- report -----------------------------------------------------------------

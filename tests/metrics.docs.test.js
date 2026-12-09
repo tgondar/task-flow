@@ -44,7 +44,7 @@ const s8 = section(skill, '8. ');
 const s8b = section(skill, '8b. ');
 
 // M-R11.2: the fields and the keys of `health` are in section 8
-for (const term of ['startedAt', 'phaseLog', 'health', 'taskRetries', 'testsGreenFirstRun', 'hardenFindings', 'review']) {
+for (const term of ['startedAt', 'phaseLog', 'health', 'taskRetries', 'testsGreenFirstRun', 'hardenFindings', 'review', 'guards', 'invariants']) {
   check(`section 8 names ${term}`, s8.includes(`\`${term}\``));
 }
 check('section 8 says the renderer ignores the new fields', /ignor/i.test(s8.slice(s8.indexOf('startedAt'))));
@@ -55,7 +55,7 @@ check('section 4 table lists exactly PHASES, in order', JSON.stringify(tablePhas
 
 // the facts are written where they happen (sections 2a, 4a-4d, 8b)
 check('section 2a writes startedAt', section(skill, '2. ').includes('startedAt'));
-for (const [heading, key] of [['4a.', 'taskRetries'], ['4b.', 'testsGreenFirstRun'], ['4c.', 'hardenFindings'], ['4d.', 'review']]) {
+for (const [heading, key] of [['4a.', 'taskRetries'], ['4a.', 'guards'], ['4b.', 'testsGreenFirstRun'], ['4b.', 'invariants'], ['4c.', 'hardenFindings'], ['4d.', 'review']]) {
   const at = skill.indexOf(`### ${heading}`);
   const next = skill.indexOf('\n### ', at + 1);
   check(`section ${heading} writes health.${key}`, at > 0 && skill.slice(at, next).includes(`health.${key}`));
@@ -79,7 +79,7 @@ const usage = usageStart < 0 ? '' : metricsSource.slice(usageStart, metricsSourc
 const usageCommands = new Set([...usage.matchAll(/metrics\.js ([a-z][a-z-]*)/g)].map((m) => m[1]));
 const usageFlags = new Set([...usage.matchAll(/--[a-z][a-z-]*/g)].map((m) => m[0]));
 check('metrics.js CLI_USAGE is found', usageCommands.size > 0 && usageFlags.size > 0);
-for (const command of ['loop-result', 'time', 'summary', 'paperclip', 'backfill']) {
+for (const command of ['loop-result', 'time', 'summary', 'paperclip', 'backfill', 'assertions']) {
   check(`CLI_USAGE has ${command}`, usageCommands.has(command));
   check(`SKILL.md tells how to run metrics.js ${command}`, skill.includes(`scripts/metrics.js" ${command}`));
 }
@@ -128,6 +128,34 @@ check('HISTORY.md has the loop measurement entry', history.includes('## Each loo
 for (const term of ['loops.jsonl', 'loop-events.jsonl', 'loop-result', 'paperclipIssueId', 'plugin/scripts/send-to-paperclip.js', 'backfill']) {
   check(`CLAUDE.md names ${term}`, claudeMd.includes(term));
 }
+
+// --- the assertion count and the v2 row (run verificacao-formal-invariantes, plan T10; spec FR-013,
+// FR-014, FR-028, FR-030, FR-031, FR-033). The count is the code's: the orchestrator only runs the
+// command before the PR (8b), and nothing writes `health.assertions`. It needs state.json's `branch`,
+// so section 8 says so; drop that and a run without one loses both git blocks in silence, as the
+// `code` block did for every run until this one. CLAUDE.md describes the reader, the base and the
+// row; HISTORY.md keeps why the row is v2, why per task means tasks.done, and that the margins are
+// guesses (changing them is a question, not an edit).
+const branchStart = s8.indexOf('- **`branch`**');
+const branchBullet = branchStart < 0 ? '' : s8.slice(branchStart, s8.indexOf('\n- **', branchStart + 1));
+check('section 8: `branch` is needed to measure the code block and the assertions, against branches.from or origin/HEAD',
+  branchBullet.includes('`code`') && /assertion/.test(branchBullet) && branchBullet.includes('`branches.from`') && branchBullet.includes('`origin/HEAD`'));
+check('section 8 (security): state.json branch is untrusted, a bad shape is bad-ref before git runs',
+  /untrusted/.test(branchBullet) && /`bad-ref`, refused before git runs/.test(branchBullet));
+check('section 8: assertions is not a health field, a health.assertions is ignored', /`health\.assertions`[^.]*ignored/.test(s8));
+check('section 8b: the closing row\'s assertions block is the same count', /`assertions`\s+block/.test(s8b));
+check('section 8b: with TASK_FLOW_METRICS=off, assertions prints metrics: disabled too', /`assertions`\s+then\s+print\s+one\s+`metrics: disabled/.test(s8b));
+const claudeMetrics = (claudeMd.match(/\n- `plugin\/scripts\/metrics\.js`[^\n]*/) || [''])[0];
+for (const term of ['`readAssertions`', '`diffBase`', '`isTestPath`', '`ASSERTION_PATTERNS`', '`assertions --slug <run>`', '`v: 2`', '`guards`', '`invariants`', '`guardCatchRate`', '`assertionsRemovedPerTask`', '`invariantsTestedRate`', '`refs/remotes/origin/HEAD`']) {
+  check(`CLAUDE.md's metrics.js entry names ${term}`, claudeMetrics.includes(term));
+}
+check('CLAUDE.md describes guard-check.js', claudeMd.includes('\n- `plugin/scripts/guard-check.js`'));
+const historyHealth = section(history, 'Invariants and the planted bug: a green that proves something (2026-12-06)');
+check('HISTORY.md: the planted-bug section has why the row is v: 2 and the old rows stay', /`v: 2`/.test(historyHealth) && /`v: 1`\s+rows\s+stay\s+valid/.test(historyHealth));
+check('HISTORY.md: per task means tasks.done, and the margins are guesses',
+  /`tasks\.done`/.test(historyHealth) && /margins\s+are\s+guesses/.test(historyHealth));
+check('HISTORY.md: the three judged metrics are named',
+  ['guardCatchRate', 'assertionsRemovedPerTask', 'invariantsTestedRate'].every((id) => historyHealth.includes(`\`${id}\``)));
 
 console.log(`\n${passed}/${passed + failures.length} passed`);
 if (failures.length) {
