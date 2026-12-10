@@ -5,6 +5,28 @@ Every change to `plugin/` raises the `version` in
 (`scripts/check-version.js` checks both in CI). Compare the version `/plugin`
 shows with the top entry to know whether your install is current.
 
+## 2.5.2 — 2026-12-10
+
+- **The `HEAD` from before the auditor is one fixed line** (§4a, task #14). The
+  orchestrator writes `guard-check T<n>: since <sha> branch <name>` into the plan's
+  `_log.md` before it spawns the auditor, and only it writes that line; the
+  auditor logs the `HEAD` it ended at as `HEAD after` and never writes a
+  `guard-check` line. After a compaction only the task's last such line counts.
+  Before, the log held both `HEAD`s under free-form labels, and a compacted
+  orchestrator could take the auditor's as `--since`: a bug the auditor committed
+  by mistake then fell before the range and the check read `clean`. An auditor
+  that deliberately rewrites the line is still not caught after a compaction —
+  any record on disk can be rewritten by its Bash (HISTORY.md).
+- **The line moves only after a `clean` answer or your own reverts** (§4a, the
+  security review of this change). The exit-1 recovery used to write a new line
+  after any exit 1: an auditor's `commit --amend` with a guard still out gave
+  `not-ancestor`, nothing to revert, a new line at the amended commit and
+  `clean`. Now a closed code or a `dirty` alone is checked again against the same
+  line, and `not-ancestor` never moves it. The script runs whenever an auditor
+  with a line returns, a build it sent back or a failed loop included, so a
+  re-spawned auditor no longer starts past a range nobody read; §1b's
+  non-planting auditor in parallel gets neither a line nor a check.
+
 ## 2.5.1 — 2026-12-10
 
 - **`guard-check.js` now confirms `HEAD` is on the run's branch** (§4a, task
