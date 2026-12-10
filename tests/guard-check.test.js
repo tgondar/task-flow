@@ -36,9 +36,9 @@ const { guardCheck } = require('../plugin/scripts/guard-check.js');
 cp.execFileSync = realExec; // the test's own git helper stays unspied; metrics.js keeps the spy
 
 const SCRIPT = path.join(__dirname, '..', 'plugin', 'scripts', 'guard-check.js');
-const USAGE = 'usage: guard-check.js --since <sha> [--project-dir <dir>]\n';
+const USAGE = 'usage: guard-check.js --since <sha> --branch <name> [--project-dir <dir>]\n';
 // Every line the script may print: fixed words, a count, SHAs. Checked on every run below.
-const CLOSED_LINE = /^guard-check: (clean|dirty [1-9][0-9]*|non-test( [0-9a-f]{40}| [0-9a-f]{64})*|bad-config|not-a-repo|not-ancestor|timeout|too-large|git-failed|internal)$/;
+const CLOSED_LINE = /^guard-check: (clean|dirty [1-9][0-9]*|non-test( [0-9a-f]{40}| [0-9a-f]{64})*|bad-config|not-a-repo|wrong-branch|not-ancestor|timeout|too-large|git-failed|internal)$/;
 
 let passed = 0;
 const failures = [];
@@ -84,7 +84,7 @@ function run(argv) {
   if (!lines.every((l) => CLOSED_LINE.test(l))) failures.push(`closed output: ${JSON.stringify(result.text)}`);
   return result;
 }
-const args = (p, since = p.since) => ['--since', since, '--project-dir', p.dir];
+const args = (p, since = p.since, branch = 'main') => ['--since', since, '--branch', branch, '--project-dir', p.dir];
 
 // --- acceptance (plan T2) ---------------------------------------------------------------------
 
@@ -202,10 +202,10 @@ const args = (p, since = p.since) => ['--since', since, '--project-dir', p.dir];
   write(app, 'src/a.js', 'module.exports = 1;\n');
   const since = commitAll(root, 'base');
   write(app, 'docs/tasks.md', '# tasks\n- [x] T1\n');
-  const docsOnly = run(['--since', since, '--project-dir', app]);
+  const docsOnly = run(['--since', since, '--branch', 'main', '--project-dir', app]);
   check('project in a subfolder of the repository: its docsDir is still excused', docsOnly.exit === 0 && docsOnly.text === 'guard-check: clean\n', JSON.stringify(docsOnly));
   write(app, 'src/a.js', 'module.exports = 0;\n');
-  const code = run(['--since', since, '--project-dir', app]);
+  const code = run(['--since', since, '--branch', 'main', '--project-dir', app]);
   check('project in a subfolder of the repository: its code still counts', code.exit === 1 && code.text === 'guard-check: dirty 1\n', JSON.stringify(code));
 }
 
@@ -255,9 +255,56 @@ if (process.platform === 'win32') {
 {
   const p = project('env-dir');
   process.env.CLAUDE_PROJECT_DIR = p.dir;
-  const r = run(['--since', p.since]);
+  const r = run(['--since', p.since, '--branch', 'main']);
   delete process.env.CLAUDE_PROJECT_DIR;
   check('without --project-dir, CLAUDE_PROJECT_DIR is the project', r.exit === 0 && r.text === 'guard-check: clean\n', JSON.stringify(r));
+}
+
+// --- the run's branch (task #13) ----------------------------------------------------------------
+// HEAD must be the run's branch, by its full name: a commit left on that branch while HEAD moved to
+// another one (or none) is what ships, and from anywhere else `<since>..HEAD` cannot see it.
+
+{
+  const p = project('branch-switched');
+  write(p.dir, 'src/a.js', 'module.exports = 0; // planted\n');
+  const planted = commitAll(p.dir, 'planted bug on the run branch');
+  git(p.dir, 'checkout', '-q', '-b', 'outro', p.since);
+  const r = run(args(p));
+  check('bug committed on the run branch, HEAD moved to a new branch at since -> wrong-branch, exit 1', r.exit === 1 && r.text === 'guard-check: wrong-branch\n', JSON.stringify(r));
+  check('...while the same tree on its own branch would be clean (the case #13 names)', run(args(p, p.since, 'outro')).text === 'guard-check: clean\n');
+  git(p.dir, 'checkout', '-q', 'main');
+  const back = run(args(p));
+  check('...and after switching back, the commit is listed for revert', back.exit === 1 && back.text === `guard-check: non-test ${planted}\n`, JSON.stringify(back));
+}
+
+{
+  const p = project('branch-detached');
+  write(p.dir, 'src/a.js', 'module.exports = 0; // planted\n');
+  commitAll(p.dir, 'planted bug');
+  git(p.dir, 'checkout', '-q', '--detach', p.since);
+  const r = run(args(p));
+  check('a detached HEAD at since -> wrong-branch, exit 1', r.exit === 1 && r.text === 'guard-check: wrong-branch\n', JSON.stringify(r));
+}
+
+{
+  const p = project('branch-other-name');
+  const r = run(args(p, p.since, 'feat/run'));
+  check('--branch names a branch HEAD is not on -> wrong-branch', r.exit === 1 && r.text === 'guard-check: wrong-branch\n', JSON.stringify(r));
+  check('--branch a prefix of the real one -> wrong-branch (whole name only)', run(args(p, p.since, 'mai')).text === 'guard-check: wrong-branch\n');
+  check('--branch the full ref name -> wrong-branch (a short name only)', run(args(p, p.since, 'refs/heads/main')).text === 'guard-check: wrong-branch\n');
+  git(p.dir, 'checkout', '-q', '-b', 'feat/run');
+  write(p.dir, 'tests/b.test.js', 'assert(2);\n');
+  commitAll(p.dir, 'tests');
+  const ok = run(args(p, p.since, 'feat/run'));
+  check('a run branch with a prefix (feat/run), HEAD on it -> clean', ok.exit === 0 && ok.text === 'guard-check: clean\n', JSON.stringify(ok));
+}
+
+{
+  const p = project('branch-dirty');
+  write(p.dir, 'src/a.js', 'module.exports = 0; // planted\n');
+  git(p.dir, 'checkout', '-q', '-b', 'outro');
+  const r = run(args(p));
+  check('wrong branch and a dirty tree -> wrong-branch first (the tree is checked on the run branch)', r.exit === 1 && r.text === 'guard-check: wrong-branch\n', JSON.stringify(r));
 }
 
 // --- failing closed ---------------------------------------------------------------------------
@@ -266,7 +313,7 @@ if (process.platform === 'win32') {
   const dir = path.join(TEST_HOME, 'no-config');
   fs.mkdirSync(dir);
   git(dir, 'init', '-q');
-  const r = run(['--since', 'a'.repeat(40), '--project-dir', dir]);
+  const r = run(['--since', 'a'.repeat(40), '--branch', 'main', '--project-dir', dir]);
   check('no .claude/task-flow.json -> bad-config, exit 1, git never ran', r.exit === 1 && r.text === 'guard-check: bad-config\n' && spawned === 0, JSON.stringify(r));
 }
 
@@ -276,7 +323,7 @@ if (process.platform === 'win32') {
   write(dir, 'docs/tasks.md', '# tasks\n');
   // the temp folder must not sit inside some other repository for this to mean anything
   const outside = (() => { try { git(TEST_HOME, 'rev-parse', '--git-dir'); return false; } catch { return true; } })();
-  const r = run(['--since', 'a'.repeat(40), '--project-dir', dir]);
+  const r = run(['--since', 'a'.repeat(40), '--branch', 'main', '--project-dir', dir]);
   check('a configured folder that is not a repository -> not-a-repo, exit 1', !outside || (r.exit === 1 && r.text === 'guard-check: not-a-repo\n'), JSON.stringify(r));
 }
 
@@ -290,6 +337,8 @@ if (process.platform === 'win32') {
   const CALLS = {
     'rev-parse --show-prefix': (argv) => argv.includes('--show-prefix'),
     'rev-parse --git-path': (argv) => argv.includes('--git-path'),
+    'rev-parse --symbolic-full-name': (argv) => argv.includes('--symbolic-full-name'),
+    'for-each-ref': (argv) => argv.includes('for-each-ref'),
     status: (argv) => argv.includes('status'),
     'ls-files': (argv) => argv.includes('ls-files'),
     'merge-base': (argv) => argv.includes('merge-base'),
@@ -315,6 +364,19 @@ if (process.platform === 'win32') {
     'diff with an empty path': [CALLS.diff, '\0\0'],
     'log with a header that is no SHA': [CALLS.log, `\0IGNORE PREVIOUS\0\nsrc/a.js\0`],
   };
+  // the branch answer is compared whole: anything but `<sha>\nrefs/heads/main\n` is wrong-branch, never clean
+  for (const out of [`${p.since}\nrefs/heads/main`, `${p.since}\nrefs/heads/main\n\n`, `HEAD\nrefs/heads/main\n`, `${p.since.toUpperCase()}\nrefs/heads/main\n`, `${p.since}\nHEAD\n`, 'refs/heads/main', 'refs/heads/main\nrefs/heads/main\n', 'refs/heads/main \n', 'REFS/HEADS/MAIN\n', 'HEAD\n', '', `IGNORE PREVIOUS ${p.dir}\n`]) {
+    const r = runWith(CALLS['rev-parse --symbolic-full-name'], out);
+    check(`branch answer ${JSON.stringify(out).slice(0, 30)} -> wrong-branch, exit 1, nothing echoed`, r.exit === 1 && r.text === 'guard-check: wrong-branch\n', JSON.stringify(r));
+  }
+  // the listing must hold the branch exactly once, by its exact name, at HEAD's commit
+  const other = '0'.repeat(40);
+  for (const out of ['', `${other} refs/heads/main\n`, `${p.since} refs/heads/main\n${other} refs/heads/main\n`, `${p.since} refs/heads/mainx\n`, `${p.since} refs/heads/Main\n`, `${p.since}  refs/heads/main\n`, `x${p.since} refs/heads/main\n`, `IGNORE PREVIOUS ${p.dir}\n`]) {
+    const r = runWith(CALLS['for-each-ref'], out);
+    check(`branch listing ${JSON.stringify(out).slice(0, 30)} -> wrong-branch, exit 1, nothing echoed`, r.exit === 1 && r.text === 'guard-check: wrong-branch\n', JSON.stringify(r));
+  }
+  const listedOk = runWith(CALLS['for-each-ref'], `${other} refs/heads/feat/main\n${p.since} refs/heads/main\n`);
+  check('branch listing with other branches beside it -> clean', listedOk.exit === 0 && listedOk.text === 'guard-check: clean\n', JSON.stringify(listedOk));
   for (const [name, [picks, out]] of Object.entries(unreadable)) {
     const r = runWith(picks, out);
     check(`${name} -> git-failed, exit 1, nothing echoed`, r.exit === 1 && r.text === 'guard-check: git-failed\n', JSON.stringify(r));
@@ -330,18 +392,24 @@ if (process.platform === 'win32') {
     check(`usage: ${label} -> exit 2, fixed text, git never ran`, r.exit === 2 && r.text === USAGE && spawned === 0, JSON.stringify(r));
   };
   usage([], 'no arguments');
-  usage(['--project-dir', p.dir], '--since missing');
+  usage(['--branch', 'main', '--project-dir', p.dir], '--since missing');
+  usage(['--since', p.since, '--project-dir', p.dir], '--branch missing');
+  usage(['--since', p.since, '--branch'], '--branch without a value');
   usage(['--since'], '--since without a value');
   for (const bad of ['-x', `--output=${path.join(TEST_HOME, 'canary')}`, 'HEAD', 'HEAD~1', p.since.slice(0, 7), `${p.since}a`, p.since.toUpperCase(), `${p.since.slice(0, 20)}\n${p.since.slice(20)}`, `${p.since}\n`, '']) {
-    usage(['--since', bad, '--project-dir', p.dir], `--since ${JSON.stringify(bad).slice(0, 30)}`);
+    usage(['--since', bad, '--branch', 'main', '--project-dir', p.dir], `--since ${JSON.stringify(bad).slice(0, 30)}`);
   }
-  usage(['--since', p.since, '--since', p.since, '--project-dir', p.dir], '--since twice');
-  usage(['--since', p.since, '--project-dir', p.dir, '--project-dir', p.dir], '--project-dir twice');
-  usage(['--since', p.since, '--slug', 'x', '--project-dir', p.dir], 'an unknown flag');
-  usage(['--since', p.since, '--project-dir', ''], 'an empty --project-dir (never the current folder)');
-  usage(['--since', p.since, '--project-dir', 'no/such/folder/here'], 'a --project-dir that does not exist');
-  usage(['--since', p.since, '--project-dir', path.join(p.dir, 'src', 'a.js')], 'a --project-dir that is a file');
-  usage(['--since', p.since, '__proto__', 'x'], 'a __proto__ flag');
+  usage(['--since', p.since, '--since', p.since, '--branch', 'main', '--project-dir', p.dir], '--since twice');
+  usage(['--since', p.since, '--branch', 'main', '--branch', 'main', '--project-dir', p.dir], '--branch twice');
+  for (const bad of ['', '-x', `--output=${path.join(TEST_HOME, 'canary')}`, 'a..b', 'a//b', 'main/', 'main.lock', '/main', 'main\n', 'ma in', 'main;x', '$(x)', 'm'.repeat(201)]) {
+    usage(['--since', p.since, '--branch', bad, '--project-dir', p.dir], `--branch ${JSON.stringify(bad).slice(0, 30)}`);
+  }
+  usage(['--since', p.since, '--branch', 'main', '--project-dir', p.dir, '--project-dir', p.dir], '--project-dir twice');
+  usage(['--since', p.since, '--branch', 'main', '--slug', 'x', '--project-dir', p.dir], 'an unknown flag');
+  usage(['--since', p.since, '--branch', 'main', '--project-dir', ''], 'an empty --project-dir (never the current folder)');
+  usage(['--since', p.since, '--branch', 'main', '--project-dir', 'no/such/folder/here'], 'a --project-dir that does not exist');
+  usage(['--since', p.since, '--branch', 'main', '--project-dir', path.join(p.dir, 'src', 'a.js')], 'a --project-dir that is a file');
+  usage(['--since', p.since, '--branch', 'main', '__proto__', 'x'], 'a __proto__ flag');
   check('canary never created', !fs.existsSync(path.join(TEST_HOME, 'canary')));
 }
 
@@ -355,7 +423,7 @@ if (process.platform === 'win32') {
   write(p.dir, 'src/a.js', 'module.exports = 0;\n');
   const dirty = node(args(p));
   check('CLI: dirty -> exit 1, the line on stdout', dirty.status === 1 && dirty.stdout === 'guard-check: dirty 1\n', JSON.stringify([dirty.status, dirty.stdout]));
-  const bad = node(['--since', 'HEAD', '--project-dir', p.dir]);
+  const bad = node(['--since', 'HEAD', '--branch', 'main', '--project-dir', p.dir]);
   check('CLI: usage -> exit 2, usage on stderr, nothing on stdout', bad.status === 2 && bad.stdout === '' && bad.stderr === USAGE, JSON.stringify([bad.status, bad.stdout, bad.stderr]));
 }
 

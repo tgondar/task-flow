@@ -977,6 +977,32 @@ three parts for one run: a planted bug per task (A), a detector for tests that s
   does not override the repository's own, measured), and a tracked file at second 0
   counts as changed. The copy of the index is capped at 64 MiB (`too-large`): no
   timeout bounds a copy.
+- **The run's branch, `--branch` (task #13, 2.5.1).** The same harden pass left one
+  Low open: an auditor that commits the planted bug on the run's branch and then moves
+  `HEAD` to a fresh branch at `<sha>` (`checkout -b`), or detaches it, gets `clean` —
+  the tree is clean and `<sha>..HEAD` is empty — while the commit stays on the branch
+  the PR ships. The check had no way to know which branch was the right one. Telmo
+  chose a required `--branch <name>` over reading `state.json`'s `branch` (written by
+  agents too, the gap of task #17) and over refusing only a detached `HEAD` (which
+  leaves `checkout -b` open). The orchestrator passes the name from its own context,
+  as it does the SHA; the script compares it whole with `rev-parse
+  --symbolic-full-name HEAD` and never hands it to git. Anything else is
+  `wrong-branch`, before the tree is looked at, because the tree that matters is the
+  one on the run's branch; the recovery switches back, and the next check lists the
+  commit as `non-test`, which the existing revert path handles. The name must pass
+  `metrics.js` `isSafeRef`, the shape the run's `branch` already has there: a branch
+  name outside it (a `@`, a non-ASCII letter) fails as usage, closed.
+- **Two views of the branch must agree (the security review of that change).** The
+  review reproduced a way around the name alone, on a case-insensitive file system
+  (Windows, macOS): pack the refs, then write a loose `refs/heads/Feat/run` at `<sha>`.
+  Looking up `refs/heads/feat/run` opens that file, so `HEAD` resolves to `<sha>` and
+  the tree reads `clean`; `git push` lists refs instead of looking them up and ships
+  the packed `feat/run`, bug included. So the check also lists `refs/heads/` and
+  requires the branch there exactly once, by its exact name, at the commit `HEAD`
+  resolves to. The name still never reaches git. The same review asked where the name
+  comes from after a compaction: §4a now writes it into the log beside the `HEAD`, and
+  never takes it from git's current branch or `state.json`, which the auditor can
+  move or write — the log itself stays the gap of task #14.
 - **Exit 2 and a missing `HEAD` are named too.** Only `clean` lets a task go on, so the
   usage error (exit 2) already stopped it; §4a now says so instead of leaving it to be
   inferred. With no `HEAD` in the log there is nothing to check against, so the task
