@@ -649,7 +649,8 @@ independent and waiting for it in series is pure wall-clock:
    lists overlap after all, commit N's, then re-run N+1's build on top. When in
    doubt, run them in series. The auditor in parallel also **does not plant**: no
    guard is removed from a tree another agent works in. Once N and N+1 are committed,
-   and before the next build, write `HEAD` into the log and spawn a new
+   and before the next build, write N's `guard-check T<n>:` line into the log (§4a,
+   with the `HEAD` of then) and spawn a new
    `task-flow:security-auditor` only for N's guard check (§4a, from its step 2), with
    `guard-check.js` at the end, recorded with `--task` N. N is ticked only after
    that check passes.
@@ -1239,7 +1240,8 @@ path of this file and "§4a, the guard check".
 - **The plan's `_log.md` carries, per task:** one line per guard checked — `file:line`,
   kind, the command, the first test that failed or "none", and the new test's name
   when one was written —; the guards past 5; the not-plantable ones; `checked` and
-  `caught`; the final `git status` and the `HEAD`. A task without code gets the
+  `caught`; the final `git status` and the `HEAD` it ended at, as `HEAD after` — never
+  as a `guard-check` line, which is yours alone (below). A task without code gets the
   verdict **"no guards"** with the auditor's reason, as "no security-relevant surface"
   does. Those words stay in the log: nothing but `file:line` and a reason reaches the
   PR.
@@ -1250,7 +1252,16 @@ path of this file and "§4a, the guard check".
 
 **Your hard check, after the auditor — in code, and it fails closed.** Before you
 spawn the auditor, write `HEAD` (the full SHA `git rev-parse HEAD` prints) and the
-run's branch (§6) into the plan's `_log.md`. When it returns, **before you tick the
+run's branch (§6) into the plan's `_log.md`, as one line of exactly this shape — `T<n>`
+the task's id as the plan writes it, a `D<n>` too:
+
+```text
+guard-check T<n>: since <sha> branch <name>
+```
+
+Only you write that line; the auditor's own goes in as `HEAD after`. The log holds a
+`HEAD` of each, and the auditor's, taken as `--since`, puts a bug it committed by
+mistake before the range the script reads. When it returns, **before you tick the
 task or move `buildCursor`**, run:
 
 ```sh
@@ -1276,8 +1287,8 @@ prints fixed words, counts and SHAs, never a path:
   know", and here that is a no too;
 - the usage text on stderr, exit 2 — `--since` missing or not a full SHA, `--branch`
   missing or not a plain branch name, or `--project-dir` not a folder —: not `clean`
-  either, so the task does not go on; run it again with the full `HEAD` from the log
-  and the run's branch.
+  either, so the task does not go on; run it again with the full SHA and the branch of
+  that task's last `guard-check` line.
 
 On `wrong-branch` — `HEAD` is on another branch or on none — first go back:
 `git switch <name>` (if it refuses over local changes, put those back with git first,
@@ -1286,11 +1297,12 @@ commit left on the run's branch is what the PR ships, and only from that branch 
 the check see it: it then comes back as `non-test`, and the steps below revert it.
 
 On exit 1, in this order: put back with git every tracked change `git status` lists,
-except the run's own files below the `docsDir` and `stateDir` (the `_log.md` with the
-`HEAD` among them); revert with a new commit each SHA it listed, in the order printed,
-newest first (`git revert --no-edit <sha>`) — never rewrite history, no reset and no
-force push; write the new `HEAD` into the log and run the script again with it
-(against the old one it would list the reverted commits and their reverts for ever).
+except the run's own files below the `docsDir` and `stateDir` (the `_log.md` with its
+`guard-check` lines among them); revert with a new commit each SHA it listed, in the
+order printed, newest first (`git revert --no-edit <sha>`) — never rewrite history, no
+reset and no force push; write the new `HEAD` into the log as a new `guard-check T<n>:`
+line and run the script again with it (against the old one it would list the reverted
+commits and their reverts for ever).
 Once it prints `clean`, spawn a **new** auditor for that task's guard check, with
 that `HEAD` as the recorded one, and record the first with `loop-result --outcome retry`;
 `health.taskRetries` does not change, because the build was not sent back. The
@@ -1301,11 +1313,13 @@ revert, a `dirty` the restore does not clear, a revert that conflicts — leaves
 task unticked: it is red tests (§7 item 1).
 
 After a compaction or a resume in the middle of a guard check, run the script against
-the `HEAD` and the branch in the log before anything else — never git's current branch. With no `HEAD` of that task's check in the
-log — the compaction fell between spawning the auditor and writing it down — there is
-no hard check, so the task is not ticked: write into the log, as that check's `HEAD`,
-the last commit from before the auditor started — the task's own last commit (in
-§1b's parallel case, N+1's) —, run the script against it as above, and once it prints
+the `HEAD` and the branch in the log — the last `guard-check T<n>:` line of that task,
+never a `HEAD` written under other words (the auditor's `HEAD after`, a build's) — before
+anything else, never git's current branch. With no `guard-check T<n>:` line of that task
+in the log — the compaction fell between spawning the auditor and writing it down —
+there is no hard check, so the task is not ticked: write into the log, as that check's
+`guard-check` line, the last commit from before the auditor started — the task's own
+last commit (in §1b's parallel case, N+1's) —, run the script against it as above, and once it prints
 `clean` spawn a new auditor for that task's guard check, recording the first with
 `loop-result --outcome retry`. A run started before this version does
 not check the tasks it had already ticked: they do not count.

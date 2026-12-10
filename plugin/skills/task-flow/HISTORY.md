@@ -1002,7 +1002,25 @@ three parts for one run: a planted bug per task (A), a detector for tests that s
   resolves to. The name still never reaches git. The same review asked where the name
   comes from after a compaction: §4a now writes it into the log beside the `HEAD`, and
   never takes it from git's current branch or `state.json`, which the auditor can
-  move or write — the log itself stays the gap of task #14.
+  move or write.
+- **One fixed line for the `HEAD` from before the auditor (task #14, 2.5.2).** The
+  harden pass left open that the recorded `HEAD` lives in the plan's `_log.md`, which
+  agents write too. Reading the run's own log showed a path that needs no malice: each
+  task had two `HEAD`s there under free-form labels — the orchestrator's, from before
+  the auditor, and the auditor's, from the end of its check (§4a asks it for one) — so
+  a compacted orchestrator could take the auditor's as `--since`. A bug the auditor
+  had committed by mistake then sits before the range the script reads, and the check
+  says `clean`. Telmo chose a fixed line,
+  `guard-check T<n>: since <sha> branch <name>`, that only the orchestrator writes;
+  the auditor reports its own as `HEAD after` and never writes a `guard-check` line;
+  after a compaction only the last such line of the task counts. The alternatives
+  were a mark the script writes outside the project (an auditor running it itself
+  still wins after a compaction), recovering the SHA from the orchestrator's own
+  transcript through a `SessionStart` hook on `compact` (the strongest, half a day of
+  code tied to a transcript format nothing had checked yet), or accepting the gap. **What stays open, deliberately:** an auditor
+  that sets out to rewrite that line, or any record on disk — its Bash can write every
+  file the orchestrator can. Before a compaction the SHA in the orchestrator's context
+  is the defence; after one, nothing on disk is.
 - **Exit 2 and a missing `HEAD` are named too.** Only `clean` lets a task go on, so the
   usage error (exit 2) already stopped it; §4a now says so instead of leaving it to be
   inferred. With no `HEAD` in the log there is nothing to check against, so the task

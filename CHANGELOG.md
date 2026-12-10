@@ -5,6 +5,19 @@ Every change to `plugin/` raises the `version` in
 (`scripts/check-version.js` checks both in CI). Compare the version `/plugin`
 shows with the top entry to know whether your install is current.
 
+## 2.5.2 — 2026-12-10
+
+- **The `HEAD` from before the auditor is one fixed line** (§4a, task #14). The
+  orchestrator writes `guard-check T<n>: since <sha> branch <name>` into the plan's
+  `_log.md` before it spawns the auditor, and only it writes that line; the
+  auditor logs the `HEAD` it ended at as `HEAD after` and never writes a
+  `guard-check` line. After a compaction only the task's last such line counts.
+  Before, the log held both `HEAD`s under free-form labels, and a compacted
+  orchestrator could take the auditor's as `--since`: a bug the auditor committed
+  by mistake then fell before the range and the check read `clean`. An auditor
+  that deliberately rewrites the line is still not caught after a compaction —
+  any record on disk can be rewritten by its Bash (HISTORY.md).
+
 ## 2.5.1 — 2026-12-10
 
 - **`guard-check.js` now confirms `HEAD` is on the run's branch** (§4a, task

@@ -443,8 +443,22 @@ for (const code of ['bad-config', 'not-a-repo', 'not-ancestor', 'timeout', 'too-
 check('section 4a: anything but clean means do not go on', /\*\*do\s+not\s+go\s+on\*\*/.test(s4a));
 check('section 4a: exit 2 (the usage) is named, is not clean, and the task does not go on (D1)',
   /exit\s+2[^;]*not\s+`clean`[^;]*does\s+not\s+go\s+on/.test(s4a) && /process\.exitCode = result\.exit/.test(guardSource) && /exit: 2, text: USAGE/.test(guardSource));
-check('section 4a: no HEAD in the log means no hard check, the task not ticked, the task\'s own last commit recorded (D1)',
-  /no\s+`HEAD`[^.]*in\s+the\s+log[^:]*no\s+hard\s+check,\s+so\s+the\s+task\s+is\s+not\s+ticked/.test(s4a) && /task's\s+own\s+last\s+commit/.test(s4a));
+check('section 4a: no guard-check line in the log means no hard check, the task not ticked, the task\'s own last commit recorded (D1, task #14)',
+  /no\s+`guard-check T<n>:`\s+line[^.]*in\s+the\s+log[^:]*no\s+hard\s+check,\s+so\s+the\s+task\s+is\s+not\s+ticked/.test(s4a) && /task's\s+own\s+last\s+commit/.test(s4a));
+// Task #14: the log holds two HEADs per task - the orchestrator's, from before the auditor,
+// and the auditor's own, from the end of its check - and with free-form labels a compacted
+// orchestrator could take the auditor's as `--since`, which puts a bug the auditor committed
+// by mistake before the range and reads `clean`. One fixed line, written only by the
+// orchestrator, and only the last of a task counts. Drop any of these and the two blur again.
+check('section 4a: the recorded HEAD is one fixed-shape line that only the orchestrator writes; the auditor\'s is HEAD after (task #14)',
+  s4a.includes('guard-check T<n>: since <sha> branch <name>') && /Only\s+you\s+write\s+that\s+line/.test(s4a)
+  && /the\s+auditor's\s+own\s+goes\s+in\s+as\s+`HEAD after`/.test(s4a));
+check('section 4a: the auditor\'s own HEAD is logged as HEAD after, never as a guard-check line (task #14)',
+  /final\s+`git status`\s+and\s+the\s+`HEAD`\s+it\s+ended\s+at,\s+as\s+`HEAD after`\s+—\s+never\s+as\s+a\s+`guard-check`\s+line/.test(s4a));
+check('section 4a: after a compaction only the last guard-check line of that task counts, never a HEAD under other words (task #14)',
+  /compaction\s+or\s+a\s+resume[^.]*last\s+`guard-check T<n>:`\s+line\s+of\s+that\s+task[^.]*never\s+a\s+`HEAD`\s+written\s+under\s+other\s+words/.test(s4a));
+check('section 4a: the recovery writes the new HEAD as a new guard-check line (task #14)',
+  /write\s+the\s+new\s+`HEAD`\s+into\s+the\s+log\s+as\s+a\s+new\s+`guard-check T<n>:`\s+line/.test(s4a));
 check('section 4a: recovery reverts with a new commit and never rewrites history',
   /`git\s+revert[^`]*`/.test(s4a) && /never\s+rewrite\s+history/.test(s4a));
 check('section 4a: the failed auditor is a retry, and health.taskRetries does not change',
@@ -469,6 +483,10 @@ check('section 8c: the draft PR\'s commit never carries a file a guard check lef
 check('security-auditor.md: the guard check is part of the job, put back by git, rule 7 read for what it is',
   /guard\s+check/.test(auditorMd) && /SKILL\.md\s+§4a/.test(auditorMd) && /with\s+git/.test(auditorMd) && /rule\s+7/.test(auditorMd));
 check('security-auditor.md: never a commit outside the tests', /never\s+commit\s+a\s+file\s+outside\s+the\s+tests/i.test(auditorMd));
+check('security-auditor.md: its own HEAD is reported as HEAD after, and it never writes a guard-check line (task #14)',
+  /`HEAD after`/.test(auditorMd) && /never\s+write\s+a\s+line\s+that\s+starts\s+with\s+`guard-check`/i.test(auditorMd));
+check('section 1b: in the parallel case, N\'s guard-check line is written before the new auditor (task #14)',
+  /write\s+N's\s+`guard-check T<n>:`\s+line\s+into\s+the\s+log/.test(s1b));
 const historyGuards = section(history, '##', 'Invariants and the planted bug: a green that proves something (2026-12-06)');
 check('HISTORY.md has the dated planted-bug section', historyGuards.length > 0);
 check('HISTORY.md: the #20 test that passed by luck, the auditor, the 5, git and the hard check that fails closed',
@@ -476,6 +494,9 @@ check('HISTORY.md: the #20 test that passed by luck, the auditor, the 5, git and
 check('HISTORY.md: why caught counts at the first planting, and why a separate loop in parallel',
   /first\s+planting/.test(historyGuards) && /parallel/.test(historyGuards));
 check('CLAUDE.md describes guard-check.js', /\n- `plugin\/scripts\/guard-check\.js`/.test(claudeMd));
+check('HISTORY.md: task #14 - two HEADs in the log, one fixed line, the deliberate rewrite a named limit',
+  /task\s+#14/.test(historyGuards) && /`HEAD after`/.test(historyGuards) && /deliberate/.test(historyGuards)
+  && !/the\s+log\s+itself\s+stays\s+the\s+gap\s+of\s+task\s+#14/.test(historyGuards));
 
 // Task #11.3 (run verificacao-formal-invariantes, spec FR-022 to FR-028, FR-034, Q3):
 // invariants tested with generated inputs. All of it is prose: the spec template's

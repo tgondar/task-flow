@@ -28,7 +28,9 @@ that. Never commit a file outside the tests. To the persona's output format add,
 its findings, what §4a asks the log for: one line per guard checked (`file:line`, kind,
 the test command, the first test that failed or "none", the new test's name), the
 guards past 5, the not-plantable ones, `checked` and `caught`, the final `git status`
-and `HEAD` — or "no guards" and why.
+and the `HEAD` you ended at, as `HEAD after` — or "no guards" and why. Never write a line
+that starts with `guard-check`: that line is the orchestrator's record of the `HEAD`
+from before you started, the one its check reads from.
 
 Low effort is a deliberate bet, not a benchmark (see the skill's HISTORY.md). It is the
 orchestrator's to revisit if a finding escapes.

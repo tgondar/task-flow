@@ -9,7 +9,8 @@
 // commits it, the bug ships with a green suite. So before the orchestrator ticks the task or
 // moves the buildCursor it asks two questions the auditor's own report cannot answer for
 // it: (1) is any tracked file changed, in the tree or the index? (2) since the HEAD it wrote
-// in the plan's _log.md before the auditor started, did any commit touch anything but test
+// in the plan's _log.md before the auditor started - its one fixed `guard-check T<n>:` line,
+// never the auditor's `HEAD after` (task #14) - did any commit touch anything but test
 // files? And, when the answer is yes, which commits to revert.
 //
 // Why in code and not prose. "Is this a test file" already has one answer, metrics.js
