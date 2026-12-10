@@ -450,8 +450,13 @@ check('section 4a: recovery reverts with a new commit and never rewrites history
 check('section 4a: the failed auditor is a retry, and health.taskRetries does not change',
   /loop-result --outcome retry/.test(s4a) && /`health\.taskRetries`\s+does\s+not\s+change/.test(s4a));
 check('section 4a: the recovery holds in both modes, the draft PR of 8c included', /both\s+modes[^.]*§8c/.test(s4a));
-check('section 4a: after a compaction or a resume the script runs against the HEAD in the log',
-  /compaction\s+or\s+a\s+resume[^.]*`HEAD`\s+in\s+the\s+log/.test(s4a));
+check('section 4a: after a compaction or a resume the script runs against the HEAD and the branch in the log, never git\'s current branch',
+  /compaction\s+or\s+a\s+resume[^.]*`HEAD`\s+and\s+the\s+branch\s+in\s+the\s+log[^.]*never\s+git's\s+current\s+branch/.test(s4a));
+check('section 4a: the script gets --branch, from the orchestrator\'s own context, never from git or state.json (task #13)',
+  /guard-check\.js" --since <sha> --branch <name>/.test(s4a) && /own\s+context[^.]*never\s+from\s+`git branch --show-current`\s+or\s+`state\.json`/.test(s4a)
+  && /prints\)\s+and\s+the\s+run's\s+branch\s+\(§6\)\s+into\s+the\s+plan's\s+`_log\.md`/.test(s4a));
+check('section 4a: wrong-branch is a closed code, and its recovery switches back without -f or a reset, then checks again',
+  /`wrong-branch`/.test(s4a) && /On\s+`wrong-branch`[^]*?`git switch <name>`[^]*?never\s+`-f`,\s+no\s+reset[^]*?run\s+the\s+script\s+again\s+with\s+the\s+same\s+`<sha>`/.test(s4a));
 check('section 4a: only a clean check adds checked and caught to health.guards, and only then is the task ticked',
   /`guard-check: clean`[^;]*`checked`[^;]*`caught`[^;]*`health\.guards`[^;]*only\s+then\s+tick\s+the\s+task/.test(s4a));
 check('section 1b: the auditor row names the guard check', /guard\s+check[^|\n]*\|\s+`task-flow:security-auditor`/.test(s1b));

@@ -5,6 +5,23 @@ Every change to `plugin/` raises the `version` in
 (`scripts/check-version.js` checks both in CI). Compare the version `/plugin`
 shows with the top entry to know whether your install is current.
 
+## 2.5.1 — 2026-12-10
+
+- **`guard-check.js` now confirms `HEAD` is on the run's branch** (§4a, task
+  #13). A required `--branch <name>`: the orchestrator passes the run's branch
+  from its own context, and anything but `HEAD` on `refs/heads/<name>` — another
+  branch, or a detached `HEAD` — is the new closed code `wrong-branch`, exit 1.
+  Before, a planted bug committed on the run's branch followed by
+  `git checkout -b other <sha>` read `clean`, while the commit stayed on the branch
+  the PR ships. The name is only compared, never passed to git; a missing or
+  malformed one is the usage text, exit 2. §4a gains the recovery: switch back,
+  check again, and the commit comes back as `non-test` for the existing revert.
+  The branch's listed tip (`for-each-ref`) must also be the commit `HEAD` resolves
+  to: on a case-insensitive file system a loose ref in another case could make
+  `HEAD` read clean while `git push` shipped the packed branch with the bug. §4a
+  writes the branch into the log beside the `HEAD`, and never takes it from git's
+  current branch or `state.json`.
+
 ## 2.5.0 — 2026-12-06
 
 - **The guard check: a planted bug proves the green** (§4a). On every build task

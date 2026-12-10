@@ -1249,15 +1249,18 @@ path of this file and "§4a, the guard check".
   not fix it, §4d applies.
 
 **Your hard check, after the auditor — in code, and it fails closed.** Before you
-spawn the auditor, write `HEAD` (the full SHA `git rev-parse HEAD` prints) into the
-plan's `_log.md`. When it returns, **before you tick the task or move `buildCursor`**,
-run:
+spawn the auditor, write `HEAD` (the full SHA `git rev-parse HEAD` prints) and the
+run's branch (§6) into the plan's `_log.md`. When it returns, **before you tick the
+task or move `buildCursor`**, run:
 
 ```sh
-node "${CLAUDE_PLUGIN_ROOT}/scripts/guard-check.js" --since <sha>
+node "${CLAUDE_PLUGIN_ROOT}/scripts/guard-check.js" --since <sha> --branch <name>
 ```
 
-with the `HEAD` you recorded as `<sha>`. It writes nothing and asks git two
+with the `HEAD` you recorded as `<sha>` and the run's branch (§6) as `<name>`, the
+short name you created it with — from your own context, as the SHA; never from
+`git branch --show-current` or `state.json`, which the auditor can move or write.
+It writes nothing and first asks git whether `HEAD` is on that branch, then two
 questions: is any tracked file changed, in the tree or the index (untracked files do
 not count, and neither do the run's own pages, logs and state below a `docsDir` or
 `stateDir` that sits inside the project); and did any commit since `<sha>` touch a
@@ -1268,12 +1271,19 @@ prints fixed words, counts and SHAs, never a path:
   auditor whose check passed) to `health.guards` in `state.json` (§8), render, and
   only then tick the task;
 - `guard-check: dirty <n>` and/or `guard-check: non-test <sha> …`, or one closed
-  code — `bad-config`, `not-a-repo`, `not-ancestor`, `timeout`, `too-large`,
-  `git-failed`, `internal` —, exit 1: **do not go on**. A code means "I don't
+  code — `bad-config`, `not-a-repo`, `wrong-branch`, `not-ancestor`, `timeout`,
+  `too-large`, `git-failed`, `internal` —, exit 1: **do not go on**. A code means "I don't
   know", and here that is a no too;
-- the usage text on stderr, exit 2 — `--since` missing or not a full SHA, or
-  `--project-dir` not a folder —: not `clean` either, so the task does not go on;
-  run it again with the full `HEAD` from the log.
+- the usage text on stderr, exit 2 — `--since` missing or not a full SHA, `--branch`
+  missing or not a plain branch name, or `--project-dir` not a folder —: not `clean`
+  either, so the task does not go on; run it again with the full `HEAD` from the log
+  and the run's branch.
+
+On `wrong-branch` — `HEAD` is on another branch or on none — first go back:
+`git switch <name>` (if it refuses over local changes, put those back with git first,
+as below; never `-f`, no reset), then run the script again with the same `<sha>`. A
+commit left on the run's branch is what the PR ships, and only from that branch does
+the check see it: it then comes back as `non-test`, and the steps below revert it.
 
 On exit 1, in this order: put back with git every tracked change `git status` lists,
 except the run's own files below the `docsDir` and `stateDir` (the `_log.md` with the
@@ -1291,7 +1301,7 @@ revert, a `dirty` the restore does not clear, a revert that conflicts — leaves
 task unticked: it is red tests (§7 item 1).
 
 After a compaction or a resume in the middle of a guard check, run the script against
-the `HEAD` in the log before anything else. With no `HEAD` of that task's check in the
+the `HEAD` and the branch in the log before anything else — never git's current branch. With no `HEAD` of that task's check in the
 log — the compaction fell between spawning the auditor and writing it down — there is
 no hard check, so the task is not ticked: write into the log, as that check's `HEAD`,
 the last commit from before the auditor started — the task's own last commit (in
