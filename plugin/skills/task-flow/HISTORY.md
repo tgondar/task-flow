@@ -1017,7 +1017,15 @@ three parts for one run: a planted bug per task (A), a detector for tests that s
   were a mark the script writes outside the project (an auditor running it itself
   still wins after a compaction), recovering the SHA from the orchestrator's own
   transcript through a `SessionStart` hook on `compact` (the strongest, half a day of
-  code tied to a transcript format nothing had checked yet), or accepting the gap. **What stays open, deliberately:** an auditor
+  code tied to a transcript format nothing had checked yet), or accepting the gap.
+  The security review of the change found the same skip without a compaction, older
+  than it, and reproduced: the recovery wrote a new line after any exit 1, so an
+  auditor's `commit --amend` with a guard still out gave `not-ancestor`, nothing to
+  revert, a new line at the amended commit and `clean`; and a re-spawned auditor, or
+  a build it sent back, got a new line over a range no check had read. So the line
+  now moves only after a `clean` answer or the orchestrator's own reverts, the check
+  runs whatever the auditor reports, and §1b's non-planting auditor gets neither,
+  since N+1's build is in the tree then. **What stays open, deliberately:** an auditor
   that sets out to rewrite that line, or any record on disk — its Bash can write every
   file the orchestrator can. Before a compaction the SHA in the orchestrator's context
   is the defence; after one, nothing on disk is.

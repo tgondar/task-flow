@@ -457,8 +457,24 @@ check('section 4a: the auditor\'s own HEAD is logged as HEAD after, never as a g
   /final\s+`git status`\s+and\s+the\s+`HEAD`\s+it\s+ended\s+at,\s+as\s+`HEAD after`\s+—\s+never\s+as\s+a\s+`guard-check`\s+line/.test(s4a));
 check('section 4a: after a compaction only the last guard-check line of that task counts, never a HEAD under other words (task #14)',
   /compaction\s+or\s+a\s+resume[^.]*last\s+`guard-check T<n>:`\s+line\s+of\s+that\s+task[^.]*never\s+a\s+`HEAD`\s+written\s+under\s+other\s+words/.test(s4a));
-check('section 4a: the recovery writes the new HEAD as a new guard-check line (task #14)',
-  /write\s+the\s+new\s+`HEAD`\s+into\s+the\s+log\s+as\s+a\s+new\s+`guard-check T<n>:`\s+line/.test(s4a));
+check('section 4a: the recovery writes the new HEAD as a new guard-check line, only once the SHAs it listed are reverted (task #14)',
+  /once\s+every\s+SHA\s+it\s+listed\s+has\s+its\s+revert[^.]*write\s+the\s+new\s+`HEAD`\s+into\s+the\s+log\s+as\s+a\s+new\s+`guard-check T<n>:`\s+line/.test(s4a));
+// The security review of task #14 (reproduced): the recovery wrote a new line after any exit 1,
+// so an auditor's `commit --amend` gave `not-ancestor`, nothing to revert, a new line at the
+// amended commit and `clean` over the guard it removed. And an auditor re-spawned, or a build
+// sent back, moved the line past a range no check had read. The line moves only after a clean
+// answer or the orchestrator's own reverts, and the check runs whatever the auditor reports.
+check('section 4a: after a closed code or a dirty alone the check runs again against the same line; not-ancestor never moves it (task #14 review)',
+  /closed\s+code,\s+or\s+a\s+`dirty`\s+alone[^.]*same\s+line/.test(s4a) && /`not-ancestor`\s+never\s+moves\s+the\s+line/.test(s4a));
+check('section 4a: the line moves only after a clean answer against it or after your own reverts (task #14 review)',
+  /A\s+new\s+`guard-check`\s+line\s+follows\s+only\s+a\s+`clean`\s+answer\s+against\s+the\s+last\s+one\s+or\s+your\s+own\s+reverts/.test(s4a));
+check('section 4a: the script runs whatever the auditor reports, a build sent back and a failed loop included (task #14 review)',
+  /whatever\s+it\s+reports\s+—\s+a\s+build\s+sent\s+back\s+and\s+a\s+loop\s+that\s+failed\s+included/.test(s4a)
+  && /before\s+you\s+spawn\s+anything\s+else\s+for\s+that\s+task/.test(s4a));
+check('section 4a: the parallel auditor of 1b, which does not plant, gets neither a line nor a check (task #14 review)',
+  /auditor\s+in\s+parallel,\s+which\s+does\s+not\s+plant,\s+gets\s+neither\s+a\s+line\s+nor\s+a\s+check/.test(s4a));
+check('section 4a: the exit-2 re-run uses the SHA and branch you passed, the log only after a compaction (task #14 review)',
+  /exit\s+2[^]*?run\s+it\s+again\s+with\s+the\s+SHA\s+and\s+the\s+branch\s+you\s+passed\s+—\s+after\s+a\s+compaction/.test(s4a));
 check('section 4a: recovery reverts with a new commit and never rewrites history',
   /`git\s+revert[^`]*`/.test(s4a) && /never\s+rewrite\s+history/.test(s4a));
 check('section 4a: the failed auditor is a retry, and health.taskRetries does not change',
@@ -483,8 +499,8 @@ check('section 8c: the draft PR\'s commit never carries a file a guard check lef
 check('security-auditor.md: the guard check is part of the job, put back by git, rule 7 read for what it is',
   /guard\s+check/.test(auditorMd) && /SKILL\.md\s+§4a/.test(auditorMd) && /with\s+git/.test(auditorMd) && /rule\s+7/.test(auditorMd));
 check('security-auditor.md: never a commit outside the tests', /never\s+commit\s+a\s+file\s+outside\s+the\s+tests/i.test(auditorMd));
-check('security-auditor.md: its own HEAD is reported as HEAD after, and it never writes a guard-check line (task #14)',
-  /`HEAD after`/.test(auditorMd) && /never\s+write\s+a\s+line\s+that\s+starts\s+with\s+`guard-check`/i.test(auditorMd));
+check('security-auditor.md: its own HEAD is reported as HEAD after, and it never writes guard-check T anywhere (task #14)',
+  /`HEAD after`/.test(auditorMd) && /never\s+write\s+`guard-check T`\s+anywhere/i.test(auditorMd));
 check('section 1b: in the parallel case, N\'s guard-check line is written before the new auditor (task #14)',
   /write\s+N's\s+`guard-check T<n>:`\s+line\s+into\s+the\s+log/.test(s1b));
 const historyGuards = section(history, '##', 'Invariants and the planted bug: a green that proves something (2026-12-06)');
@@ -495,7 +511,8 @@ check('HISTORY.md: why caught counts at the first planting, and why a separate l
   /first\s+planting/.test(historyGuards) && /parallel/.test(historyGuards));
 check('CLAUDE.md describes guard-check.js', /\n- `plugin\/scripts\/guard-check\.js`/.test(claudeMd));
 check('HISTORY.md: task #14 - two HEADs in the log, one fixed line, the deliberate rewrite a named limit',
-  /task\s+#14/.test(historyGuards) && /`HEAD after`/.test(historyGuards) && /deliberate/.test(historyGuards)
+  /task\s+#14/.test(historyGuards) && /`HEAD after`/.test(historyGuards) && /What\s+stays\s+open,\s+deliberately/.test(historyGuards)
+  && /commit\s+--amend/.test(historyGuards)
   && !/the\s+log\s+itself\s+stays\s+the\s+gap\s+of\s+task\s+#14/.test(historyGuards));
 
 // Task #11.3 (run verificacao-formal-invariantes, spec FR-022 to FR-028, FR-034, Q3):

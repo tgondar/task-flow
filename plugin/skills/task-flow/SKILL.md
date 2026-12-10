@@ -1261,8 +1261,15 @@ guard-check T<n>: since <sha> branch <name>
 
 Only you write that line; the auditor's own goes in as `HEAD after`. The log holds a
 `HEAD` of each, and the auditor's, taken as `--since`, puts a bug it committed by
-mistake before the range the script reads. When it returns, **before you tick the
-task or move `buildCursor`**, run:
+mistake before the range the script reads. A new `guard-check` line follows only a
+`clean` answer against the last one or your own reverts (below) — the task's first
+line is the only one with no check before it —, so no range is ever skipped unread.
+§1b's auditor in parallel, which does not plant, gets neither a line nor a check: N+1's
+build is in the tree then, and a `dirty` would have you put it back; N's line comes
+before the second auditor (§1b). When an auditor with a line returns, whatever it
+reports — a build sent back and a loop that failed included —, run the script **before
+you tick the task or move `buildCursor`**, and before you spawn anything else for that
+task:
 
 ```sh
 node "${CLAUDE_PLUGIN_ROOT}/scripts/guard-check.js" --since <sha> --branch <name>
@@ -1287,8 +1294,8 @@ prints fixed words, counts and SHAs, never a path:
   know", and here that is a no too;
 - the usage text on stderr, exit 2 — `--since` missing or not a full SHA, `--branch`
   missing or not a plain branch name, or `--project-dir` not a folder —: not `clean`
-  either, so the task does not go on; run it again with the full SHA and the branch of
-  that task's last `guard-check` line.
+  either, so the task does not go on; run it again with the SHA and the branch you passed
+  — after a compaction, those of that task's last `guard-check` line.
 
 On `wrong-branch` — `HEAD` is on another branch or on none — first go back:
 `git switch <name>` (if it refuses over local changes, put those back with git first,
@@ -1300,10 +1307,14 @@ On exit 1, in this order: put back with git every tracked change `git status` li
 except the run's own files below the `docsDir` and `stateDir` (the `_log.md` with its
 `guard-check` lines among them); revert with a new commit each SHA it listed, in the
 order printed, newest first (`git revert --no-edit <sha>`) — never rewrite history, no
-reset and no force push; write the new `HEAD` into the log as a new `guard-check T<n>:`
-line and run the script again with it (against the old one it would list the reverted
-commits and their reverts for ever).
-Once it prints `clean`, spawn a **new** auditor for that task's guard check, with
+reset and no force push; once every SHA it listed has its revert committed on top,
+write the new `HEAD` into the log as a new `guard-check T<n>:` line and run the script
+again with it (against the old one it would list the reverted commits and their
+reverts for ever). After a closed code, or a `dirty` alone, there is nothing to revert:
+put the tree back and run it again against the same line — a revert that conflicted or
+was aborted is the same case. `not-ancestor` never moves the line: the history under it
+was rewritten (a `commit --amend`, a rebase), and from a later SHA the rewritten commit
+would read `clean`. Once it prints `clean`, spawn a **new** auditor for that task's guard check, with
 that `HEAD` as the recorded one, and record the first with `loop-result --outcome retry`;
 `health.taskRetries` does not change, because the build was not sent back. The
 incident goes into the log and under `## Found`. This holds in both modes, and no
@@ -1316,7 +1327,7 @@ After a compaction or a resume in the middle of a guard check, run the script ag
 the `HEAD` and the branch in the log — the last `guard-check T<n>:` line of that task,
 never a `HEAD` written under other words (the auditor's `HEAD after`, a build's) — before
 anything else, never git's current branch. With no `guard-check T<n>:` line of that task
-in the log — the compaction fell between spawning the auditor and writing it down —
+in the log — it was not written before the auditor was spawned —
 there is no hard check, so the task is not ticked: write into the log, as that check's
 `guard-check` line, the last commit from before the auditor started — the task's own
 last commit (in §1b's parallel case, N+1's) —, run the script against it as above, and once it prints
