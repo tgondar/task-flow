@@ -477,6 +477,36 @@ for (const [label, when] of [['second 0', 0], ['second 0.5', 0.5], ['2^32 s (wra
   check('feat/run made a symref to another branch -> wrong-branch, never clean', aliased.exit === 1 && aliased.text === 'guard-check: wrong-branch\n', JSON.stringify(aliased));
 }
 
+// --- task #15: the repository moved above the project ----------------------------------------------
+// The auditor moves the project's .git up into the folder above and lays a clean copy of the tracked
+// files out there, as the repository's root. git then discovers that folder from the project, the
+// `.git` walk agrees, status compares the copy, and the project's own files - the planted edit among
+// them - are untracked: before the fix this read `clean`. <since> was recorded before the auditor, so
+// its tree cannot be made to hold the project's folder.
+
+for (const depth of ['one level', 'two levels']) {
+  const outer = path.join(TEST_HOME, `moved-${depth.replace(/\W/g, '')}`);
+  const projectRel = depth === 'one level' ? 'p' : path.join('x', 'p');
+  fs.mkdirSync(path.join(outer, path.dirname(projectRel)), { recursive: true });
+  const p = project(path.relative(TEST_HOME, path.join(outer, projectRel)));
+  for (const rel of git(p.dir, 'ls-files', '-z').split('\0').filter(Boolean)) write(outer, rel, fs.readFileSync(path.join(p.dir, rel)));
+  plant(p);
+  fs.renameSync(path.join(p.dir, '.git'), path.join(outer, '.git'));
+  const r = run(p);
+  check(`.git moved ${depth} up with a clean copy there -> not-a-repo, never clean`, r.exit === 1 && r.text === 'guard-check: not-a-repo\n', JSON.stringify(r));
+}
+
+{ // ...and the same move with nothing planted is refused too: the check does not ask about the
+  // edit, it asks whether the tree git compares is the project's
+  const outer = path.join(TEST_HOME, 'moved-unplanted');
+  fs.mkdirSync(outer);
+  const p = project(path.join('moved-unplanted', 'p'));
+  for (const rel of git(p.dir, 'ls-files', '-z').split('\0').filter(Boolean)) write(outer, rel, fs.readFileSync(path.join(p.dir, rel)));
+  fs.renameSync(path.join(p.dir, '.git'), path.join(outer, '.git'));
+  const r = run(p);
+  check('.git moved up, nothing planted -> not-a-repo', r.exit === 1 && r.text === 'guard-check: not-a-repo\n', JSON.stringify(r));
+}
+
 // --- by construction ----------------------------------------------------------------------------
 
 {

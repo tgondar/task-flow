@@ -50,6 +50,9 @@
 //      there, and putting those back would erase the very line the check is measured from.
 //      Commits there still count;
 //   3. `merge-base --is-ancestor <since> HEAD`: a rewritten history is `not-ancestor`;
+//   3b. `cat-file -t <since>:<prefix>`, for a project in a subfolder only: <since> must hold the
+//      project's folder, else `not-a-repo` - a .git moved into the folder above with a clean copy
+//      there would otherwise have status compare the copy (task #15);
 //   4. `diff <since> HEAD`: every path, both sides of a rename, must pass isTestPath;
 //   5. `log <since>..HEAD` without merges: the commits whose own change touches a non-test
 //      path, newest first - the order the orchestrator reverts them in.
@@ -285,6 +288,22 @@ function check(projectDir, since, branch) {
 
   const ancestor = gitIn(projectDir, ['merge-base', '--is-ancestor', since, 'HEAD']);
   if (ancestor.reason) return [ancestor.reason === 'git-failed' ? 'not-ancestor' : gitCode(ancestor.reason)];
+
+  // A project in a subfolder must be a folder of <since>'s tree (task #15). Move the project's
+  // .git into the folder above, lay a clean copy of the tracked files out there, and git and the
+  // `.git` walk both agree on that folder: status compares the copy, and the project's own files,
+  // the planted edit among them, are untracked - measured `clean`. <since> was recorded before
+  // the auditor started, so its tree cannot be made to hold the project's folder. git answers the
+  // prefix in the folder's case on disk, whatever case the project path was written in (measured
+  // on Windows); a folder whose disk case differs from git's, or one that came into the
+  // repository after <since>, is refused - closed. ponytail: a project whose root holds a folder
+  // of its own name passes by that name; the move would then also need the project's files laid
+  // out to match the shifted paths. Upgrade path: compare a tracked file's blob under the prefix.
+  if (prefix !== '') {
+    const held = gitIn(projectDir, ['cat-file', '-t', `${since}:${prefix.slice(0, -1)}`]);
+    if (held.reason && held.reason !== 'git-failed') return [gitCode(held.reason)];
+    if (held.reason || held.out !== 'tree\n') return ['not-a-repo'];
+  }
 
   const diff = gitIn(projectDir, ['diff', '--no-renames', '--name-only', '-z', '--no-relative', '--ignore-submodules=none', since, 'HEAD', '--']);
   if (diff.reason) return [gitCode(diff.reason)];

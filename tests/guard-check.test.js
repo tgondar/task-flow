@@ -209,6 +209,61 @@ const args = (p, since = p.since, branch = 'main') => ['--since', since, '--bran
   check('project in a subfolder of the repository: its code still counts', code.exit === 1 && code.text === 'guard-check: dirty 1\n', JSON.stringify(code));
 }
 
+// Task #15: a project in a subfolder must be a folder of <since>'s tree (the work tree git compares
+// is then the one the project lives in, not a copy laid out above it). These are the legitimate
+// cases that must keep working, and the two refusals that are known and fail closed.
+function mono(name, folder) {
+  const root = path.join(TEST_HOME, name);
+  fs.mkdirSync(root);
+  git(root, 'init', '-q', '-b', 'main');
+  for (const [k, v] of [['user.name', 'T'], ['user.email', 't@example.invalid'], ['commit.gpgsign', 'false'], ['core.autocrlf', 'false']]) git(root, 'config', k, v);
+  const app = path.join(root, folder);
+  write(app, '.claude/task-flow.json', JSON.stringify({ docsDir: 'docs', language: 'EN', tasksFile: 'tasks.md' }));
+  write(app, 'docs/tasks.md', '# tasks\n');
+  write(app, 'src/a.js', 'module.exports = 1;\n');
+  return { root, app, since: commitAll(root, 'base') };
+}
+
+{
+  const m = mono('mono-deep', path.join('apps', 'web'));
+  const r = run(['--since', m.since, '--branch', 'main', '--project-dir', m.app]);
+  check('project two folders down in the repository, held by <since> -> clean', r.exit === 0 && r.text === 'guard-check: clean\n', JSON.stringify(r));
+}
+
+{ // the project's folder came into the repository after <since>: nothing proves git compares the
+  // project's own files, so the check refuses (in a run, <since> is after the task's own commit)
+  const root = path.join(TEST_HOME, 'mono-late');
+  fs.mkdirSync(root);
+  git(root, 'init', '-q', '-b', 'main');
+  for (const [k, v] of [['user.name', 'T'], ['user.email', 't@example.invalid'], ['commit.gpgsign', 'false'], ['core.autocrlf', 'false']]) git(root, 'config', k, v);
+  write(root, 'README.md', '# root\n');
+  const since = commitAll(root, 'base');
+  const app = path.join(root, 'app');
+  write(app, '.claude/task-flow.json', JSON.stringify({ docsDir: 'docs', language: 'EN', tasksFile: 'tasks.md' }));
+  write(app, 'docs/tasks.md', '# tasks\n');
+  write(app, 'tests/a.test.js', 'assert(1);\n');
+  commitAll(root, 'app tests');
+  const r = run(['--since', since, '--branch', 'main', '--project-dir', app]);
+  check('project folder not yet in <since>\'s tree -> not-a-repo, exit 1', r.exit === 1 && r.text === 'guard-check: not-a-repo\n', JSON.stringify(r));
+}
+
+if (process.platform === 'win32') {
+  { // git answers the prefix in the folder's case on disk, whatever case the path was written in
+    const m = mono('mono-case', 'App');
+    const r = run(['--since', m.since, '--branch', 'main', '--project-dir', path.join(m.root, 'APP')]);
+    check('Windows: a project folder written in another case -> clean', r.exit === 0 && r.text === 'guard-check: clean\n', JSON.stringify(r));
+  }
+  { // known ceiling: git tracks "app/" and the disk says "App" - <since>:App does not exist, refused
+    const m = mono('mono-case-split', 'app');
+    git(m.root, 'mv', 'app', 'app-tmp');
+    fs.renameSync(path.join(m.root, 'app-tmp'), path.join(m.root, 'App'));
+    git(m.root, 'add', '-A');
+    git(m.root, 'reset', '-q');
+    const r = run(['--since', m.since, '--branch', 'main', '--project-dir', path.join(m.root, 'App')]);
+    check('Windows: folder case on disk differs from git\'s -> not-a-repo (fails closed)', r.exit === 1 && r.text === 'guard-check: not-a-repo\n', JSON.stringify(r));
+  }
+}
+
 if (process.platform === 'win32') {
   const p = project('docs-case', { docsDir: 'DOCS' });
   write(p.dir, 'docs/plans/p.plan_log.md', '# log\nchanged\n');

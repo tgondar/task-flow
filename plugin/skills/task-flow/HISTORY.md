@@ -977,6 +977,22 @@ three parts for one run: a planted bug per task (A), a detector for tests that s
   does not override the repository's own, measured), and a tracked file at second 0
   counts as changed. The copy of the index is capped at 64 MiB (`too-large`): no
   timeout bounds a copy.
+- **`<since>` must hold the project's folder (task #15, 2.5.3).** The same harden pass
+  left one way past the work-tree check open: move the project's `.git` into the folder
+  above and lay a clean copy of the tracked files out there. git and the `.git` walk
+  then agree on that folder, `status` compares the copy, and the project's own files,
+  the planted edit among them, are untracked — `clean`, measured again before the fix,
+  one and two levels up. Telmo chose the check the harden had priced: for a project in
+  a subfolder, `<since>` must hold that folder as a tree (`cat-file -t`), else
+  `not-a-repo`. `<since>` is fixed before the auditor starts, so it cannot be baited,
+  unlike the other option, an index entry under the folder (a committed test file
+  there would do). The harden feared refusals on Windows when the project's path is
+  written in another case; measured, git answers the prefix in the folder's case on
+  disk from any spelling, so the lookup holds. It refuses, closed, only when the disk
+  and git disagree on that case, or when the folder came into the repository after
+  `<since>` (in a run `<since>` follows the task's own commit). Left open: a project
+  whose root holds a folder of its own name passes by that name, though the move
+  would then also need the project's files laid out to match the shifted paths.
 - **The run's branch, `--branch` (task #13, 2.5.1).** The same harden pass left one
   Low open: an auditor that commits the planted bug on the run's branch and then moves
   `HEAD` to a fresh branch at `<sha>` (`checkout -b`), or detaches it, gets `clean` —

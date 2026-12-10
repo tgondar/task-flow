@@ -5,6 +5,18 @@ Every change to `plugin/` raises the `version` in
 (`scripts/check-version.js` checks both in CI). Compare the version `/plugin`
 shows with the top entry to know whether your install is current.
 
+## 2.5.3 — 2026-12-10
+
+- **`guard-check.js`: `<since>` must hold the project's folder** (task #15). For
+  a project in a subfolder of the work tree, `cat-file -t <since>:<prefix>` must
+  answer `tree`, else `not-a-repo`, exit 1. Before, moving the project's `.git`
+  into the folder above with a clean copy of the tracked files there read
+  `clean`: git compared the copy, and the project's own files, the planted edit
+  among them, were untracked. git answers the prefix in the folder's case on disk
+  whatever case the path is written in (measured on Windows), so the only
+  refusals are a folder whose disk case differs from git's, or one added to the
+  repository after `<since>` — both closed.
+
 ## 2.5.2 — 2026-12-10
 
 - **The `HEAD` from before the auditor is one fixed line** (§4a, task #14). The
