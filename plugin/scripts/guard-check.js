@@ -2,7 +2,7 @@
 // The orchestrator's hard check after a security auditor's guard check (spec 261206 FR-009,
 // FR-010; SKILL.md §4a):
 //
-//   node plugin/scripts/guard-check.js --since <sha> [--project-dir <dir>]
+//   node plugin/scripts/guard-check.js --since <sha> --branch <name> [--project-dir <dir>]
 //
 // Why it exists. The guard check removes a guard from the code on purpose - a planted bug -
 // to see whether a test fails. If the auditor puts it back by hand, or forgets one, or
@@ -27,6 +27,19 @@
 // pager off; every inherited GIT_* dropped; stderr ignored; timeout and maxBuffer):
 //   1. `rev-parse --show-toplevel --show-prefix`: is this a work tree, is it the one git
 //      discovers from the project folder (`ownWorkTree`), and where the project folder sits in it;
+//   1b. `rev-parse HEAD --symbolic-full-name HEAD`, then `for-each-ref refs/heads/`: is HEAD
+//      the run's branch, `refs/heads/<name>`, at the commit that branch is listed at (task #13)? A bug committed on the run's branch ships with its PR; an auditor that then
+//      moves HEAD to a fresh branch at <since>, or detaches it, leaves a tree where every question
+//      below answers clean, because `<since>..HEAD` no longer reaches that commit. The name comes
+//      from the orchestrator's own context, as the SHA does - never from state.json, which agents
+//      write - and is only compared with git's answer, never passed to git. Anything but that exact
+//      answer is `wrong-branch`, before the tree is looked at: the tree that matters is the one on
+//      the run's branch. Why the listing too (found by the security review of 2.5.1, reproduced):
+//      on a case-insensitive file system a loose `refs/heads/Feat/run` at <since> is the file git
+//      opens when it looks up a packed `refs/heads/feat/run` that holds the bug, so HEAD reads
+//      <since> and the tree reads clean - while `git push`, which lists refs instead of looking
+//      them up, ships the packed one. So the branch's one listed entry, by its exact name, must
+//      point where HEAD resolves; the two views of the ref disagreeing is `wrong-branch` too;
 //   2. `status --porcelain=v1 -z --untracked-files=no`, against a scratch copy of the index
 //      that makes git compare every tracked file's content (`scratchStatus`), never trusting
 //      the stat cache; then `ls-files -v` over the whole index for hidden entries: tracked
@@ -47,7 +60,7 @@
 //
 // What it prints, on stdout, one line each: `guard-check: clean` (exit 0); `guard-check:
 // dirty <n>` and/or `guard-check: non-test <sha> ...` (exit 1); or one closed code (exit 1):
-// bad-config, not-a-repo, not-ancestor, timeout, too-large, git-failed, internal. A wrong
+// bad-config, not-a-repo, wrong-branch, not-ancestor, timeout, too-large, git-failed, internal. A wrong
 // command line is the fixed usage text on stderr and exit 2. Never a path, never git's text:
 // file names are chosen by whoever wrote the commits, and the output reaches the model. The
 // only things that leave are counts and SHAs re-checked against the closed shape.
@@ -56,14 +69,14 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { loadConfig } = require('./config.js');
-const { runGit, isTestPath } = require('./metrics.js');
+const { runGit, isTestPath, isSafeRef } = require('./metrics.js');
 
-const USAGE = 'usage: guard-check.js --since <sha> [--project-dir <dir>]\n';
+const USAGE = 'usage: guard-check.js --since <sha> --branch <name> [--project-dir <dir>]\n';
 /** A full object name, SHA-1 or SHA-256, lower case: the only shape --since takes, checked
  *  before any git runs, so `-x`, `HEAD~1` or a short name never reach git; and the only
  *  shape a SHA read back from git may have to be printed. */
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const FLAGS = new Set(['--since', '--project-dir']);
+const FLAGS = new Set(['--since', '--branch', '--project-dir']);
 /** The largest .git/index scratchStatus copies (see there). */
 const MAX_INDEX_BYTES = 64 * 1024 * 1024;
 
@@ -72,8 +85,9 @@ const fold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
  *  git that failed as far as the orchestrator's next step goes. */
 const gitCode = (reason) => (reason === 'timeout' || reason === 'too-large' ? reason : 'git-failed');
 
-/** `--flag value` pairs, every flag known, at most once, with a string value; `--since`
- *  required and in shape. All or nothing: null. */
+/** `--flag value` pairs, every flag known, at most once, with a string value; `--since` and
+ *  `--branch` required and in shape (`--branch`: metrics.js isSafeRef, the shape the run's
+ *  `branch` already has there). All or nothing: null. */
 function parseArgs(argv) {
   const given = new Map();
   for (let i = 0; i < argv.length; i += 2) {
@@ -82,7 +96,7 @@ function parseArgs(argv) {
     if (!FLAGS.has(flag) || given.has(flag) || typeof value !== 'string') return null;
     given.set(flag, value);
   }
-  return given.has('--since') && SHA.test(given.get('--since')) ? given : null;
+  return given.has('--since') && SHA.test(given.get('--since')) && isSafeRef(given.get('--branch')) ? given : null;
 }
 
 /** As metrics.js's CLI: --project-dir, else CLAUDE_PROJECT_DIR, else the cwd; an explicit
@@ -212,8 +226,8 @@ function nonTestCommits(out) {
   return found;
 }
 
-/** The answer's lines (without the `guard-check: ` prefix) for a checked since and folder. */
-function check(projectDir, since) {
+/** The answer's lines (without the `guard-check: ` prefix) for a checked since, branch and folder. */
+function check(projectDir, since, branch) {
   const loaded = loadConfig(projectDir);
   if (!loaded.ok) return ['bad-config'];
 
@@ -223,6 +237,17 @@ function check(projectDir, since) {
   const [top, prefix, end, ...more] = where.out.split('\n');
   if (end !== '' || more.length || !ownWorkTree(projectDir, top)) return ['not-a-repo'];
   const excused = excusedPrefixes(projectDir, prefix, [loaded.config.docsDir, loaded.config.stateDir]);
+
+  const ref = `refs/heads/${branch}`;
+  const head = gitIn(projectDir, ['rev-parse', 'HEAD', '--symbolic-full-name', 'HEAD']);
+  if (head.reason) return [gitCode(head.reason)];
+  const [headSha, headRef, tail, ...extra] = head.out.split('\n');
+  if (tail !== '' || extra.length || !SHA.test(headSha) || headRef !== ref) return ['wrong-branch'];
+  const listed = gitIn(projectDir, ['for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads/']);
+  if (listed.reason) return [gitCode(listed.reason)];
+  // a ref name holds no space or newline (git refuses them), so "<sha> <name>" lines split cleanly
+  const tips = listed.out.split('\n').filter((line) => line.endsWith(` ${ref}`));
+  if (tips.length !== 1 || tips[0] !== `${headSha} ${ref}`) return ['wrong-branch'];
 
   const status = scratchStatus(projectDir, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=no', '--no-renames', '--ignore-submodules=none']);
   if (status.reason) return [gitCode(status.reason)];
@@ -285,7 +310,7 @@ function guardCheck(argv) {
     const given = Array.isArray(argv) ? parseArgs(argv) : null;
     const projectDir = given ? projectDirOf(given) : null;
     if (!given || projectDir === null) return { exit: 2, text: USAGE };
-    const lines = check(projectDir, given.get('--since'));
+    const lines = check(projectDir, given.get('--since'), given.get('--branch'));
     return { exit: lines[0] === 'clean' ? 0 : 1, text: lines.map((l) => `guard-check: ${l}\n`).join('') };
   } catch {
     return { exit: 1, text: 'guard-check: internal\n' };
