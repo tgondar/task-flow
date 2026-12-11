@@ -125,6 +125,8 @@ const CODE_PATHS = [
   'src/FooTests.cs', 'src/contests/a.js', 'src/testing/a.js', 'src/x_test.js', 'src/test_x.go', 'src/a.test',
   // task #16: a folder ending in `Tests` with no dot before the word is production code
   'src/ABTests/a.js', 'src/features/SpeedTests/b.ts', 'UnitTests/c.cs', 'IntegrationTests/d.cs', 'src/.Tests/e.js',
+  // only ASCII letters and digits between the dot and `Tests`, and the segment's own end (no `m` flag)
+  'src/Foo.A_BTests/a.cs', 'src/Foo.A-BTests/a.cs', 'src/x.Tests\ny/a.cs',
 ];
 check('isTestPath: every test path is a test', TEST_PATHS.every(isTestPath), TEST_PATHS.filter((f) => !isTestPath(f)).join(', '));
 check('isTestPath: no code path is a test', !CODE_PATHS.some(isTestPath), CODE_PATHS.filter(isTestPath).join(', '));

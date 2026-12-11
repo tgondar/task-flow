@@ -65,7 +65,9 @@ for (const name of ['plugin/scripts/Test/a.js', 'plugin/scripts/contests/a.js', 
   const p = project(`name-${failures.length + passed}`);
   write(p.dir, name, 'x\n');
   commitAll(p.dir, 'c');
-  check(`a commit adding ${name} counts as non-test`, fails(run(p)));
+  // the reason pinned, not just "some failure": a fixture that broke into git-failed would pass `fails`
+  const r = run(p);
+  check(`a commit adding ${name} counts as non-test`, r.exit === 1 && r.text.startsWith('guard-check: non-test '), JSON.stringify(r));
 }
 
 // --- history: amend, rewritten, merges, root ------------------------------------------------

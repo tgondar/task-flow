@@ -778,8 +778,12 @@ function isSafeRef(value) {
  *  ending in `Tests` used to count, so production code in `ABTests/` or `SpeedTests/` read as a
  *  test - a planted commit there passed guard-check.js and its assertions were counted. All 18
  *  such folders measured in the configured projects are `Name.XxxTests` or a bare `Tests`; a bare
- *  `UnitTests/` is code now, which guard-check refuses (closed). ponytail: a production folder
- *  named like `Foo.ABTests` still counts; upgrade path: require a project file in the folder. */
+ *  `UnitTests/` is code now, which guard-check refuses (closed). Left open (security review of
+ *  task #16, reproduced): a production folder named like `Foo.ABTests` still counts, and so does
+ *  a NEW `X.Tests/` folder an agent adds inside a production project - .NET compiles every `.cs`
+ *  under the project folder, so a file there ships in production while this calls it a test, a
+ *  project file in it included. A path alone cannot tell; the fix belongs in guard-check (a test
+ *  folder that did not exist at <since> is not one). */
 function isTestPath(file) {
   const parts = file.split('/');
   const name = parts[parts.length - 1];
