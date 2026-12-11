@@ -137,10 +137,11 @@ check('runGit missing dir -> closed reason, no text', ['git-failed', 'no-git'].i
 // --- widened isTestPath on hostile paths: anchored, case-sensitive, no ReDoS ---------------
 for (const [p, want] of [['src/Foo.Tests/a.cs', true], ['test_x.py', true], ['a/x_test.go', true],
   ['Testsuite/a.js', false], ['contests/a.js', false], ['contest_x.py', false], ['latest.py', false],
-  ['FooTests', false], ['test_x.py/evil.js', false], ['../tests', false], ['TESTS/a.js', false], ['tests\\a.js', false]]) {
+  ['FooTests', false], ['test_x.py/evil.js', false], ['../tests', false], ['TESTS/a.js', false], ['tests\\a.js', false],
+  ['src/ABTests/a.js', false], ['ABTests/x.cs', false], ['Foo.ABTests.Old/a.cs', false], ['Foo.Tests/a.cs', true], ['Tests/a.cs', true]]) {
   check(`isTestPath ${p} -> ${want}`, isTestPath(p) === want);
 }
-const t0 = Date.now(); isTestPath('a/'.repeat(50000) + 'x'.repeat(100000) + '_test.p'); isTestPath('Tests'.repeat(100000) + '/x');
+const t0 = Date.now(); isTestPath('a/'.repeat(50000) + 'x'.repeat(100000) + '_test.p'); isTestPath('Tests'.repeat(100000) + '/x'); isTestPath('a.'.repeat(100000) + 'Test/x'); isTestPath('.a'.repeat(100000) + 'Tests/x');
 check('isTestPath on 300 KB path under 1 s', Date.now() - t0 < 1000);
 
 fs.rmSync(TEST_HOME, { recursive: true, force: true });

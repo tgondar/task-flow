@@ -770,15 +770,20 @@ function isSafeRef(value) {
   return typeof value === 'string' && SAFE_REF.test(value) && !value.includes('..') && !value.includes('//') && !value.endsWith('/') && !value.endsWith('.lock');
 }
 
-/** Fixed patterns: a `test`/`tests`/`__tests__` folder or one whose name ends in `Tests`
- *  (.NET's `Foo.Tests`, `Foo.UnitTests`: measured in two configured projects, outside any
+/** Fixed patterns: a `test`/`tests`/`Tests`/`__tests__` folder, or a .NET test project's folder,
+ *  `<name>.<Word>Tests` (`Foo.Tests`, `Foo.UnitTests`, `Foo.Api.IntegrationTests`: outside any
  *  `tests/`); a `*.test.*` / `*.spec.*` file, or the Python and Go conventions `test_*.py`,
  *  `*_test.py`, `*_test.go`. Case-sensitive and anchored, so `Testsuite/`, `contests/`,
- *  `contest_x.py` and `latest.py` stay code. */
+ *  `contest_x.py` and `latest.py` stay code. The dot before the word (task #16): any folder
+ *  ending in `Tests` used to count, so production code in `ABTests/` or `SpeedTests/` read as a
+ *  test - a planted commit there passed guard-check.js and its assertions were counted. All 18
+ *  such folders measured in the configured projects are `Name.XxxTests` or a bare `Tests`; a bare
+ *  `UnitTests/` is code now, which guard-check refuses (closed). ponytail: a production folder
+ *  named like `Foo.ABTests` still counts; upgrade path: require a project file in the folder. */
 function isTestPath(file) {
   const parts = file.split('/');
   const name = parts[parts.length - 1];
-  return parts.slice(0, -1).some((p) => /^(test|tests|__tests__)$|Tests$/.test(p)) || /\.(test|spec)\.[^./]+$|^test_.*\.py$|_test\.(py|go)$/.test(name);
+  return parts.slice(0, -1).some((p) => /^(test|tests|Tests|__tests__)$|.\.[A-Za-z0-9]*Tests$/.test(p)) || /\.(test|spec)\.[^./]+$|^test_.*\.py$|_test\.(py|go)$/.test(name);
 }
 
 /** Inherited GIT_* variables (GIT_DIR, GIT_WORK_TREE, GIT_CONFIG_*, GIT_OBJECT_DIRECTORY, ...) could point git at another repo or inject config: none reach the child. */
