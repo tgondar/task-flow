@@ -19,7 +19,10 @@ shows with the top entry to know whether your install is current.
   malformed one is the usage text, exit 2, and so is one holding a quote, a
   backtick or `$` (§4a passes it in single quotes). It is asked of git once, when
   the build starts, and written into the plan's `_log.md` as
-  `guard-check prefix <p>`.
+  `guard-check prefix <p>`. A place holding a quote, a backtick, `$`, `\` or a
+  control character is refused by the orchestrator before it builds any command
+  (the script's own refusal comes after the shell has read the line): the guard
+  check cannot run and the task is not ticked.
 - **The work-tree check compares real paths exactly.** It used to fold case with
   `toLowerCase`, which turns KELVIN SIGN (U+212A) into `k` while NTFS keeps the
   two names apart: a twin of the project folder with a clean copy, pointed at by

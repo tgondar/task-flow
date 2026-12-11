@@ -81,10 +81,11 @@ const USAGE = 'usage: guard-check.js --since <sha> --branch <name> --prefix <pat
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const FLAGS = new Set(['--since', '--branch', '--prefix', '--project-dir']);
 /** One folder name of --prefix: not empty, not `.` or `..`, no separator, drive colon, control,
- *  format (bidi) or line-separator character, and no quote, backtick or `$`: §4a puts the value in
- *  single quotes on a command line the orchestrator's shell reads (as stop.js refuses those in the
- *  paths it prints into commands). The value is only ever compared with git's answer, never passed
- *  to git or printed; the shape keeps a malformed one from being a quiet mismatch. */
+ *  format (bidi) or line-separator character, and no quote, backtick or `$`. This cannot protect
+ *  the shell that started the script - that shell has read the line before this runs - so §4a has
+ *  the orchestrator refuse such a place before it builds the command; refusing it here too keeps
+ *  the two rules one shape. The value is only ever compared with git's answer, never passed to
+ *  git or printed; the shape keeps a malformed one from being a quiet mismatch. */
 const PLACE_SEGMENT = /^(?!\.{1,2}$)[^/\\:'"`$\p{Cc}\p{Cf}\u2028\u2029]+$/u;
 /** --prefix: `.` for the top of the work tree, else the folders from the top to the project,
  *  joined by `/`, as `git rev-parse --show-prefix` prints them without the final `/`. */

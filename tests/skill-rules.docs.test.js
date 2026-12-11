@@ -486,6 +486,10 @@ check('section 4a: <p> is asked of git once when the build starts, recorded as g
   /Ask\s+git\s+for\s+it\s+once,\s+when\s+the\s+build\s+starts[^.]*before\s+any\s+auditor\s+has\s+run,\s+§1b's\s+in\s+parallel\s+included/.test(s4a)
   && /`guard-check prefix <p>`;\s+every\s+`guard-check T<n>:`\s+line\s+copies\s+it\s+from\s+there,\s+never\s+asked\s+again/.test(s4a)
   && /run\s+started\s+before\s+this\s+version\s+asks\s+git\s+once/.test(s4a));
+check('section 4a: a place holding a quote, backtick, $, backslash or control character never goes into a command; the check cannot run, no task ticked (task #15 review)',
+  /`<p>`\s+holding\s+a\s+quote[^.]*never\s+goes\s+into\s+a\s+command/.test(s4a)
+  && /script's\s+own\s+refusal\s+comes\s+only\s+after\s+your\s+shell\s+has\s+read\s+the\s+line/.test(s4a)
+  && /no\s+task\s+is\s+ticked\s+—\s+red\s+tests\s+\(§7\s+item\s+1\)/.test(s4a));
 check('section 4a: the script gets --prefix \'<p>\', quoted (task #15 review)',
   /guard-check\.js" --since <sha> --branch <name> --prefix '<p>'/.test(s4a) && /in\s+single\s+quotes\s+—\s+a\s+folder\s+name\s+may\s+hold\s+a\s+space/.test(s4a));
 check('section 4a: the exit-2 re-run uses the SHA and branch you passed, the log only after a compaction (task #14 review)',

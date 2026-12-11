@@ -1267,7 +1267,12 @@ auditor has run, §1b's in parallel included — and write it into the plan's `_
 a line of its own, `guard-check prefix <p>`; every `guard-check T<n>:` line copies it
 from there, never asked again — an auditor that moved the repository's `.git` would by
 then have changed git's answer, and the copy is what catches it. A run started before
-this version asks git once, for its next `guard-check` line, and copies that.
+this version asks git once, for its next `guard-check` line, and copies that. A `<p>`
+holding a quote (`'` or `"`), a backtick, a `$`, a `\` or a control character never
+goes into a command: folder names are the repository's, and the script's own refusal
+comes only after your shell has read the line. Write no `guard-check prefix` line; the
+hard check cannot run, so no task is ticked — red tests (§7 item 1), with the reason
+under `## Found`.
 
 Only you write those lines; the auditor's own goes in as `HEAD after`. The log holds a
 `HEAD` of each, and the auditor's, taken as `--since`, puts a bug it committed by

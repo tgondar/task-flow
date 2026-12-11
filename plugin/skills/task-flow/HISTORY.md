@@ -1008,7 +1008,11 @@ three parts for one run: a planted bug per task (A), a detector for tests that s
   compares are now exact, and a case-only rename between the record and the check fails
   closed. The place goes into §4a's command in single quotes, and a quote, backtick or
   `$` in it is usage: a folder with a space would have split the argument, and the
-  orchestrator's shell would have expanded `$(…)`. The log-rewrite limit of task #14
+  orchestrator's shell would have expanded `$(…)`. That refusal comes after the shell
+  has read the line, so it cannot guard the shell (an automated review of the commit):
+  §4a has the orchestrator refuse such a place before it builds any command, and the
+  run then stops as red tests — folder names come from the repository, which is
+  untrusted input. The log-rewrite limit of task #14
   now reaches further: the place is copied for the whole run, so one rewritten line
   moves every later check. **Not closed, and a task of its own:** forged loose tree objects. git verifies the hash of
   commits and of `HEAD`'s root tree, not of the subtrees `status`, `diff` and `log`
