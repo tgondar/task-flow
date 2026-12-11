@@ -2,7 +2,7 @@
 // The orchestrator's hard check after a security auditor's guard check (spec 261206 FR-009,
 // FR-010; SKILL.md §4a):
 //
-//   node plugin/scripts/guard-check.js --since <sha> --branch <name> [--project-dir <dir>]
+//   node plugin/scripts/guard-check.js --since <sha> --branch <name> --prefix <path|.> [--project-dir <dir>]
 //
 // Why it exists. The guard check removes a guard from the code on purpose - a planted bug -
 // to see whether a test fails. If the auditor puts it back by hand, or forgets one, or
@@ -27,7 +27,9 @@
 // What it asks git, all through metrics.js `runGit` (no shell; fsmonitor, external diff and
 // pager off; every inherited GIT_* dropped; stderr ignored; timeout and maxBuffer):
 //   1. `rev-parse --show-toplevel --show-prefix`: is this a work tree, is it the one git
-//      discovers from the project folder (`ownWorkTree`), and where the project folder sits in it;
+//      discovers from the project folder (`ownWorkTree`), and is the project folder where it was
+//      when the orchestrator recorded `--prefix` before the auditor (task #15: a .git moved up,
+//      down or into the project, with a clean copy laid out there, is `not-a-repo`);
 //   1b. `rev-parse HEAD --symbolic-full-name HEAD`, then `for-each-ref refs/heads/`: is HEAD
 //      the run's branch, `refs/heads/<name>`, at the commit that branch is listed at (task #13)? A bug committed on the run's branch ships with its PR; an auditor that then
 //      moves HEAD to a fresh branch at <since>, or detaches it, leaves a tree where every question
@@ -72,12 +74,23 @@ const path = require('path');
 const { loadConfig } = require('./config.js');
 const { runGit, isTestPath, isSafeRef } = require('./metrics.js');
 
-const USAGE = 'usage: guard-check.js --since <sha> --branch <name> [--project-dir <dir>]\n';
+const USAGE = 'usage: guard-check.js --since <sha> --branch <name> --prefix <path|.> [--project-dir <dir>]\n';
 /** A full object name, SHA-1 or SHA-256, lower case: the only shape --since takes, checked
  *  before any git runs, so `-x`, `HEAD~1` or a short name never reach git; and the only
  *  shape a SHA read back from git may have to be printed. */
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const FLAGS = new Set(['--since', '--branch', '--project-dir']);
+const FLAGS = new Set(['--since', '--branch', '--prefix', '--project-dir']);
+/** One folder name of --prefix: not empty, not `.` or `..`, no separator, drive colon, control,
+ *  format (bidi) or line-separator character, and no quote, backtick or `$`. This cannot protect
+ *  the shell that started the script - that shell has read the line before this runs - so §4a has
+ *  the orchestrator refuse such a place before it builds the command; refusing it here too keeps
+ *  the two rules one shape. The value is only ever compared with git's answer, never passed to
+ *  git or printed; the shape keeps a malformed one from being a quiet mismatch. */
+const PLACE_SEGMENT = /^(?!\.{1,2}$)[^/\\:'"`$\p{Cc}\p{Cf}\u2028\u2029]+$/u;
+/** --prefix: `.` for the top of the work tree, else the folders from the top to the project,
+ *  joined by `/`, as `git rev-parse --show-prefix` prints them without the final `/`. */
+const isPlace = (p) => typeof p === 'string' && p.length <= 4096 && !p.startsWith('-')
+  && (p === '.' || p.split('/').every((seg) => PLACE_SEGMENT.test(seg)));
 /** The largest .git/index scratchStatus copies (see there). */
 const MAX_INDEX_BYTES = 64 * 1024 * 1024;
 
@@ -97,7 +110,7 @@ function parseArgs(argv) {
     if (!FLAGS.has(flag) || given.has(flag) || typeof value !== 'string') return null;
     given.set(flag, value);
   }
-  return given.has('--since') && SHA.test(given.get('--since')) && isSafeRef(given.get('--branch')) ? given : null;
+  return given.has('--since') && SHA.test(given.get('--since')) && isSafeRef(given.get('--branch')) && isPlace(given.get('--prefix')) ? given : null;
 }
 
 /** As metrics.js's CLI: --project-dir, else CLAUDE_PROJECT_DIR, else the cwd; an explicit
@@ -188,8 +201,11 @@ function ownWorkTree(projectDir, top) {
     if (path.dirname(found) === found) return false;
     found = path.dirname(found);
   }
-  const real = (p) => fold(fs.realpathSync.native(p));
-  return real(top) === real(found);
+  // Exact, never folded: realpath.native already gives each name as the disk has it. JavaScript's
+  // toLowerCase makes KELVIN SIGN (U+212A) a `k` while NTFS keeps it a different name, so a folded
+  // compare took a twin folder beside the project, holding a clean copy that core.worktree pointed
+  // at, for the project itself (second security review of task #15, reproduced on Windows).
+  return fs.realpathSync.native(top) === fs.realpathSync.native(found);
 }
 
 /** NUL-separated paths of `--name-only -z`, or null when a record is not one. */
@@ -228,7 +244,7 @@ function nonTestCommits(out) {
 }
 
 /** The answer's lines (without the `guard-check: ` prefix) for a checked since, branch and folder. */
-function check(projectDir, since, branch) {
+function check(projectDir, since, branch, recordedPrefix) {
   const loaded = loadConfig(projectDir);
   if (!loaded.ok) return ['bad-config'];
 
@@ -237,6 +253,17 @@ function check(projectDir, since, branch) {
   // "<top>\n<prefix>\n"; a top with a newline in it is not that shape
   const [top, prefix, end, ...more] = where.out.split('\n');
   if (end !== '' || more.length || !ownWorkTree(projectDir, top)) return ['not-a-repo'];
+  // The project's place in the work tree must be the one the orchestrator recorded before the
+  // auditor started (task #15). The project folder is fixed and ownWorkTree makes the top the
+  // nearest folder with a .git at or above it, so the place pins the top: move .git up, down or
+  // into the project, with a clean copy of the tracked files laid out there, and git and the walk
+  // agree on the new folder - status compares the copy, the project's own files (the planted edit
+  // among them) are untracked, and every other question reads clean (measured, all three). git's
+  // answer changes with any such move. It is in the folder's case on disk, as the recorded one
+  // was (measured on Windows), so the compare is exact: a case-only rename in between fails
+  // closed, and no folding lets a look-alike name through (see ownWorkTree). Only compared, never
+  // passed to git.
+  if ((prefix === '' ? '.' : prefix.slice(0, -1)) !== recordedPrefix) return ['not-a-repo'];
   const excused = excusedPrefixes(projectDir, prefix, [loaded.config.docsDir, loaded.config.stateDir]);
 
   const ref = `refs/heads/${branch}`;
@@ -311,7 +338,7 @@ function guardCheck(argv) {
     const given = Array.isArray(argv) ? parseArgs(argv) : null;
     const projectDir = given ? projectDirOf(given) : null;
     if (!given || projectDir === null) return { exit: 2, text: USAGE };
-    const lines = check(projectDir, given.get('--since'), given.get('--branch'));
+    const lines = check(projectDir, given.get('--since'), given.get('--branch'), given.get('--prefix'));
     return { exit: lines[0] === 'clean' ? 0 : 1, text: lines.map((l) => `guard-check: ${l}\n`).join('') };
   } catch {
     return { exit: 1, text: 'guard-check: internal\n' };

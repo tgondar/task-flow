@@ -977,6 +977,47 @@ three parts for one run: a planted bug per task (A), a detector for tests that s
   does not override the repository's own, measured), and a tracked file at second 0
   counts as changed. The copy of the index is capped at 64 MiB (`too-large`): no
   timeout bounds a copy.
+- **The project's place in the work tree, `--prefix` (task #15, 2.5.3).** The same
+  harden pass left one way past the work-tree check open: move the project's `.git`
+  into the folder above and lay a clean copy of the tracked files out there. git and
+  the `.git` walk then agree on that folder, `status` compares the copy, and the
+  project's own files, the planted edit among them, are untracked: `clean`. The first
+  fix, the one the harden had priced, required `<since>` to hold the project's folder
+  (`cat-file -t <since>:<prefix>`). Its security review reproduced three ways past it:
+  `.git` moved *into* a project in a subfolder (the prefix becomes empty and the check
+  never ran), `.git` moved down into `packages/` beside a root `docs/` (the prefix
+  `docs/` that `<since>` does hold), and a project holding a folder of its own name
+  (`MyApp/MyApp`, the Visual Studio layout). The check asked whether *a* folder was
+  there, not whether it was the project's. Telmo chose the reviewer's anchor instead:
+  the orchestrator records git's `--show-prefix` on the `guard-check` line before any
+  auditor has run, every later line copies it, and the script compares it with git's
+  answer, never passing it to git. The project folder is fixed and `ownWorkTree`
+  makes the top the nearest folder with a `.git` at or above it, so the place pins the
+  top: any move changes git's answer. git answers in the folder's case on disk from
+  any spelling of the path (measured on Windows), as it did when the place was
+  recorded, so the `cat-file` check's two refusals (a disk/git case split, a folder
+  added after `<since>`) are gone with it. Asked once and copied, because a second
+  `--show-prefix` after an auditor moved `.git` would record the moved answer — once,
+  when the build starts, as its own `guard-check prefix <p>` line, so §1b's parallel
+  auditor, the first task's no-line recovery and every later line have a record from
+  before any auditor ran. A second review of the anchor found the work-tree check's own
+  compare was folded with `toLowerCase`, which makes KELVIN SIGN (U+212A) a `k` while
+  NTFS keeps the two names apart: a twin of the project folder holding a clean copy,
+  with `core.worktree` pointing at it, read `clean` (reproduced on Windows, no special
+  folder flags). `realpath.native` already gives each name as the disk has it, so both
+  compares are now exact, and a case-only rename between the record and the check fails
+  closed. The place goes into §4a's command in single quotes, and a quote, backtick or
+  `$` in it is usage: a folder with a space would have split the argument, and the
+  orchestrator's shell would have expanded `$(…)`. That refusal comes after the shell
+  has read the line, so it cannot guard the shell (an automated review of the commit):
+  §4a has the orchestrator refuse such a place before it builds any command, and the
+  run then stops as red tests — folder names come from the repository, which is
+  untrusted input. The log-rewrite limit of task #14
+  now reaches further: the place is copied for the whole run, so one rewritten line
+  moves every later check. **Not closed, and a task of its own:** forged loose tree objects. git verifies the hash of
+  commits and of `HEAD`'s root tree, not of the subtrees `status`, `diff` and `log`
+  read, so rewriting a shared subtree object hides a staged planted file from the
+  whole check and from every local diff (reproduced by the review).
 - **The run's branch, `--branch` (task #13, 2.5.1).** The same harden pass left one
   Low open: an auditor that commits the planted bug on the run's branch and then moves
   `HEAD` to a fresh branch at `<sha>` (`checkout -b`), or detaches it, gets `clean` —

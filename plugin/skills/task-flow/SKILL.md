@@ -1252,14 +1252,29 @@ path of this file and "§4a, the guard check".
 
 **Your hard check, after the auditor — in code, and it fails closed.** Before you
 spawn the auditor, write `HEAD` (the full SHA `git rev-parse HEAD` prints) and the
-run's branch (§6) into the plan's `_log.md`, as one line of exactly this shape — `T<n>`
-the task's id as the plan writes it, a `D<n>` too:
+run's branch (§6) into the plan's `_log.md`, with the project's place in the work tree,
+as one line of exactly this shape — `T<n>` the task's id as the plan writes it, a `D<n>`
+too:
 
 ```text
-guard-check T<n>: since <sha> branch <name>
+guard-check T<n>: since <sha> branch <name> prefix <p>
 ```
 
-Only you write that line; the auditor's own goes in as `HEAD after`. The log holds a
+`<p>` is what `git rev-parse --show-prefix` prints in the project folder, without its
+final `/`, or `.` when it prints nothing (the project is the top of the work tree). Ask
+git for it once, when the build starts — before its first subagent, so before any
+auditor has run, §1b's in parallel included — and write it into the plan's `_log.md` as
+a line of its own, `guard-check prefix <p>`; every `guard-check T<n>:` line copies it
+from there, never asked again — an auditor that moved the repository's `.git` would by
+then have changed git's answer, and the copy is what catches it. A run started before
+this version asks git once, for its next `guard-check` line, and copies that. A `<p>`
+holding a quote (`'` or `"`), a backtick, a `$`, a `\` or a control character never
+goes into a command: folder names are the repository's, and the script's own refusal
+comes only after your shell has read the line. Write no `guard-check prefix` line; the
+hard check cannot run, so no task is ticked — red tests (§7 item 1), with the reason
+under `## Found`.
+
+Only you write those lines; the auditor's own goes in as `HEAD after`. The log holds a
 `HEAD` of each, and the auditor's, taken as `--since`, puts a bug it committed by
 mistake before the range the script reads. A new `guard-check` line follows only a
 `clean` answer against the last one or your own reverts (below) — the task's first
@@ -1272,13 +1287,16 @@ you tick the task or move `buildCursor`**, and before you spawn anything else fo
 task:
 
 ```sh
-node "${CLAUDE_PLUGIN_ROOT}/scripts/guard-check.js" --since <sha> --branch <name>
+node "${CLAUDE_PLUGIN_ROOT}/scripts/guard-check.js" --since <sha> --branch <name> --prefix '<p>'
 ```
 
-with the `HEAD` you recorded as `<sha>` and the run's branch (§6) as `<name>`, the
-short name you created it with — from your own context, as the SHA; never from
-`git branch --show-current` or `state.json`, which the auditor can move or write.
-It writes nothing and first asks git whether `HEAD` is on that branch, then two
+with the `HEAD` you recorded as `<sha>`, the run's branch (§6) as `<name>`, the
+short name you created it with, and the recorded place as `<p>`, in single quotes —
+a folder name may hold a space — from your own
+context, as the SHA; never from `git branch --show-current`, a new `--show-prefix` or
+`state.json`, which the auditor can move or write. It writes nothing and first asks git
+whether the work tree is the project's own, with the project at `<p>` in it (else
+`not-a-repo`), and whether `HEAD` is on that branch, then two
 questions: is any tracked file changed, in the tree or the index (untracked files do
 not count, and neither do the run's own pages, logs and state below a `docsDir` or
 `stateDir` that sits inside the project); and did any commit since `<sha>` touch a
@@ -1293,9 +1311,10 @@ prints fixed words, counts and SHAs, never a path:
   `too-large`, `git-failed`, `internal` —, exit 1: **do not go on**. A code means "I don't
   know", and here that is a no too;
 - the usage text on stderr, exit 2 — `--since` missing or not a full SHA, `--branch`
-  missing or not a plain branch name, or `--project-dir` not a folder —: not `clean`
-  either, so the task does not go on; run it again with the SHA and the branch you passed
-  — after a compaction, those of that task's last `guard-check` line.
+  missing or not a plain branch name, `--prefix` missing or not a place (`.`, or folder
+  names joined by `/`), or `--project-dir` not a folder —: not `clean` either, so the
+  task does not go on; run it again with the SHA, the branch and the place you passed —
+  after a compaction, those of that task's last `guard-check` line.
 
 On `wrong-branch` — `HEAD` is on another branch or on none — first go back:
 `git switch <name>` (if it refuses over local changes, put those back with git first,
@@ -1324,7 +1343,7 @@ revert, a `dirty` the restore does not clear, a revert that conflicts — leaves
 task unticked: it is red tests (§7 item 1).
 
 After a compaction or a resume in the middle of a guard check, run the script against
-the `HEAD` and the branch in the log — the last `guard-check T<n>:` line of that task,
+the `HEAD`, the branch and the place in the log — the last `guard-check T<n>:` line of that task,
 never a `HEAD` written under other words (the auditor's `HEAD after`, a build's) — before
 anything else, never git's current branch. With no `guard-check T<n>:` line of that task
 in the log — it was not written before the auditor was spawned —

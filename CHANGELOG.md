@@ -5,6 +5,29 @@ Every change to `plugin/` raises the `version` in
 (`scripts/check-version.js` checks both in CI). Compare the version `/plugin`
 shows with the top entry to know whether your install is current.
 
+## 2.5.3 — 2026-12-11
+
+- **`guard-check.js` pins the project's place in the work tree** (§4a, task #15).
+  A required `--prefix <p>`: `<p>` is what `git rev-parse --show-prefix` printed
+  in the project folder without its final `/`, or `.` at the top, recorded on the
+  `guard-check` line (`… prefix <p>`) before any auditor ran and copied to every
+  later line. git's answer must match it, else `not-a-repo`, exit 1. Before, an
+  auditor could move the repository's `.git` up, down or into the project and lay
+  a clean copy of the tracked files out there: git compared the copy, the
+  project's own files, the planted edit among them, were untracked, and the check
+  read `clean`. The place is only compared, never passed to git; a missing or
+  malformed one is the usage text, exit 2, and so is one holding a quote, a
+  backtick or `$` (§4a passes it in single quotes). It is asked of git once, when
+  the build starts, and written into the plan's `_log.md` as
+  `guard-check prefix <p>`. A place holding a quote, a backtick, `$`, `\` or a
+  control character is refused by the orchestrator before it builds any command
+  (the script's own refusal comes after the shell has read the line): the guard
+  check cannot run and the task is not ticked.
+- **The work-tree check compares real paths exactly.** It used to fold case with
+  `toLowerCase`, which turns KELVIN SIGN (U+212A) into `k` while NTFS keeps the
+  two names apart: a twin of the project folder with a clean copy, pointed at by
+  `core.worktree`, read `clean`. The place is compared exactly too.
+
 ## 2.5.2 — 2026-12-10
 
 - **The `HEAD` from before the auditor is one fixed line** (§4a, task #14). The
