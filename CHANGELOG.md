@@ -5,17 +5,18 @@ Every change to `plugin/` raises the `version` in
 (`scripts/check-version.js` checks both in CI). Compare the version `/plugin`
 shows with the top entry to know whether your install is current.
 
-## 2.5.3 — 2026-12-10
+## 2.5.3 — 2026-12-11
 
-- **`guard-check.js`: `<since>` must hold the project's folder** (task #15). For
-  a project in a subfolder of the work tree, `cat-file -t <since>:<prefix>` must
-  answer `tree`, else `not-a-repo`, exit 1. Before, moving the project's `.git`
-  into the folder above with a clean copy of the tracked files there read
-  `clean`: git compared the copy, and the project's own files, the planted edit
-  among them, were untracked. git answers the prefix in the folder's case on disk
-  whatever case the path is written in (measured on Windows), so the only
-  refusals are a folder whose disk case differs from git's, or one added to the
-  repository after `<since>` — both closed.
+- **`guard-check.js` pins the project's place in the work tree** (§4a, task #15).
+  A required `--prefix <p>`: `<p>` is what `git rev-parse --show-prefix` printed
+  in the project folder without its final `/`, or `.` at the top, recorded on the
+  `guard-check` line (`… prefix <p>`) before any auditor ran and copied to every
+  later line. git's answer must match it, else `not-a-repo`, exit 1. Before, an
+  auditor could move the repository's `.git` up, down or into the project and lay
+  a clean copy of the tracked files out there: git compared the copy, the
+  project's own files, the planted edit among them, were untracked, and the check
+  read `clean`. The place is only compared, never passed to git; a missing or
+  malformed one is the usage text, exit 2.
 
 ## 2.5.2 — 2026-12-10
 

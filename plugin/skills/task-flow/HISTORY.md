@@ -977,22 +977,31 @@ three parts for one run: a planted bug per task (A), a detector for tests that s
   does not override the repository's own, measured), and a tracked file at second 0
   counts as changed. The copy of the index is capped at 64 MiB (`too-large`): no
   timeout bounds a copy.
-- **`<since>` must hold the project's folder (task #15, 2.5.3).** The same harden pass
-  left one way past the work-tree check open: move the project's `.git` into the folder
-  above and lay a clean copy of the tracked files out there. git and the `.git` walk
-  then agree on that folder, `status` compares the copy, and the project's own files,
-  the planted edit among them, are untracked — `clean`, measured again before the fix,
-  one and two levels up. Telmo chose the check the harden had priced: for a project in
-  a subfolder, `<since>` must hold that folder as a tree (`cat-file -t`), else
-  `not-a-repo`. `<since>` is fixed before the auditor starts, so it cannot be baited,
-  unlike the other option, an index entry under the folder (a committed test file
-  there would do). The harden feared refusals on Windows when the project's path is
-  written in another case; measured, git answers the prefix in the folder's case on
-  disk from any spelling, so the lookup holds. It refuses, closed, only when the disk
-  and git disagree on that case, or when the folder came into the repository after
-  `<since>` (in a run `<since>` follows the task's own commit). Left open: a project
-  whose root holds a folder of its own name passes by that name, though the move
-  would then also need the project's files laid out to match the shifted paths.
+- **The project's place in the work tree, `--prefix` (task #15, 2.5.3).** The same
+  harden pass left one way past the work-tree check open: move the project's `.git`
+  into the folder above and lay a clean copy of the tracked files out there. git and
+  the `.git` walk then agree on that folder, `status` compares the copy, and the
+  project's own files, the planted edit among them, are untracked: `clean`. The first
+  fix, the one the harden had priced, required `<since>` to hold the project's folder
+  (`cat-file -t <since>:<prefix>`). Its security review reproduced three ways past it:
+  `.git` moved *into* a project in a subfolder (the prefix becomes empty and the check
+  never ran), `.git` moved down into `packages/` beside a root `docs/` (the prefix
+  `docs/` that `<since>` does hold), and a project holding a folder of its own name
+  (`MyApp/MyApp`, the Visual Studio layout). The check asked whether *a* folder was
+  there, not whether it was the project's. Telmo chose the reviewer's anchor instead:
+  the orchestrator records git's `--show-prefix` on the `guard-check` line before any
+  auditor has run, every later line copies it, and the script compares it with git's
+  answer, never passing it to git. The project folder is fixed and `ownWorkTree`
+  makes the top the nearest folder with a `.git` at or above it, so the place pins the
+  top: any move changes git's answer. git answers in the folder's case on disk from
+  any spelling of the path (measured on Windows), as it did when the place was
+  recorded, so the `cat-file` check's two refusals (a disk/git case split, a folder
+  added after `<since>`) are gone with it. Asked once and copied, because a second
+  `--show-prefix` after an auditor moved `.git` would record the moved answer. **Not
+  closed, and a task of its own:** forged loose tree objects. git verifies the hash of
+  commits and of `HEAD`'s root tree, not of the subtrees `status`, `diff` and `log`
+  read, so rewriting a shared subtree object hides a staged planted file from the
+  whole check and from every local diff (reproduced by the review).
 - **The run's branch, `--branch` (task #13, 2.5.1).** The same harden pass left one
   Low open: an auditor that commits the planted bug on the run's branch and then moves
   `HEAD` to a fresh branch at `<sha>` (`checkout -b`), or detaches it, gets `clean` —

@@ -2,7 +2,7 @@
 // The orchestrator's hard check after a security auditor's guard check (spec 261206 FR-009,
 // FR-010; SKILL.md §4a):
 //
-//   node plugin/scripts/guard-check.js --since <sha> --branch <name> [--project-dir <dir>]
+//   node plugin/scripts/guard-check.js --since <sha> --branch <name> --prefix <path|.> [--project-dir <dir>]
 //
 // Why it exists. The guard check removes a guard from the code on purpose - a planted bug -
 // to see whether a test fails. If the auditor puts it back by hand, or forgets one, or
@@ -27,7 +27,9 @@
 // What it asks git, all through metrics.js `runGit` (no shell; fsmonitor, external diff and
 // pager off; every inherited GIT_* dropped; stderr ignored; timeout and maxBuffer):
 //   1. `rev-parse --show-toplevel --show-prefix`: is this a work tree, is it the one git
-//      discovers from the project folder (`ownWorkTree`), and where the project folder sits in it;
+//      discovers from the project folder (`ownWorkTree`), and is the project folder where it was
+//      when the orchestrator recorded `--prefix` before the auditor (task #15: a .git moved up,
+//      down or into the project, with a clean copy laid out there, is `not-a-repo`);
 //   1b. `rev-parse HEAD --symbolic-full-name HEAD`, then `for-each-ref refs/heads/`: is HEAD
 //      the run's branch, `refs/heads/<name>`, at the commit that branch is listed at (task #13)? A bug committed on the run's branch ships with its PR; an auditor that then
 //      moves HEAD to a fresh branch at <since>, or detaches it, leaves a tree where every question
@@ -50,9 +52,6 @@
 //      there, and putting those back would erase the very line the check is measured from.
 //      Commits there still count;
 //   3. `merge-base --is-ancestor <since> HEAD`: a rewritten history is `not-ancestor`;
-//   3b. `cat-file -t <since>:<prefix>`, for a project in a subfolder only: <since> must hold the
-//      project's folder, else `not-a-repo` - a .git moved into the folder above with a clean copy
-//      there would otherwise have status compare the copy (task #15);
 //   4. `diff <since> HEAD`: every path, both sides of a rename, must pass isTestPath;
 //   5. `log <since>..HEAD` without merges: the commits whose own change touches a non-test
 //      path, newest first - the order the orchestrator reverts them in.
@@ -75,12 +74,20 @@ const path = require('path');
 const { loadConfig } = require('./config.js');
 const { runGit, isTestPath, isSafeRef } = require('./metrics.js');
 
-const USAGE = 'usage: guard-check.js --since <sha> --branch <name> [--project-dir <dir>]\n';
+const USAGE = 'usage: guard-check.js --since <sha> --branch <name> --prefix <path|.> [--project-dir <dir>]\n';
 /** A full object name, SHA-1 or SHA-256, lower case: the only shape --since takes, checked
  *  before any git runs, so `-x`, `HEAD~1` or a short name never reach git; and the only
  *  shape a SHA read back from git may have to be printed. */
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const FLAGS = new Set(['--since', '--branch', '--project-dir']);
+const FLAGS = new Set(['--since', '--branch', '--prefix', '--project-dir']);
+/** One folder name of --prefix: not empty, not `.` or `..`, no separator, drive colon, control,
+ *  format (bidi) or line-separator character. The value is only ever compared with git's answer,
+ *  never passed to git or printed; the shape keeps a malformed one from being a quiet mismatch. */
+const PLACE_SEGMENT = /^(?!\.{1,2}$)[^/\\:\p{Cc}\p{Cf}\u2028\u2029]+$/u;
+/** --prefix: `.` for the top of the work tree, else the folders from the top to the project,
+ *  joined by `/`, as `git rev-parse --show-prefix` prints them without the final `/`. */
+const isPlace = (p) => typeof p === 'string' && p.length <= 4096 && !p.startsWith('-')
+  && (p === '.' || p.split('/').every((seg) => PLACE_SEGMENT.test(seg)));
 /** The largest .git/index scratchStatus copies (see there). */
 const MAX_INDEX_BYTES = 64 * 1024 * 1024;
 
@@ -100,7 +107,7 @@ function parseArgs(argv) {
     if (!FLAGS.has(flag) || given.has(flag) || typeof value !== 'string') return null;
     given.set(flag, value);
   }
-  return given.has('--since') && SHA.test(given.get('--since')) && isSafeRef(given.get('--branch')) ? given : null;
+  return given.has('--since') && SHA.test(given.get('--since')) && isSafeRef(given.get('--branch')) && isPlace(given.get('--prefix')) ? given : null;
 }
 
 /** As metrics.js's CLI: --project-dir, else CLAUDE_PROJECT_DIR, else the cwd; an explicit
@@ -231,7 +238,7 @@ function nonTestCommits(out) {
 }
 
 /** The answer's lines (without the `guard-check: ` prefix) for a checked since, branch and folder. */
-function check(projectDir, since, branch) {
+function check(projectDir, since, branch, recordedPrefix) {
   const loaded = loadConfig(projectDir);
   if (!loaded.ok) return ['bad-config'];
 
@@ -240,6 +247,16 @@ function check(projectDir, since, branch) {
   // "<top>\n<prefix>\n"; a top with a newline in it is not that shape
   const [top, prefix, end, ...more] = where.out.split('\n');
   if (end !== '' || more.length || !ownWorkTree(projectDir, top)) return ['not-a-repo'];
+  // The project's place in the work tree must be the one the orchestrator recorded before the
+  // auditor started (task #15). The project folder is fixed and ownWorkTree makes the top the
+  // nearest folder with a .git at or above it, so the place pins the top: move .git up, down or
+  // into the project, with a clean copy of the tracked files laid out there, and git and the walk
+  // agree on the new folder - status compares the copy, the project's own files (the planted edit
+  // among them) are untracked, and every other question reads clean (measured, all three). git's
+  // answer changes with any such move. It is in the folder's case on disk, as the recorded one
+  // was (measured on Windows), and folded like every other path here. Only compared, never
+  // passed to git.
+  if (fold(prefix === '' ? '.' : prefix.slice(0, -1)) !== fold(recordedPrefix)) return ['not-a-repo'];
   const excused = excusedPrefixes(projectDir, prefix, [loaded.config.docsDir, loaded.config.stateDir]);
 
   const ref = `refs/heads/${branch}`;
@@ -289,22 +306,6 @@ function check(projectDir, since, branch) {
   const ancestor = gitIn(projectDir, ['merge-base', '--is-ancestor', since, 'HEAD']);
   if (ancestor.reason) return [ancestor.reason === 'git-failed' ? 'not-ancestor' : gitCode(ancestor.reason)];
 
-  // A project in a subfolder must be a folder of <since>'s tree (task #15). Move the project's
-  // .git into the folder above, lay a clean copy of the tracked files out there, and git and the
-  // `.git` walk both agree on that folder: status compares the copy, and the project's own files,
-  // the planted edit among them, are untracked - measured `clean`. <since> was recorded before
-  // the auditor started, so its tree cannot be made to hold the project's folder. git answers the
-  // prefix in the folder's case on disk, whatever case the project path was written in (measured
-  // on Windows); a folder whose disk case differs from git's, or one that came into the
-  // repository after <since>, is refused - closed. ponytail: a project whose root holds a folder
-  // of its own name passes by that name; the move would then also need the project's files laid
-  // out to match the shifted paths. Upgrade path: compare a tracked file's blob under the prefix.
-  if (prefix !== '') {
-    const held = gitIn(projectDir, ['cat-file', '-t', `${since}:${prefix.slice(0, -1)}`]);
-    if (held.reason && held.reason !== 'git-failed') return [gitCode(held.reason)];
-    if (held.reason || held.out !== 'tree\n') return ['not-a-repo'];
-  }
-
   const diff = gitIn(projectDir, ['diff', '--no-renames', '--name-only', '-z', '--no-relative', '--ignore-submodules=none', since, 'HEAD', '--']);
   if (diff.reason) return [gitCode(diff.reason)];
   const changed = pathsOf(diff.out);
@@ -330,7 +331,7 @@ function guardCheck(argv) {
     const given = Array.isArray(argv) ? parseArgs(argv) : null;
     const projectDir = given ? projectDirOf(given) : null;
     if (!given || projectDir === null) return { exit: 2, text: USAGE };
-    const lines = check(projectDir, given.get('--since'), given.get('--branch'));
+    const lines = check(projectDir, given.get('--since'), given.get('--branch'), given.get('--prefix'));
     return { exit: lines[0] === 'clean' ? 0 : 1, text: lines.map((l) => `guard-check: ${l}\n`).join('') };
   } catch {
     return { exit: 1, text: 'guard-check: internal\n' };

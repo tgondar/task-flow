@@ -36,7 +36,7 @@ const { guardCheck } = require('../plugin/scripts/guard-check.js');
 cp.execFileSync = realExec; // the test's own git helper stays unspied; metrics.js keeps the spy
 
 const SCRIPT = path.join(__dirname, '..', 'plugin', 'scripts', 'guard-check.js');
-const USAGE = 'usage: guard-check.js --since <sha> --branch <name> [--project-dir <dir>]\n';
+const USAGE = 'usage: guard-check.js --since <sha> --branch <name> --prefix <path|.> [--project-dir <dir>]\n';
 // Every line the script may print: fixed words, a count, SHAs. Checked on every run below.
 const CLOSED_LINE = /^guard-check: (clean|dirty [1-9][0-9]*|non-test( [0-9a-f]{40}| [0-9a-f]{64})*|bad-config|not-a-repo|wrong-branch|not-ancestor|timeout|too-large|git-failed|internal)$/;
 
@@ -84,7 +84,7 @@ function run(argv) {
   if (!lines.every((l) => CLOSED_LINE.test(l))) failures.push(`closed output: ${JSON.stringify(result.text)}`);
   return result;
 }
-const args = (p, since = p.since, branch = 'main') => ['--since', since, '--branch', branch, '--project-dir', p.dir];
+const args = (p, since = p.since, branch = 'main', prefix = '.') => ['--since', since, '--branch', branch, '--prefix', prefix, '--project-dir', p.dir];
 
 // --- acceptance (plan T2) ---------------------------------------------------------------------
 
@@ -202,16 +202,17 @@ const args = (p, since = p.since, branch = 'main') => ['--since', since, '--bran
   write(app, 'src/a.js', 'module.exports = 1;\n');
   const since = commitAll(root, 'base');
   write(app, 'docs/tasks.md', '# tasks\n- [x] T1\n');
-  const docsOnly = run(['--since', since, '--branch', 'main', '--project-dir', app]);
+  const docsOnly = run(['--since', since, '--branch', 'main', '--prefix', 'app', '--project-dir', app]);
   check('project in a subfolder of the repository: its docsDir is still excused', docsOnly.exit === 0 && docsOnly.text === 'guard-check: clean\n', JSON.stringify(docsOnly));
   write(app, 'src/a.js', 'module.exports = 0;\n');
-  const code = run(['--since', since, '--branch', 'main', '--project-dir', app]);
+  const code = run(['--since', since, '--branch', 'main', '--prefix', 'app', '--project-dir', app]);
   check('project in a subfolder of the repository: its code still counts', code.exit === 1 && code.text === 'guard-check: dirty 1\n', JSON.stringify(code));
 }
 
-// Task #15: a project in a subfolder must be a folder of <since>'s tree (the work tree git compares
-// is then the one the project lives in, not a copy laid out above it). These are the legitimate
-// cases that must keep working, and the two refusals that are known and fail closed.
+// Task #15: --prefix is the project folder's place in the work tree, as git printed it before the
+// auditor started (`.` for the top). It pins the top git compares to the project's own repository,
+// so a .git moved up, down or into the project is `not-a-repo` (guard-check.security.test.js).
+// These are the legitimate layouts that must keep working, and a wrong --prefix that must not.
 function mono(name, folder) {
   const root = path.join(TEST_HOME, name);
   fs.mkdirSync(root);
@@ -226,41 +227,37 @@ function mono(name, folder) {
 
 {
   const m = mono('mono-deep', path.join('apps', 'web'));
-  const r = run(['--since', m.since, '--branch', 'main', '--project-dir', m.app]);
-  check('project two folders down in the repository, held by <since> -> clean', r.exit === 0 && r.text === 'guard-check: clean\n', JSON.stringify(r));
+  const r = run(['--since', m.since, '--branch', 'main', '--prefix', 'apps/web', '--project-dir', m.app]);
+  check('project two folders down in the repository, --prefix apps/web -> clean', r.exit === 0 && r.text === 'guard-check: clean\n', JSON.stringify(r));
+  for (const wrong of ['.', 'apps', 'web', 'apps/web/src', 'apps/webb']) {
+    const w = run(['--since', m.since, '--branch', 'main', '--prefix', wrong, '--project-dir', m.app]);
+    check(`project at apps/web, --prefix ${wrong} -> not-a-repo`, w.exit === 1 && w.text === 'guard-check: not-a-repo\n', JSON.stringify(w));
+  }
 }
 
-{ // the project's folder came into the repository after <since>: nothing proves git compares the
-  // project's own files, so the check refuses (in a run, <since> is after the task's own commit)
-  const root = path.join(TEST_HOME, 'mono-late');
-  fs.mkdirSync(root);
-  git(root, 'init', '-q', '-b', 'main');
-  for (const [k, v] of [['user.name', 'T'], ['user.email', 't@example.invalid'], ['commit.gpgsign', 'false'], ['core.autocrlf', 'false']]) git(root, 'config', k, v);
-  write(root, 'README.md', '# root\n');
-  const since = commitAll(root, 'base');
-  const app = path.join(root, 'app');
-  write(app, '.claude/task-flow.json', JSON.stringify({ docsDir: 'docs', language: 'EN', tasksFile: 'tasks.md' }));
-  write(app, 'docs/tasks.md', '# tasks\n');
-  write(app, 'tests/a.test.js', 'assert(1);\n');
-  commitAll(root, 'app tests');
-  const r = run(['--since', since, '--branch', 'main', '--project-dir', app]);
-  check('project folder not yet in <since>\'s tree -> not-a-repo, exit 1', r.exit === 1 && r.text === 'guard-check: not-a-repo\n', JSON.stringify(r));
+{ // a project at the top: `.`; a subfolder named there is not where it is
+  const p = project('top-prefix');
+  const r = run(args(p, p.since, 'main', 'src'));
+  check('project at the top, --prefix src -> not-a-repo', r.exit === 1 && r.text === 'guard-check: not-a-repo\n', JSON.stringify(r));
 }
 
 if (process.platform === 'win32') {
   { // git answers the prefix in the folder's case on disk, whatever case the path was written in
     const m = mono('mono-case', 'App');
-    const r = run(['--since', m.since, '--branch', 'main', '--project-dir', path.join(m.root, 'APP')]);
+    const r = run(['--since', m.since, '--branch', 'main', '--prefix', 'App', '--project-dir', path.join(m.root, 'APP')]);
     check('Windows: a project folder written in another case -> clean', r.exit === 0 && r.text === 'guard-check: clean\n', JSON.stringify(r));
+    const lower = run(['--since', m.since, '--branch', 'main', '--prefix', 'app', '--project-dir', m.app]);
+    check('Windows: --prefix in another case is the same folder -> clean', lower.exit === 0 && lower.text === 'guard-check: clean\n', JSON.stringify(lower));
   }
-  { // known ceiling: git tracks "app/" and the disk says "App" - <since>:App does not exist, refused
+  { // git tracks "app/" and the disk says "App": git answers the disk's case, the case the
+    // orchestrator recorded from git, so the place still matches (the old cat-file check refused it)
     const m = mono('mono-case-split', 'app');
     git(m.root, 'mv', 'app', 'app-tmp');
     fs.renameSync(path.join(m.root, 'app-tmp'), path.join(m.root, 'App'));
     git(m.root, 'add', '-A');
     git(m.root, 'reset', '-q');
-    const r = run(['--since', m.since, '--branch', 'main', '--project-dir', path.join(m.root, 'App')]);
-    check('Windows: folder case on disk differs from git\'s -> not-a-repo (fails closed)', r.exit === 1 && r.text === 'guard-check: not-a-repo\n', JSON.stringify(r));
+    const r = run(['--since', m.since, '--branch', 'main', '--prefix', 'App', '--project-dir', path.join(m.root, 'App')]);
+    check('Windows: folder case on disk differs from git\'s -> still clean', r.exit === 0 && r.text === 'guard-check: clean\n', JSON.stringify(r));
   }
 }
 
@@ -310,7 +307,7 @@ if (process.platform === 'win32') {
 {
   const p = project('env-dir');
   process.env.CLAUDE_PROJECT_DIR = p.dir;
-  const r = run(['--since', p.since, '--branch', 'main']);
+  const r = run(['--since', p.since, '--branch', 'main', '--prefix', '.']);
   delete process.env.CLAUDE_PROJECT_DIR;
   check('without --project-dir, CLAUDE_PROJECT_DIR is the project', r.exit === 0 && r.text === 'guard-check: clean\n', JSON.stringify(r));
 }
@@ -368,7 +365,7 @@ if (process.platform === 'win32') {
   const dir = path.join(TEST_HOME, 'no-config');
   fs.mkdirSync(dir);
   git(dir, 'init', '-q');
-  const r = run(['--since', 'a'.repeat(40), '--branch', 'main', '--project-dir', dir]);
+  const r = run(['--since', 'a'.repeat(40), '--branch', 'main', '--prefix', '.', '--project-dir', dir]);
   check('no .claude/task-flow.json -> bad-config, exit 1, git never ran', r.exit === 1 && r.text === 'guard-check: bad-config\n' && spawned === 0, JSON.stringify(r));
 }
 
@@ -378,7 +375,7 @@ if (process.platform === 'win32') {
   write(dir, 'docs/tasks.md', '# tasks\n');
   // the temp folder must not sit inside some other repository for this to mean anything
   const outside = (() => { try { git(TEST_HOME, 'rev-parse', '--git-dir'); return false; } catch { return true; } })();
-  const r = run(['--since', 'a'.repeat(40), '--branch', 'main', '--project-dir', dir]);
+  const r = run(['--since', 'a'.repeat(40), '--branch', 'main', '--prefix', '.', '--project-dir', dir]);
   check('a configured folder that is not a repository -> not-a-repo, exit 1', !outside || (r.exit === 1 && r.text === 'guard-check: not-a-repo\n'), JSON.stringify(r));
 }
 
@@ -447,24 +444,30 @@ if (process.platform === 'win32') {
     check(`usage: ${label} -> exit 2, fixed text, git never ran`, r.exit === 2 && r.text === USAGE && spawned === 0, JSON.stringify(r));
   };
   usage([], 'no arguments');
-  usage(['--branch', 'main', '--project-dir', p.dir], '--since missing');
-  usage(['--since', p.since, '--project-dir', p.dir], '--branch missing');
+  usage(['--branch', 'main', '--prefix', '.', '--project-dir', p.dir], '--since missing');
+  usage(['--since', p.since, '--prefix', '.', '--project-dir', p.dir], '--branch missing');
   usage(['--since', p.since, '--branch'], '--branch without a value');
   usage(['--since'], '--since without a value');
   for (const bad of ['-x', `--output=${path.join(TEST_HOME, 'canary')}`, 'HEAD', 'HEAD~1', p.since.slice(0, 7), `${p.since}a`, p.since.toUpperCase(), `${p.since.slice(0, 20)}\n${p.since.slice(20)}`, `${p.since}\n`, '']) {
-    usage(['--since', bad, '--branch', 'main', '--project-dir', p.dir], `--since ${JSON.stringify(bad).slice(0, 30)}`);
+    usage(['--since', bad, '--branch', 'main', '--prefix', '.', '--project-dir', p.dir], `--since ${JSON.stringify(bad).slice(0, 30)}`);
   }
-  usage(['--since', p.since, '--since', p.since, '--branch', 'main', '--project-dir', p.dir], '--since twice');
-  usage(['--since', p.since, '--branch', 'main', '--branch', 'main', '--project-dir', p.dir], '--branch twice');
+  usage(['--since', p.since, '--since', p.since, '--branch', 'main', '--prefix', '.', '--project-dir', p.dir], '--since twice');
+  usage(['--since', p.since, '--branch', 'main', '--branch', 'main', '--prefix', '.', '--project-dir', p.dir], '--branch twice');
   for (const bad of ['', '-x', `--output=${path.join(TEST_HOME, 'canary')}`, 'a..b', 'a//b', 'main/', 'main.lock', '/main', 'main\n', 'ma in', 'main;x', '$(x)', 'm'.repeat(201)]) {
-    usage(['--since', p.since, '--branch', bad, '--project-dir', p.dir], `--branch ${JSON.stringify(bad).slice(0, 30)}`);
+    usage(['--since', p.since, '--branch', bad, '--prefix', '.', '--project-dir', p.dir], `--branch ${JSON.stringify(bad).slice(0, 30)}`);
   }
-  usage(['--since', p.since, '--branch', 'main', '--project-dir', p.dir, '--project-dir', p.dir], '--project-dir twice');
-  usage(['--since', p.since, '--branch', 'main', '--slug', 'x', '--project-dir', p.dir], 'an unknown flag');
-  usage(['--since', p.since, '--branch', 'main', '--project-dir', ''], 'an empty --project-dir (never the current folder)');
-  usage(['--since', p.since, '--branch', 'main', '--project-dir', 'no/such/folder/here'], 'a --project-dir that does not exist');
-  usage(['--since', p.since, '--branch', 'main', '--project-dir', path.join(p.dir, 'src', 'a.js')], 'a --project-dir that is a file');
-  usage(['--since', p.since, '--branch', 'main', '__proto__', 'x'], 'a __proto__ flag');
+  usage(['--since', p.since, '--branch', 'main', '--prefix', '.', '--project-dir', p.dir, '--project-dir', p.dir], '--project-dir twice');
+  usage(['--since', p.since, '--branch', 'main', '--prefix', '.', '--slug', 'x', '--project-dir', p.dir], 'an unknown flag');
+  usage(['--since', p.since, '--branch', 'main', '--prefix', '.', '--project-dir', ''], 'an empty --project-dir (never the current folder)');
+  usage(['--since', p.since, '--branch', 'main', '--prefix', '.', '--project-dir', 'no/such/folder/here'], 'a --project-dir that does not exist');
+  usage(['--since', p.since, '--branch', 'main', '--prefix', '.', '--project-dir', path.join(p.dir, 'src', 'a.js')], 'a --project-dir that is a file');
+  usage(['--since', p.since, '--branch', 'main', '--prefix', '.', '__proto__', 'x'], 'a __proto__ flag');
+  usage(['--since', p.since, '--branch', 'main', '--project-dir', p.dir], '--prefix missing');
+  usage(['--since', p.since, '--branch', 'main', '--prefix'], '--prefix without a value');
+  usage(['--since', p.since, '--branch', 'main', '--prefix', '.', '--prefix', '.', '--project-dir', p.dir], '--prefix twice');
+  for (const bad of ['', '/', 'a/', '/a', 'a//b', '..', '../a', 'a/../b', './a', 'a/./b', 'a\\b', 'C:/a', 'a\nb', 'a\u0000b', 'a\u202eb', '-x', `--output=${path.join(TEST_HOME, 'canary')}`, 'a'.repeat(4097)]) {
+    usage(['--since', p.since, '--branch', 'main', '--prefix', bad, '--project-dir', p.dir], `--prefix ${JSON.stringify(bad).slice(0, 30)}`);
+  }
   check('canary never created', !fs.existsSync(path.join(TEST_HOME, 'canary')));
 }
 
@@ -478,7 +481,7 @@ if (process.platform === 'win32') {
   write(p.dir, 'src/a.js', 'module.exports = 0;\n');
   const dirty = node(args(p));
   check('CLI: dirty -> exit 1, the line on stdout', dirty.status === 1 && dirty.stdout === 'guard-check: dirty 1\n', JSON.stringify([dirty.status, dirty.stdout]));
-  const bad = node(['--since', 'HEAD', '--branch', 'main', '--project-dir', p.dir]);
+  const bad = node(['--since', 'HEAD', '--branch', 'main', '--prefix', '.', '--project-dir', p.dir]);
   check('CLI: usage -> exit 2, usage on stderr, nothing on stdout', bad.status === 2 && bad.stdout === '' && bad.stderr === USAGE, JSON.stringify([bad.status, bad.stdout, bad.stderr]));
 }
 
