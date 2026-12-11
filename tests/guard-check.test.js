@@ -235,6 +235,12 @@ function mono(name, folder) {
   }
 }
 
+{ // a place with a space and letters outside ASCII is compared raw, as git prints it
+  const m = mono('mono-space', path.join('café', 'ação web'));
+  const r = run(['--since', m.since, '--branch', 'main', '--prefix', 'café/ação web', '--project-dir', m.app]);
+  check('project at "café/ação web" -> clean', r.exit === 0 && r.text === 'guard-check: clean\n', JSON.stringify(r));
+}
+
 { // a project at the top: `.`; a subfolder named there is not where it is
   const p = project('top-prefix');
   const r = run(args(p, p.since, 'main', 'src'));
@@ -246,8 +252,11 @@ if (process.platform === 'win32') {
     const m = mono('mono-case', 'App');
     const r = run(['--since', m.since, '--branch', 'main', '--prefix', 'App', '--project-dir', path.join(m.root, 'APP')]);
     check('Windows: a project folder written in another case -> clean', r.exit === 0 && r.text === 'guard-check: clean\n', JSON.stringify(r));
+    // --prefix is compared exactly: git answers in the disk's case when the place is recorded and
+    // when it is checked, so another case is a place nobody recorded (a case-folding compare is what
+    // let a KELVIN SIGN twin through, guard-check.security.test.js)
     const lower = run(['--since', m.since, '--branch', 'main', '--prefix', 'app', '--project-dir', m.app]);
-    check('Windows: --prefix in another case is the same folder -> clean', lower.exit === 0 && lower.text === 'guard-check: clean\n', JSON.stringify(lower));
+    check('Windows: --prefix in another case than git\'s -> not-a-repo', lower.exit === 1 && lower.text === 'guard-check: not-a-repo\n', JSON.stringify(lower));
   }
   { // git tracks "app/" and the disk says "App": git answers the disk's case, the case the
     // orchestrator recorded from git, so the place still matches (the old cat-file check refused it)
@@ -465,7 +474,7 @@ if (process.platform === 'win32') {
   usage(['--since', p.since, '--branch', 'main', '--project-dir', p.dir], '--prefix missing');
   usage(['--since', p.since, '--branch', 'main', '--prefix'], '--prefix without a value');
   usage(['--since', p.since, '--branch', 'main', '--prefix', '.', '--prefix', '.', '--project-dir', p.dir], '--prefix twice');
-  for (const bad of ['', '/', 'a/', '/a', 'a//b', '..', '../a', 'a/../b', './a', 'a/./b', 'a\\b', 'C:/a', 'a\nb', 'a\u0000b', 'a\u202eb', '-x', `--output=${path.join(TEST_HOME, 'canary')}`, 'a'.repeat(4097)]) {
+  for (const bad of ['', '/', 'a/', '/a', 'a//b', '..', '../a', 'a/../b', './a', 'a/./b', 'a\\b', 'C:/a', 'a\nb', 'a\u0000b', 'a\u202eb', "a'b", 'a"b', 'a`b', 'a$b', '$(x)', '-x', `--output=${path.join(TEST_HOME, 'canary')}`, 'a'.repeat(4097)]) {
     usage(['--since', p.since, '--branch', 'main', '--prefix', bad, '--project-dir', p.dir], `--prefix ${JSON.stringify(bad).slice(0, 30)}`);
   }
   check('canary never created', !fs.existsSync(path.join(TEST_HOME, 'canary')));

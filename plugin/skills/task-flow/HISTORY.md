@@ -997,8 +997,20 @@ three parts for one run: a planted bug per task (A), a detector for tests that s
   any spelling of the path (measured on Windows), as it did when the place was
   recorded, so the `cat-file` check's two refusals (a disk/git case split, a folder
   added after `<since>`) are gone with it. Asked once and copied, because a second
-  `--show-prefix` after an auditor moved `.git` would record the moved answer. **Not
-  closed, and a task of its own:** forged loose tree objects. git verifies the hash of
+  `--show-prefix` after an auditor moved `.git` would record the moved answer — once,
+  when the build starts, as its own `guard-check prefix <p>` line, so §1b's parallel
+  auditor, the first task's no-line recovery and every later line have a record from
+  before any auditor ran. A second review of the anchor found the work-tree check's own
+  compare was folded with `toLowerCase`, which makes KELVIN SIGN (U+212A) a `k` while
+  NTFS keeps the two names apart: a twin of the project folder holding a clean copy,
+  with `core.worktree` pointing at it, read `clean` (reproduced on Windows, no special
+  folder flags). `realpath.native` already gives each name as the disk has it, so both
+  compares are now exact, and a case-only rename between the record and the check fails
+  closed. The place goes into §4a's command in single quotes, and a quote, backtick or
+  `$` in it is usage: a folder with a space would have split the argument, and the
+  orchestrator's shell would have expanded `$(…)`. The log-rewrite limit of task #14
+  now reaches further: the place is copied for the whole run, so one rewritten line
+  moves every later check. **Not closed, and a task of its own:** forged loose tree objects. git verifies the hash of
   commits and of `HEAD`'s root tree, not of the subtrees `status`, `diff` and `log`
   read, so rewriting a shared subtree object hides a staged planted file from the
   whole check and from every local diff (reproduced by the review).

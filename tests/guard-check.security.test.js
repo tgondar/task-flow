@@ -517,6 +517,7 @@ const MOVES = [
   ['into a project in a subfolder', 'moved-into', 'apps/web', 'apps/web', 'apps/web', '.', { 'README.md': '# root\n' }],
   ['down, to a folder named like a root folder', 'moved-down', 'packages/docs', 'packages/docs', 'packages', 'docs', { 'docs/readme.md': '# docs\n' }],
   ['up, from a project holding a folder of its own name', 'moved-own/MyApp', '.', '.', '..', 'MyApp', { 'MyApp/x.cs': 'class X {}\n' }],
+  ['up, from a project in a subfolder', 'moved-sub-up/R', 'apps/web', 'apps/web', '..', 'R/apps/web', { 'README.md': '# root\n' }],
 ];
 for (const [label, repo, projectRel, recorded, gitTo, moved, extra] of MOVES) {
   const r0 = repoWithProject(repo, projectRel, extra);
@@ -541,6 +542,22 @@ for (const [label, repo, projectRel, recorded, gitTo, moved, extra] of MOVES) {
   git(outer, 'commit', '-q', '-m', 'bait');
   const r = run(p);
   check('.git moved up plus a committed test file under the project -> not-a-repo', r.exit === 1 && r.text === 'guard-check: not-a-repo\n', JSON.stringify(r));
+}
+
+{ // a twin of the project folder spelled with KELVIN SIGN (U+212A): JavaScript's toLowerCase makes it
+  // `k`, NTFS keeps it a different name, so both folders sit side by side in a plain folder. A clean
+  // copy in the twin and core.worktree pointing there: a case-folding compare of the two real paths
+  // took the twin for the project (second security review of task #15, reproduced on Windows)
+  const r0 = repoWithProject('kelvin/kproj', '.');
+  const p = { dir: r0.dir, since: r0.since };
+  const twin = path.join(TEST_HOME, 'kelvin', 'Kproj');
+  for (const rel of git(r0.root, 'ls-files', '-z').split('\0').filter(Boolean)) {
+    write(twin, rel, cp.execFileSync('git', ['show', `HEAD:${rel}`], { cwd: r0.root, stdio: ['pipe', 'pipe', 'ignore'], env: gitEnv }));
+  }
+  plant(p);
+  git(r0.root, 'config', 'core.worktree', twin.split(path.sep).join('/'));
+  const r = run(p);
+  check('core.worktree at a KELVIN SIGN twin of the project folder -> not-a-repo, never clean', r.exit === 1 && r.text === 'guard-check: not-a-repo\n', JSON.stringify(r));
 }
 
 { // ...and a move with nothing planted is refused too: the check does not ask about the edit, it

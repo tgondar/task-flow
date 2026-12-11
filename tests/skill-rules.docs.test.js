@@ -451,7 +451,7 @@ check('section 4a: no guard-check line in the log means no hard check, the task 
 // by mistake before the range and reads `clean`. One fixed line, written only by the
 // orchestrator, and only the last of a task counts. Drop any of these and the two blur again.
 check('section 4a: the recorded HEAD is one fixed-shape line that only the orchestrator writes; the auditor\'s is HEAD after (task #14)',
-  s4a.includes('guard-check T<n>: since <sha> branch <name>') && /Only\s+you\s+write\s+that\s+line/.test(s4a)
+  s4a.includes('guard-check T<n>: since <sha> branch <name>') && /Only\s+you\s+write\s+those\s+lines/.test(s4a)
   && /the\s+auditor's\s+own\s+goes\s+in\s+as\s+`HEAD after`/.test(s4a));
 check('section 4a: the auditor\'s own HEAD is logged as HEAD after, never as a guard-check line (task #14)',
   /final\s+`git status`\s+and\s+the\s+`HEAD`\s+it\s+ended\s+at,\s+as\s+`HEAD after`\s+—\s+never\s+as\s+a\s+`guard-check`\s+line/.test(s4a));
@@ -482,10 +482,12 @@ check('section 4a: the guard-check line carries the project\'s place, prefix <p>
   s4a.includes('guard-check T<n>: since <sha> branch <name> prefix <p>'));
 check('section 4a: <p> is git\'s --show-prefix without its final slash, or . at the top (task #15)',
   /`git rev-parse --show-prefix`\s+prints\s+in\s+the\s+project\s+folder,\s+without\s+its\s+final\s+`\/`,\s+or\s+`\.`\s+when\s+it\s+prints\s+nothing/.test(s4a));
-check('section 4a: <p> is asked of git once, before any auditor, and copied after, never asked again (task #15)',
-  /Ask\s+git\s+for\s+it\s+once[^.]*before\s+any\s+auditor\s+has\s+run/.test(s4a) && /every\s+later\s+line\s+copies\s+it,\s+never\s+asked\s+again/.test(s4a));
-check('section 4a: the script gets --prefix <p> (task #15)',
-  /guard-check\.js" --since <sha> --branch <name> --prefix <p>/.test(s4a));
+check('section 4a: <p> is asked of git once when the build starts, recorded as guard-check prefix, and copied after (task #15 review)',
+  /Ask\s+git\s+for\s+it\s+once,\s+when\s+the\s+build\s+starts[^.]*before\s+any\s+auditor\s+has\s+run,\s+§1b's\s+in\s+parallel\s+included/.test(s4a)
+  && /`guard-check prefix <p>`;\s+every\s+`guard-check T<n>:`\s+line\s+copies\s+it\s+from\s+there,\s+never\s+asked\s+again/.test(s4a)
+  && /run\s+started\s+before\s+this\s+version\s+asks\s+git\s+once/.test(s4a));
+check('section 4a: the script gets --prefix \'<p>\', quoted (task #15 review)',
+  /guard-check\.js" --since <sha> --branch <name> --prefix '<p>'/.test(s4a) && /in\s+single\s+quotes\s+—\s+a\s+folder\s+name\s+may\s+hold\s+a\s+space/.test(s4a));
 check('section 4a: the exit-2 re-run uses the SHA and branch you passed, the log only after a compaction (task #14 review)',
   /exit\s+2[^]*?run\s+it\s+again\s+with\s+the\s+SHA,\s+the\s+branch\s+and\s+the\s+place\s+you\s+passed\s+—\s+after\s+a\s+compaction/.test(s4a));
 check('section 4a: recovery reverts with a new commit and never rewrites history',
@@ -513,7 +515,7 @@ check('security-auditor.md: the guard check is part of the job, put back by git,
   /guard\s+check/.test(auditorMd) && /SKILL\.md\s+§4a/.test(auditorMd) && /with\s+git/.test(auditorMd) && /rule\s+7/.test(auditorMd));
 check('security-auditor.md: never a commit outside the tests', /never\s+commit\s+a\s+file\s+outside\s+the\s+tests/i.test(auditorMd));
 check('security-auditor.md: its own HEAD is reported as HEAD after, and it never writes guard-check T anywhere (task #14)',
-  /`HEAD after`/.test(auditorMd) && /never\s+write\s+`guard-check T`\s+anywhere/i.test(auditorMd));
+  /`HEAD after`/.test(auditorMd) && /never\s+write\s+`guard-check T`\s+or\s+`guard-check prefix`\s+anywhere/i.test(auditorMd));
 check('section 1b: in the parallel case, N\'s guard-check line is written before the new auditor (task #14)',
   /write\s+N's\s+`guard-check T<n>:`\s+line\s+into\s+the\s+log/.test(s1b));
 const historyGuards = section(history, '##', 'Invariants and the planted bug: a green that proves something (2026-12-06)');

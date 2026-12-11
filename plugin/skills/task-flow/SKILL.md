@@ -1262,11 +1262,14 @@ guard-check T<n>: since <sha> branch <name> prefix <p>
 
 `<p>` is what `git rev-parse --show-prefix` prints in the project folder, without its
 final `/`, or `.` when it prints nothing (the project is the top of the work tree). Ask
-git for it once, for the run's first `guard-check` line, before any auditor has run;
-every later line copies it, never asked again — an auditor that moved the repository's
-`.git` would by then have changed git's answer, and the copy is what catches it.
+git for it once, when the build starts — before its first subagent, so before any
+auditor has run, §1b's in parallel included — and write it into the plan's `_log.md` as
+a line of its own, `guard-check prefix <p>`; every `guard-check T<n>:` line copies it
+from there, never asked again — an auditor that moved the repository's `.git` would by
+then have changed git's answer, and the copy is what catches it. A run started before
+this version asks git once, for its next `guard-check` line, and copies that.
 
-Only you write that line; the auditor's own goes in as `HEAD after`. The log holds a
+Only you write those lines; the auditor's own goes in as `HEAD after`. The log holds a
 `HEAD` of each, and the auditor's, taken as `--since`, puts a bug it committed by
 mistake before the range the script reads. A new `guard-check` line follows only a
 `clean` answer against the last one or your own reverts (below) — the task's first
@@ -1279,11 +1282,12 @@ you tick the task or move `buildCursor`**, and before you spawn anything else fo
 task:
 
 ```sh
-node "${CLAUDE_PLUGIN_ROOT}/scripts/guard-check.js" --since <sha> --branch <name> --prefix <p>
+node "${CLAUDE_PLUGIN_ROOT}/scripts/guard-check.js" --since <sha> --branch <name> --prefix '<p>'
 ```
 
 with the `HEAD` you recorded as `<sha>`, the run's branch (§6) as `<name>`, the
-short name you created it with, and the recorded place as `<p>` — from your own
+short name you created it with, and the recorded place as `<p>`, in single quotes —
+a folder name may hold a space — from your own
 context, as the SHA; never from `git branch --show-current`, a new `--show-prefix` or
 `state.json`, which the auditor can move or write. It writes nothing and first asks git
 whether the work tree is the project's own, with the project at `<p>` in it (else

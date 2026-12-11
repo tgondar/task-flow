@@ -81,9 +81,11 @@ const USAGE = 'usage: guard-check.js --since <sha> --branch <name> --prefix <pat
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const FLAGS = new Set(['--since', '--branch', '--prefix', '--project-dir']);
 /** One folder name of --prefix: not empty, not `.` or `..`, no separator, drive colon, control,
- *  format (bidi) or line-separator character. The value is only ever compared with git's answer,
- *  never passed to git or printed; the shape keeps a malformed one from being a quiet mismatch. */
-const PLACE_SEGMENT = /^(?!\.{1,2}$)[^/\\:\p{Cc}\p{Cf}\u2028\u2029]+$/u;
+ *  format (bidi) or line-separator character, and no quote, backtick or `$`: §4a puts the value in
+ *  single quotes on a command line the orchestrator's shell reads (as stop.js refuses those in the
+ *  paths it prints into commands). The value is only ever compared with git's answer, never passed
+ *  to git or printed; the shape keeps a malformed one from being a quiet mismatch. */
+const PLACE_SEGMENT = /^(?!\.{1,2}$)[^/\\:'"`$\p{Cc}\p{Cf}\u2028\u2029]+$/u;
 /** --prefix: `.` for the top of the work tree, else the folders from the top to the project,
  *  joined by `/`, as `git rev-parse --show-prefix` prints them without the final `/`. */
 const isPlace = (p) => typeof p === 'string' && p.length <= 4096 && !p.startsWith('-')
@@ -198,8 +200,11 @@ function ownWorkTree(projectDir, top) {
     if (path.dirname(found) === found) return false;
     found = path.dirname(found);
   }
-  const real = (p) => fold(fs.realpathSync.native(p));
-  return real(top) === real(found);
+  // Exact, never folded: realpath.native already gives each name as the disk has it. JavaScript's
+  // toLowerCase makes KELVIN SIGN (U+212A) a `k` while NTFS keeps it a different name, so a folded
+  // compare took a twin folder beside the project, holding a clean copy that core.worktree pointed
+  // at, for the project itself (second security review of task #15, reproduced on Windows).
+  return fs.realpathSync.native(top) === fs.realpathSync.native(found);
 }
 
 /** NUL-separated paths of `--name-only -z`, or null when a record is not one. */
@@ -254,9 +259,10 @@ function check(projectDir, since, branch, recordedPrefix) {
   // agree on the new folder - status compares the copy, the project's own files (the planted edit
   // among them) are untracked, and every other question reads clean (measured, all three). git's
   // answer changes with any such move. It is in the folder's case on disk, as the recorded one
-  // was (measured on Windows), and folded like every other path here. Only compared, never
+  // was (measured on Windows), so the compare is exact: a case-only rename in between fails
+  // closed, and no folding lets a look-alike name through (see ownWorkTree). Only compared, never
   // passed to git.
-  if (fold(prefix === '' ? '.' : prefix.slice(0, -1)) !== fold(recordedPrefix)) return ['not-a-repo'];
+  if ((prefix === '' ? '.' : prefix.slice(0, -1)) !== recordedPrefix) return ['not-a-repo'];
   const excused = excusedPrefixes(projectDir, prefix, [loaded.config.docsDir, loaded.config.stateDir]);
 
   const ref = `refs/heads/${branch}`;

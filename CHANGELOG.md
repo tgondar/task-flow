@@ -16,7 +16,14 @@ shows with the top entry to know whether your install is current.
   a clean copy of the tracked files out there: git compared the copy, the
   project's own files, the planted edit among them, were untracked, and the check
   read `clean`. The place is only compared, never passed to git; a missing or
-  malformed one is the usage text, exit 2.
+  malformed one is the usage text, exit 2, and so is one holding a quote, a
+  backtick or `$` (§4a passes it in single quotes). It is asked of git once, when
+  the build starts, and written into the plan's `_log.md` as
+  `guard-check prefix <p>`.
+- **The work-tree check compares real paths exactly.** It used to fold case with
+  `toLowerCase`, which turns KELVIN SIGN (U+212A) into `k` while NTFS keeps the
+  two names apart: a twin of the project folder with a clean copy, pointed at by
+  `core.worktree`, read `clean`. The place is compared exactly too.
 
 ## 2.5.2 — 2026-12-10
 
