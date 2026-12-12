@@ -607,6 +607,11 @@ check('section 4a: at the build\'s start, the fork SHA is recorded as `assertion
 check('section 8b: the assertion count gets the branch and the recorded base from your own context, never state.json or branches.from (task #17)',
   /your\s+own\s+context[^.]*never\s+`state\.json`'s\s+`branch`\s+or\s+the\s+configuration's\s+`branches\.from`/.test(s8b)
   && /`assertions base <sha>`\s+line/.test(s8b));
+check('section 4a: only the first `assertions base` line counts, and a run without one is not measured, never a base asked of git at the PR (task #17 review)',
+  /only\s+the\s+first\s+`assertions base`\s+line\s+counts/.test(s4a)
+  && /run\s+started\s+before\s+this\s+version\s+has\s+no\s+such\s+line[^.]*not\s+measured/.test(s4a));
+check('section 8b: wrong-branch and merged are named beside not-ancestor (task #17 review)',
+  /`metrics: not-ancestor assertions`/.test(s8b) && /`wrong-branch`/.test(s8b) && /`merged`/.test(s8b));
 check('section 8b: the assertion count is the code\'s, never an agent\'s', /counted\s+by\s+code,\s+never\s+by\s+an\s+agent/.test(s8b));
 check('section 8b: ## Found carries the three numbers as printed, or one line that it was not measured and why',
   /assertion\s+count[^]*three\s+numbers\s+as\s+printed[^]*`metrics: <code> assertions`[^]*not\s+measured\s+and\s+why/.test(s8bFound));

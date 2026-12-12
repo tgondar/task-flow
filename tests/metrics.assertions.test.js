@@ -389,7 +389,7 @@ const SCENARIO1 = {
   check('T8 scenario 1: the CLI prints one line with the three counts, exit 0', res.status === 0 && res.stdout === 'assertions: removed 2, added 5, files 1\n' && res.stderr === '', JSON.stringify([res.status, res.stdout, res.stderr]));
   check('T8 scenario 1: the project folder (.git included) is byte for byte the same afterwards', snapshot(dir) === before);
   const inp = inProcess(asArgs(dir), dir);
-  check('T8 scenario 1 in process: the same line on stdout, exit 0, three git calls (ancestor, then the two reads)', inp.code === 0 && inp.out === 'assertions: removed 2, added 5, files 1\n' && inp.err === '' && inp.git === 3, JSON.stringify(inp));
+  check('T8 scenario 1 in process: the same line on stdout, exit 0, six git calls (listing, lookup, ancestor, merges, the two reads)', inp.code === 0 && inp.out === 'assertions: removed 2, added 5, files 1\n' && inp.err === '' && inp.git === 6, JSON.stringify(inp));
   check('T8 the command writes nothing in process either', snapshot(dir) === before);
   const closed = closeRun({ projectDir: dir, slug: RUN, env: {} });
   const row = historyRow(dir);
@@ -420,16 +420,74 @@ const SCENARIO1 = {
   check('T17 no state.json read: without the run\'s folder, still removed 2', run().out === want, JSON.stringify(run()));
 }
 {
+  // replace refs (security review of task #17, reproduced): `git replace` of the weakened blob by the
+  // original, or of the branch's tip by a commit with the base's tree, read `removed 0` - and replace
+  // refs are not pushed, so the PR showed the weakening while ## Found said 0. runGit turns them off.
+  const g = (dir, ...a) => realExec('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...a], { cwd: dir, encoding: 'utf8' }).trim();
+  const want = 'assertions: removed 2, added 5, files 1\n';
+  const blobDir = makeProject(mkRepo('cmd-replace-blob', SCENARIO1));
+  g(blobDir, 'replace', g(blobDir, 'rev-parse', 'feat:tests/a.test.js'), g(blobDir, 'rev-parse', 'main:tests/a.test.js'));
+  const blob = inProcess(asArgs(blobDir), blobDir);
+  check('T17 a replace ref swapping the weakened blob for the original: still removed 2', blob.out === want, JSON.stringify(blob));
+  const commitDir = makeProject(mkRepo('cmd-replace-commit', SCENARIO1));
+  const fork = forkOf(commitDir);
+  const clean = g(commitDir, 'commit-tree', `${fork}^{tree}`, '-p', fork, '-m', 'clean');
+  g(commitDir, 'replace', g(commitDir, 'rev-parse', 'feat'), clean);
+  const commit = inProcess(asArgs(commitDir, 'feat', fork), commitDir);
+  check('T17 a replace ref swapping the branch tip for a commit with the base\'s tree: still removed 2', commit.out === want, JSON.stringify(commit));
+}
+{
+  // the branch must be listed exactly once, at the commit its name resolves to (task #13's rule in
+  // guard-check, here too): a branch the repository does not list, and a tag `refs/tags/refs/heads/feat`
+  // git's lookup would fall back to, are wrong-branch, never a number measured from somewhere else
+  const g = (dir, ...a) => realExec('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...a], { cwd: dir, encoding: 'utf8' }).trim();
+  const dir = makeProject(mkRepo('cmd-tag-fallback', SCENARIO1));
+  const fork = forkOf(dir);
+  const clean = g(dir, 'commit-tree', `${fork}^{tree}`, '-p', fork, '-m', 'clean');
+  g(dir, 'update-ref', 'refs/tags/refs/heads/feat', clean);
+  g(dir, 'update-ref', '-d', 'refs/heads/feat');
+  const neighbour = makeProject(mkRepo('cmd-neighbour', SCENARIO1));
+  g(neighbour, 'update-ref', 'refs/heads/old/refs/heads/feat', 'refs/heads/main');
+  const n = inProcess(asArgs(neighbour), neighbour);
+  check('T17 a branch whose full name ends in the run\'s (old/refs/heads/feat) is not the run\'s: still removed 2', n.out === 'assertions: removed 2, added 5, files 1\n', JSON.stringify(n));
+  const r = inProcess(asArgs(dir, 'feat', fork), dir);
+  check('T17 no branch, a tag refs/tags/refs/heads/feat at a clean commit -> wrong-branch', r.out === 'metrics: wrong-branch assertions\n', JSON.stringify(r));
+  if (process.platform === 'win32') {
+    // case-insensitive file system: the packed refs/heads/feat holds the weakening; a loose
+    // refs/heads/Feat at a clean commit is the file git opens when it looks feat up, while a push of
+    // `feat` sends the packed one. The two views disagree: wrong-branch, never the clean count.
+    const twin = makeProject(mkRepo('cmd-twin', SCENARIO1));
+    const tf = forkOf(twin);
+    const tclean = g(twin, 'commit-tree', `${tf}^{tree}`, '-p', tf, '-m', 'clean');
+    g(twin, 'pack-refs', '--all');
+    fs.writeFileSync(path.join(twin, '.git', 'refs', 'heads', 'Feat'), `${tclean}\n`);
+    const t = inProcess(asArgs(twin, 'feat', tf), twin);
+    check('T17 Windows: packed feat and a loose Feat at another commit -> wrong-branch', t.out === 'metrics: wrong-branch assertions\n', JSON.stringify(t));
+  }
+}
+{
+  // a merge in the range: lines the base added after the fork and the branch dropped while merging
+  // cancel out, and a file the base created after the fork is never counted - the number would be
+  // wrong either way, so it is a closed code (security review of task #17, reproduced)
+  const g = (dir, ...a) => realExec('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...a], { cwd: dir, encoding: 'utf8' }).trim();
+  const dir = makeProject(mkRepo('cmd-merged', { ...SCENARIO1, mainAfter: { 'tests/new.test.js': 'expect(1).toBe(1);\n' } }));
+  const fork = g(dir, 'merge-base', 'main', 'feat');
+  const merge = g(dir, 'commit-tree', 'feat^{tree}', '-p', 'feat', '-p', 'main', '-m', 'merge main');
+  g(dir, 'update-ref', 'refs/heads/feat', merge);
+  const r = inProcess(asArgs(dir, 'feat', fork), dir);
+  check('T17 a merge commit in <base>..<branch> -> `metrics: merged assertions`, exit 0', r.code === 0 && r.out === 'metrics: merged assertions\n', JSON.stringify(r));
+}
+{
   // a --base that is not an ancestor of the branch: another branch's commit, or one the repository
   // does not have - a closed code, never a number measured from somewhere else
   const dir = makeProject(mkRepo('cmd-not-ancestor', { ...SCENARIO1, mainAfter: { 'src/later.js': 'x\n' } }));
   const mainTip = realExec('git', ['rev-parse', 'refs/heads/main'], { cwd: dir, encoding: 'utf8' }).trim();
   const r = inProcess(asArgs(dir, 'feat', mainTip), dir);
-  check('T17 --base not an ancestor of the branch -> `metrics: not-ancestor assertions`, exit 0, one git call', r.code === 0 && r.out === 'metrics: not-ancestor assertions\n' && r.git === 1, JSON.stringify(r));
+  check('T17 --base not an ancestor of the branch -> `metrics: not-ancestor assertions`, exit 0, no read after the ancestor check', r.code === 0 && r.out === 'metrics: not-ancestor assertions\n' && r.git === 3, JSON.stringify(r));
   const missing = inProcess(asArgs(dir, 'feat', 'f'.repeat(40)), dir);
   check('T17 --base the repository does not have -> not-ancestor', missing.out === 'metrics: not-ancestor assertions\n', JSON.stringify(missing));
   const noBranch = inProcess(asArgs(dir, 'nope'), dir);
-  check('T17 --branch the repository does not have -> not-ancestor', noBranch.out === 'metrics: not-ancestor assertions\n', JSON.stringify(noBranch));
+  check('T17 --branch the repository does not list -> wrong-branch', noBranch.out === 'metrics: wrong-branch assertions\n', JSON.stringify(noBranch));
 }
 {
   // the close's own row still reads state.json and diffBase (information, never shown as the PR's number)

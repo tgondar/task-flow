@@ -837,6 +837,10 @@ function readCode(options) {
  *  `{ out: null, reason }` with a closed reason. The caller has already shape-checked every
  *  untrusted argument. No shell; config that could run a program (fsmonitor, an external
  *  diff, a pager) is off on the command line and every inherited GIT_* variable is dropped;
+ *  replace refs are off too (`--no-replace-objects`): a `git replace` of a weakened test's blob
+ *  by the original, or of a branch's tip by a commit with the base's tree, read `removed 0`
+ *  while the push - which never carries replace refs - shipped the weakening (task #17's
+ *  security review, reproduced);
  *  stdin and stderr are ignored (git's messages can quote paths); bounded by a timeout and
  *  maxBuffer. The error itself is never kept, only what kind it was. An empty or NUL dir is
  *  refused before git runs: an empty cwd would silently mean the current folder.
@@ -854,7 +858,7 @@ function runGit(projectDir, args, indexFile, timeoutMs) {
   try {
     const out = execFileSync(
       'git',
-      ['--no-pager', '-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'core.pager=cat', ...args],
+      ['--no-pager', '--no-replace-objects', '-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'core.pager=cat', ...args],
       {
         cwd: projectDir, shell: false, timeout, maxBuffer: CONSTANTS.GIT_MAX_BUFFER,
         stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, encoding: 'utf8',
@@ -3537,10 +3541,12 @@ Object.assign(module.exports, { backfillLoops });
 // Trust: TASK_FLOW_METRICS=off first, nothing read; the arguments all or nothing, the branch in
 // isSafeRef's shape and the base a full lower-case SHA, else the usage and exit 2 - so neither ever
 // reaches git out of shape; the configuration must load (only a task-flow project answers); then
-// `merge-base --is-ancestor <base> refs/heads/<branch>` (a base that is not the branch's ancestor,
-// or a branch or base the repository does not have, is `not-ancestor` - never a number measured
-// from somewhere else), then readAssertions with its own BUDGET_MS. It prints one of two fixed
-// lines: three integers, or a code of the closed set (bad-config, not-ancestor, timeout,
+// the tip as the branch's one listed entry, which its name must resolve to (else `wrong-branch`),
+// `merge-base --is-ancestor <base> <tip>` (a base that is not the tip's ancestor, or one the
+// repository does not have, is `not-ancestor`), no merge in `<base>..<tip>` (else `merged`) -
+// never a number measured from somewhere else - then readAssertions over `<base>...<tip>` with its
+// own BUDGET_MS; runGit keeps replace refs off. It prints one of two fixed lines: three integers,
+// or a code of the closed set (bad-config, wrong-branch, not-ancestor, merged, timeout,
 // too-large, no-git, git-failed, unreadable-output, internal) - never a path, a ref or a byte of
 // the diff (FR-019, INV-001). Exit 0 either way (FR-020: information, never a gate). It writes
 // nothing.
@@ -3556,10 +3562,30 @@ const ASSERTIONS_FLAGS = new Map([
 function assertionsOf(projectDir, branch, base) {
   try {
     if (!stateConfig(projectDir)) return { code: 'bad-config' };
+    const failed = (reason, code) => ({ code: reason === 'git-failed' ? code : reason === 'bad-input' ? 'internal' : reason });
+    // The tip, as guard-check.js finds it (task #13): the branch listed exactly once by its exact
+    // full name, at the commit its name resolves to. On a case-insensitive file system a loose
+    // `refs/heads/Feat` is the file git opens when it looks `feat` up, while a push of `feat`
+    // lists refs and sends the packed one; and with no branch at all, the lookup falls back to a
+    // tag `refs/tags/refs/heads/<name>`. Either way the two views disagree: wrong-branch.
     const head = `refs/heads/${branch}`;
-    const ancestor = runGit(projectDir, ['merge-base', '--is-ancestor', base, head]);
-    if (ancestor.reason) return { code: ancestor.reason === 'git-failed' ? 'not-ancestor' : ancestor.reason === 'bad-input' ? 'internal' : ancestor.reason };
-    const measured = readAssertions({ projectDir, branch: head, base });
+    const listed = runGit(projectDir, ['for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads/']);
+    if (listed.reason) return failed(listed.reason, 'git-failed');
+    // a ref name holds no space or newline (git refuses them), so "<sha> <name>" lines split cleanly
+    const tips = listed.out.split('\n').filter((line) => line.slice(line.indexOf(' ') + 1) === head);
+    const tip = tips.length === 1 ? tips[0].slice(0, tips[0].indexOf(' ')) : null;
+    if (!tip || !FULL_SHA.test(tip)) return { code: 'wrong-branch' };
+    const looked = runGit(projectDir, ['rev-parse', '--verify', '--quiet', `${head}^{commit}`]);
+    if (looked.reason || looked.out !== `${tip}\n`) return looked.reason && looked.reason !== 'git-failed' ? failed(looked.reason) : { code: 'wrong-branch' };
+    const ancestor = runGit(projectDir, ['merge-base', '--is-ancestor', base, tip]);
+    if (ancestor.reason) return failed(ancestor.reason, 'not-ancestor');
+    // A merge in the range makes the count wrong either way: lines the base added after the fork
+    // and the branch dropped while merging cancel out, a file the base created after the fork is
+    // never counted, and the base's own removals land on the branch (reproduced). A closed code.
+    const merges = runGit(projectDir, ['rev-list', '--merges', '--count', `${base}..${tip}`]);
+    if (merges.reason) return failed(merges.reason, 'git-failed');
+    if (merges.out !== '0\n') return { code: merges.out !== null && /^[1-9][0-9]*\n$/.test(merges.out) ? 'merged' : 'git-failed' };
+    const measured = readAssertions({ projectDir, branch: tip, base });
     return measured.assertions ? { counts: measured.assertions } : { code: measured.reason };
   } catch {
     return { code: 'internal' };

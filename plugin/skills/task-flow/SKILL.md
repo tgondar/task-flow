@@ -1267,18 +1267,21 @@ auditor has run, §1b's in parallel included — and write it into the plan's `_
 a line of its own, `guard-check prefix <p>`; every `guard-check T<n>:` line copies it
 from there, never asked again — an auditor that moved the repository's `.git` would by
 then have changed git's answer, and the copy is what catches it. A run started before
-this version asks git once, for its next `guard-check` line, and copies that. At the
-same moment, before any build subagent, write `assertions base <sha>` on a line of its
-own: the commit the run's branch came from, the full SHA `git merge-base <base> HEAD`
-prints, `<base>` the configuration's `branches.from`, else `refs/remotes/origin/HEAD`.
-The assertion count of §8b measures from it; a SHA does not move, where a ref name an
-agent can point elsewhere does. A run started before this version asks git for it once,
-right before that count. A `<p>`
+this version asks git once, for its next `guard-check` line, and copies that. A `<p>`
 holding a quote (`'` or `"`), a backtick, a `$`, a `\` or a control character never
 goes into a command: folder names are the repository's, and the script's own refusal
 comes only after your shell has read the line. Write no `guard-check prefix` line; the
 hard check cannot run, so no task is ticked — red tests (§7 item 1), with the reason
 under `## Found`.
+
+At the same moment, before any build subagent, write `assertions base <sha>` on a line
+of its own: the commit the run's branch came from, the full SHA
+`git merge-base <base> HEAD` prints, `<base>` the configuration's `branches.from`, else
+`refs/remotes/origin/HEAD`. The assertion count of §8b measures from it; a SHA does not
+move, where a ref name an agent can point elsewhere does. Write it once: only the first
+`assertions base` line counts. A run started before this version has no such line, and
+its assertion count is not measured — say so under `## Found`; a base asked of git when
+the PR opens would come from refs every agent of the run could have moved.
 
 Only you write those lines; the auditor's own goes in as `HEAD after`. The log holds a
 `HEAD` of each, and the auditor's, taken as `--since`, puts a bug it committed by
@@ -1960,8 +1963,10 @@ Closing the run, after the review's Critical and Required findings are fixed:
    `<base>...refs/heads/<branch>`), with the run's branch and the SHA of the
    `assertions base <sha>` line (§4a) — from your own context, as for the guard check;
    never `state.json`'s `branch` or the configuration's `branches.from`, which agents
-   can write, and a base that is not the branch's ancestor is
-   `metrics: not-ancestor assertions`: it writes nothing and prints
+   can write. A base that is not the branch's ancestor is
+   `metrics: not-ancestor assertions`, a branch git does not list exactly once at the
+   commit its name resolves to is `wrong-branch`, and a merge between the base and the
+   branch's tip is `merged` — the number would be wrong either way: it writes nothing and prints
    `assertions: removed <n>, added <n>, files <n>` — the assertion lines the branch
    took out of, and put into, test files that already existed on its base, counted
    by code, never by an agent — or one `metrics: <code> assertions` line when it

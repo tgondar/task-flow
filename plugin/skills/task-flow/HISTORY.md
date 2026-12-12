@@ -1192,6 +1192,18 @@ PR carries the numbers under `## Found`, and the close records them in the row.
   been a name an agent can move. The close's row on the run's page still measures
   from `state.json` and `diffBase`: information, not the PR's number. After a
   compaction the SHA comes from the log, with the same limit as task #14's lines.
+  Its security review reproduced four more ways to `removed 0` with the right SHA
+  and branch, all fixed in the same change: `git replace` of the weakened blob, or of
+  the tip by a commit with the base's tree (replace refs are never pushed, so the PR
+  showed the weakening while `## Found` said 0) — `runGit` now passes
+  `--no-replace-objects` for every reader; a packed `feat/run` beside a loose
+  `Feat/run` on a case-insensitive file system, and a tag `refs/tags/refs/heads/<name>`
+  that git's lookup falls back to when the branch is gone — the tip is now the
+  branch's one listed entry, which its name must resolve to (`wrong-branch`), task
+  #13's rule; and a merge of the base into the branch, where lines the base added
+  and the branch dropped cancel out and a file the base created is never counted —
+  `merged`. A run from before 2.5.5 is not measured rather than measured from a base
+  asked of git when the PR opens, and only the first `assertions base` line counts.
 - **Measured before it was trusted (SC-004, plan T7).** The reader ran over the 24
   merged PRs the spec had measured (12 of task-flow, 12 of the FleetManager without
   dependabot): all 24 gave numbers, in 26 to 93 ms each. Their 24 removed lines,

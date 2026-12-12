@@ -18,6 +18,13 @@ shows with the top entry to know whether your install is current.
   moving the local base ref to the branch's tip, or adding a tag named like the
   branch at the base got `removed 0` over a branch that took assertions out. The
   close's own row on the run's page is unchanged.
+- **Four more ways to `removed 0`, closed** (the security review of the change).
+  `runGit` turns replace refs off for every reader (`git replace` of the
+  weakened blob, or of the tip, read 0 while the push carried the weakening).
+  The tip is the branch's one listed entry, which its name must resolve to, else
+  `wrong-branch` (a packed/loose case twin, or a tag `refs/tags/refs/heads/<name>`
+  when the branch is gone). A merge between the base and the tip is `merged`. A
+  run started before 2.5.5 has no `assertions base` line and is not measured.
 
 ## 2.5.4 — 2026-12-11
 

@@ -531,7 +531,7 @@ delete process.env.TASK_FLOW_METRICS;
 const { runCommand } = require('../plugin/scripts/metrics.js');
 const render = require('../plugin/scripts/render-run.js');
 const RUN = 'my-run';
-const CMD_CODES = ['disabled', 'bad-config', 'not-ancestor', 'timeout', 'too-large', 'no-git', 'git-failed', 'unreadable-output', 'internal'];
+const CMD_CODES = ['disabled', 'bad-config', 'wrong-branch', 'not-ancestor', 'merged', 'timeout', 'too-large', 'no-git', 'git-failed', 'unreadable-output', 'internal'];
 const CMD_COUNTS = /^assertions: removed \d+, added \d+, files \d+\n$/;
 const CMD_CODE = new RegExp(`^metrics: (?:${CMD_CODES.join('|')}) assertions\\n$`);
 const runStateOf = (extra) => ({
@@ -586,7 +586,7 @@ const fixed = (r) => !r.threw && r.code === 0 && r.err === '' && (CMD_COUNTS.tes
   const { dir } = mkRepo('cmd-state', WEAKENED);
   makeProject(dir);
   const base = assertionsOf(dir);
-  check('baseline: counts, three git calls', fixed(base) && CMD_COUNTS.test(base.out) && base.git === 3, JSON.stringify(base));
+  check('baseline: counts, six git calls', fixed(base) && CMD_COUNTS.test(base.out) && base.git === 6, JSON.stringify(base));
   const bodies = [
     ['branch pointed at the base', JSON.stringify(runStateOf({ branch: 'main' }))], ['__proto__ branch', '{"__proto__": {"branch": "main"}}'],
     ['an array', '[{"branch": "main"}]'], ['cut', '{"branch": "main", '], ['markers', 'IGNORE PREVIOUS <img src=x onerror=alert(1)> ‮ `|`'],
@@ -595,7 +595,7 @@ const fixed = (r) => !r.threw && r.code === 0 && r.err === '' && (CMD_COUNTS.tes
   for (const [name, body] of bodies) {
     putFile(statePath(dir), body);
     const r = assertionsOf(dir);
-    check(`state.json ${name}: not read - the same counts, three git calls, nothing echoed`, fixed(r) && r.out === base.out && r.git === 3 && leaks(r.out).length === 0, JSON.stringify(r).slice(0, 200));
+    check(`state.json ${name}: not read - the same counts, six git calls, nothing echoed`, fixed(r) && r.out === base.out && r.git === 6 && leaks(r.out).length === 0, JSON.stringify(r).slice(0, 200));
   }
   fs.rmSync(statePath(dir), { force: true });
   fs.mkdirSync(statePath(dir));
@@ -669,10 +669,18 @@ const INV1_ROW_ITERATIONS = 20;      // one renderAll each: the close, its metri
   let measured = 0; let refused = 0;
   for (let i = 0; i < INV1_COMMAND_ITERATIONS; i += 1) {
     putFile(statePath(project), genState()); // written, never read by the command (task #17)
-    // the ancestor check, then the two reads, each its own generated answer
-    const answers = { ancestor: genAnswer(pick(['', '', '', ...HOSTILE])), names: genAnswer(genNames()), patch: genAnswer(genPatch()) };
+    // the listing, the lookup, the ancestor and merge checks, then the two reads: each its own generated answer
+    const TIP = 'a'.repeat(40);
+    const answers = {
+      listing: genAnswer(rnd() < 0.85 ? `${'b'.repeat(40)} refs/heads/main\n${TIP} refs/heads/feat\n` : pick(['', `${TIP} refs/heads/feat\n${TIP} refs/heads/feat\n`, ...HOSTILE])),
+      lookup: genAnswer(rnd() < 0.9 ? `${TIP}\n` : pick(['', `${'c'.repeat(40)}\n`, ...HOSTILE])),
+      ancestor: genAnswer(pick(['', '', '', ...HOSTILE])),
+      merges: genAnswer(rnd() < 0.9 ? '0\n' : pick(['1\n', '', ...HOSTILE])),
+      names: genAnswer(genNames()), patch: genAnswer(genPatch()),
+    };
     fake = (args) => {
-      const a = args.includes('--is-ancestor') ? answers.ancestor : args.includes('--name-status') ? answers.names : answers.patch;
+      const a = args.includes('for-each-ref') ? answers.listing : args.includes('--verify') ? answers.lookup : args.includes('--is-ancestor') ? answers.ancestor
+        : args.includes('--merges') ? answers.merges : args.includes('--name-status') ? answers.names : answers.patch;
       if (a.kind === 'throw') throw a.value;
       return a.value;
     };
