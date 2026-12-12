@@ -840,7 +840,11 @@ function readCode(options) {
  *  replace refs are off too (`--no-replace-objects`): a `git replace` of a weakened test's blob
  *  by the original, or of a branch's tip by a commit with the base's tree, read `removed 0`
  *  while the push - which never carries replace refs - shipped the weakening (task #17's
- *  security review, reproduced);
+ *  security review, reproduced); and so are the two other places history can be rewritten
+ *  outside the objects: GIT_GRAFT_FILE is the null device (git reads .git/info/grafts even
+ *  with replace refs off, and a graft dropping a merge's second parent hid it from
+ *  `rev-list --merges`, reproduced) and the commit-graph is not read (it caches parents and
+ *  trees, and nothing checks it against the objects on load);
  *  stdin and stderr are ignored (git's messages can quote paths); bounded by a timeout and
  *  maxBuffer. The error itself is never kept, only what kind it was. An empty or NUL dir is
  *  refused before git runs: an empty cwd would silently mean the current folder.
@@ -858,12 +862,12 @@ function runGit(projectDir, args, indexFile, timeoutMs) {
   try {
     const out = execFileSync(
       'git',
-      ['--no-pager', '--no-replace-objects', '-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'core.pager=cat', ...args],
+      ['--no-pager', '--no-replace-objects', '-c', 'core.commitGraph=false', '-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'core.pager=cat', ...args],
       {
         cwd: projectDir, shell: false, timeout, maxBuffer: CONSTANTS.GIT_MAX_BUFFER,
         stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, encoding: 'utf8',
         env: { ...cleanEnv(), ...(typeof indexFile === 'string' ? { GIT_INDEX_FILE: indexFile } : {}),
-          GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_EXTERNAL_DIFF: '', GIT_PAGER: 'cat' },
+          GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_EXTERNAL_DIFF: '', GIT_PAGER: 'cat', GIT_GRAFT_FILE: os.devNull },
       },
     );
     return { out, reason: null };

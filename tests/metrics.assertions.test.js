@@ -476,6 +476,12 @@ const SCENARIO1 = {
   g(dir, 'update-ref', 'refs/heads/feat', merge);
   const r = inProcess(asArgs(dir, 'feat', fork), dir);
   check('T17 a merge commit in <base>..<branch> -> `metrics: merged assertions`, exit 0', r.code === 0 && r.out === 'metrics: merged assertions\n', JSON.stringify(r));
+  // a graft dropping the merge's second parent hid it from `rev-list --merges` (git reads
+  // .git/info/grafts even with replace refs off; automated review, reproduced): runGit points
+  // GIT_GRAFT_FILE at the null device
+  fs.writeFileSync(path.join(dir, '.git', 'info', 'grafts'), `${merge} ${g(dir, 'rev-parse', `${merge}^1`)}\n`);
+  const grafted = inProcess(asArgs(dir, 'feat', fork), dir);
+  check('T17 a graft that hides the merge\'s second parent: still `merged`', grafted.out === 'metrics: merged assertions\n', JSON.stringify(grafted));
 }
 {
   // a --base that is not an ancestor of the branch: another branch's commit, or one the repository

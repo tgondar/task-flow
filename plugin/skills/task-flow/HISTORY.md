@@ -1202,7 +1202,10 @@ PR carries the numbers under `## Found`, and the close records them in the row.
   branch's one listed entry, which its name must resolve to (`wrong-branch`), task
   #13's rule; and a merge of the base into the branch, where lines the base added
   and the branch dropped cancel out and a file the base created is never counted —
-  `merged`. A run from before 2.5.5 is not measured rather than measured from a base
+  `merged` (an automated review of that commit then showed a `.git/info/grafts` line
+  dropping the merge's second parent hid it - git reads grafts even with replace refs
+  off - so `runGit` also points `GIT_GRAFT_FILE` at the null device and turns the
+  commit-graph off). A run from before 2.5.5 is not measured rather than measured from a base
   asked of git when the PR opens, and only the first `assertions base` line counts.
 - **Measured before it was trusted (SC-004, plan T7).** The reader ran over the 24
   merged PRs the spec had measured (12 of task-flow, 12 of the FleetManager without

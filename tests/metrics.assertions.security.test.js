@@ -192,6 +192,7 @@ const ownExpected = counts(1, 2, 1);
     check(`call ${i + 1}: stdin and stderr ignored`, Array.isArray(opts.stdio) && opts.stdio[0] === 'ignore' && opts.stdio[2] === 'ignore');
     check(`call ${i + 1}: bounded: integer timeout <= GIT_TIMEOUT_MS, maxBuffer = GIT_MAX_BUFFER`, Number.isInteger(opts.timeout) && opts.timeout > 0 && opts.timeout <= CONSTANTS.GIT_TIMEOUT_MS && opts.maxBuffer === CONSTANTS.GIT_MAX_BUFFER);
     check(`call ${i + 1}: programs off on the command line (no pager, ext diff, textconv)`, args.includes('--no-pager') && args.includes('diff.external=') && args.includes('core.fsmonitor=false') && args.includes('--no-ext-diff') && args.includes('--no-textconv'));
+    check(`call ${i + 1}: replace refs and the commit-graph off (git's answer about history comes from the objects)`, args.includes('--no-replace-objects') && args.includes('core.commitGraph=false'));
     check(`call ${i + 1}: the revision is one element, then --`, args[args.indexOf('--') - 1] === 'main...feat');
     check(`call ${i + 1}: no inherited GIT_* reaches git (GIT_INDEX_FILE, GIT_DIR, GIT_CONFIG_PARAMETERS)`, !('GIT_INDEX_FILE' in opts.env) && !('GIT_DIR' in opts.env) && !('GIT_CONFIG_PARAMETERS' in opts.env));
     check(`call ${i + 1}: external diff and pager neutralised, no system config, no prompt`, opts.env.GIT_EXTERNAL_DIFF === '' && opts.env.GIT_PAGER === 'cat' && opts.env.GIT_CONFIG_NOSYSTEM === '1' && opts.env.GIT_TERMINAL_PROMPT === '0');

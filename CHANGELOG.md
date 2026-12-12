@@ -20,7 +20,9 @@ shows with the top entry to know whether your install is current.
   close's own row on the run's page is unchanged.
 - **Four more ways to `removed 0`, closed** (the security review of the change).
   `runGit` turns replace refs off for every reader (`git replace` of the
-  weakened blob, or of the tip, read 0 while the push carried the weakening).
+  weakened blob, or of the tip, read 0 while the push carried the weakening), and
+  grafts and the commit-graph too (a graft dropping a merge's second parent hid
+  it from the `merged` check).
   The tip is the branch's one listed entry, which its name must resolve to, else
   `wrong-branch` (a packed/loose case twin, or a tag `refs/tags/refs/heads/<name>`
   when the branch is gone). A merge between the base and the tip is `merged`. A
