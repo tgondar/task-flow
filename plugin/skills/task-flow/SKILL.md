@@ -705,6 +705,21 @@ Then set **`status: "running"`** and start. That field is what the Stop hook rea
 resume, **take in the viewer's answers first** (§3, *Answers from the viewer*): the
 user may have answered while no session was open.
 
+**On a new run, fix where it starts from before its first subagent.** Resolve the
+configuration's `branches.from` by its full ref name — the first of
+`refs/heads/<from>` and `refs/remotes/<from>` that names a commit
+(`git rev-parse --verify --quiet <full name>^{commit}`), else
+`refs/remotes/origin/HEAD` — never by the bare name, which git looks up through tags
+first. Create the run's branch from that SHA (§6), and write `assertions base <sha>`
+on a line of its own into the run's first `_log.md` (the spec's; make it if it is not
+there yet). §8b's assertion count measures from it. No subagent has run yet, so none
+could have moved a ref, made a tag or edited `branches.from` first; and the branch,
+made from that SHA, forks there by construction. Write it once: only the first
+`assertions base` line counts. With no base at all, write none: the count is then not
+measured. A run started before this version has no such line either — its count is
+not measured, and `## Found` says so; a base asked of git when the PR opens would come
+from refs every agent of the run could have moved.
+
 Then, before the first phase — on a new run and on a resume alike — **read the
 project's standing answers** with the one reader:
 
@@ -1664,8 +1679,8 @@ depend on it: `background_tasks` comes from Claude Code, not from the measuremen
   like a minor or major, that is a blocker (§7 item 2). Calendar versioning stays
   outside the policy: a calendar project keeps `defaultBump: "calendar"`, and
   `config.js check` refuses a `bumpPolicy` next to it.
-- **Branch** from `branches.from` with the `branches.prefix` before the first
-  commit. **Never merge** into anything in `branches.neverMerge` — that is the
+- **Branch** at the run's start (§2), from the SHA `branches.from` names then, with
+  the `branches.prefix` — before any subagent, so the fork is that SHA. **Never merge** into anything in `branches.neverMerge` — that is the
   user's.
 - **Database migrations are immutable**: never delete or rewrite an existing one.
 - **Positive and negative, on everything.** Every changed behaviour ships at
@@ -1863,13 +1878,13 @@ confident wrong page rather than an error.
   The assertion count is not one of these facts: the code measures it (§8b), and
   a `health.assertions` is ignored.
 - **`branch`** — the run's branch (§6), written with the other fields of a phase
-  boundary once the branch exists (§8b). The measurement needs it: the close's
-  `code` block and the assertion count (`metrics.js assertions`, §8b) both read
-  `<base>...<branch>` from git, the base being `branches.from` when the
-  configuration has it, else the clone's local `origin/HEAD`
-  (`refs/remotes/origin/HEAD`, read without the network). Without a `branch`, both
-  are `null` and the command prints `metrics: no-branch assertions`.
-  The field is untrusted (a cloned repository writes its own `state.json`): a value
+  boundary once the branch exists (§8b). The close's measurement needs it: its
+  `code` and `assertions` blocks read `<base>...<branch>` from git, the base being
+  `branches.from` when the configuration has it, else the clone's local
+  `origin/HEAD` (`refs/remotes/origin/HEAD`, read without the network). Without a
+  `branch`, both are `null`. Those blocks are information on the run's page; the
+  PR's assertion count (`metrics.js assertions`, §8b) never reads this field, since
+  agents can write it. The field is untrusted (a cloned repository writes its own `state.json`): a value
   outside a plain ref's shape is `bad-ref`, refused before git runs, and nothing
   of it is ever printed.
 - **`paperclipIssueId`** — the paperclip issue a paperclip run was handed to, written
@@ -1949,9 +1964,15 @@ Closing the run, after the review's Critical and Required findings are fixed:
    before: it writes nothing and prints the block for `## Changed` — tokens and
    duration per phase, the orchestrator's own tokens, the total and the review
    rounds, never money. Its assertion count comes from
-   `node "${CLAUDE_PLUGIN_ROOT}/scripts/metrics.js" assertions --slug <run>`, run
+   `node "${CLAUDE_PLUGIN_ROOT}/scripts/metrics.js" assertions --branch <name> --base <sha>`, run
    right before too, after the branch's last commit (it reads committed work only,
-   `<base>...<branch>`, §8): it writes nothing and prints
+   `<base>...refs/heads/<branch>`), with the run's branch and the SHA of the
+   `assertions base <sha>` line (§2) — from your own context, as for the guard check;
+   never `state.json`'s `branch` or the configuration's `branches.from`, which agents
+   can write. A base that is not the branch's ancestor is
+   `metrics: not-ancestor assertions`, a branch git does not list exactly once at the
+   commit its name resolves to is `wrong-branch`, and a merge between the base and the
+   branch's tip is `merged` — the number would be wrong either way: it writes nothing and prints
    `assertions: removed <n>, added <n>, files <n>` — the assertion lines the branch
    took out of, and put into, test files that already existed on its base, counted
    by code, never by an agent — or one `metrics: <code> assertions` line when it

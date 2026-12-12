@@ -5,6 +5,30 @@ Every change to `plugin/` raises the `version` in
 (`scripts/check-version.js` checks both in CI). Compare the version `/plugin`
 shows with the top entry to know whether your install is current.
 
+## 2.5.5 — 2026-12-12
+
+- **The PR's assertion count takes its range from the orchestrator** (§2, §6,
+  §8b, task #17). `metrics.js assertions --branch <name> --base <sha>` replaces
+  `--slug <run>`. At a new run's start, before any subagent, the orchestrator
+  resolves `branches.from` by its full ref name, creates the run's branch from that
+  SHA and writes it as `assertions base <sha>` into the run's first `_log.md`; it
+  passes that SHA and the run's branch from its own context. The command
+  reads the branch as `refs/heads/<name>`, needs the base to be its ancestor (else
+  `metrics: not-ancestor assertions`), and no longer reads `state.json` or
+  `branches.from`. Before, an agent writing `"branch": "main"` into `state.json`,
+  moving the local base ref to the branch's tip, or adding a tag named like the
+  branch at the base got `removed 0` over a branch that took assertions out. The
+  close's own row on the run's page is unchanged.
+- **Four more ways to `removed 0`, closed** (the security review of the change).
+  `runGit` turns replace refs off for every reader (`git replace` of the
+  weakened blob, or of the tip, read 0 while the push carried the weakening), and
+  grafts and the commit-graph too (a graft dropping a merge's second parent hid
+  it from the `merged` check).
+  The tip is the branch's one listed entry, which its name must resolve to, else
+  `wrong-branch` (a packed/loose case twin, or a tag `refs/tags/refs/heads/<name>`
+  when the branch is gone). A merge between the base and the tip is `merged`. A
+  run started before 2.5.5 has no `assertions base` line and is not measured.
+
 ## 2.5.4 — 2026-12-11
 
 - **`isTestPath`: a folder ending in `Tests` counts only with a dot before its

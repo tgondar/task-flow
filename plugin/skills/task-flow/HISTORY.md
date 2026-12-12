@@ -1177,6 +1177,39 @@ PR carries the numbers under `## Found`, and the close records them in the row.
 - **Committed work only.** It reads `<base>...<branch>`, so §8b runs it after the
   branch's last commit; run earlier, whatever was still uncommitted would be left
   out.
+- **The range is the orchestrator's (task #17, 2.5.5).** The harden pass left open
+  that the command took the branch from `state.json` and the base from the
+  configuration's `branches.from`, both written by agents. Measured before the fix,
+  on a branch that took two assertions out: `"branch": "main"` in `state.json`, the
+  local `main` moved to the branch's tip, and — a way the harden had not named — a
+  tag `feat` at the base (git looks up `refs/tags/` before `refs/heads/`) each gave
+  `removed 0`. Telmo chose a SHA over a name, and — after the review below showed a
+  spec or plan subagent could move `main` or tag it before a build-start record — to
+  take it at the run's start: before any subagent, the orchestrator resolves
+  `branches.from` by its full ref name (`refs/heads/<from>`, `refs/remotes/<from>`,
+  never the bare name git looks up through tags first), creates the run's branch
+  from that SHA, so it forks there by construction, writes `assertions base <sha>`,
+  and runs `assertions --branch <name> --base <sha>` from its own context; the command reads the branch as `refs/heads/<name>`, needs the base
+  to be its ancestor (`not-ancestor` otherwise), and no longer opens `state.json`.
+  Passing only `--branch` was the cheaper option, but the base would still have
+  been a name an agent can move. The close's row on the run's page still measures
+  from `state.json` and `diffBase`: information, not the PR's number. After a
+  compaction the SHA comes from the log, with the same limit as task #14's lines.
+  Its security review reproduced four more ways to `removed 0` with the right SHA
+  and branch, all fixed in the same change: `git replace` of the weakened blob, or of
+  the tip by a commit with the base's tree (replace refs are never pushed, so the PR
+  showed the weakening while `## Found` said 0) — `runGit` now passes
+  `--no-replace-objects` for every reader; a packed `feat/run` beside a loose
+  `Feat/run` on a case-insensitive file system, and a tag `refs/tags/refs/heads/<name>`
+  that git's lookup falls back to when the branch is gone — the tip is now the
+  branch's one listed entry, which its name must resolve to (`wrong-branch`), task
+  #13's rule; and a merge of the base into the branch, where lines the base added
+  and the branch dropped cancel out and a file the base created is never counted —
+  `merged` (an automated review of that commit then showed a `.git/info/grafts` line
+  dropping the merge's second parent hid it - git reads grafts even with replace refs
+  off - so `runGit` also points `GIT_GRAFT_FILE` at the null device and turns the
+  commit-graph off). A run from before 2.5.5 is not measured rather than measured from a base
+  asked of git when the PR opens, and only the first `assertions base` line counts.
 - **Measured before it was trusted (SC-004, plan T7).** The reader ran over the 24
   merged PRs the spec had measured (12 of task-flow, 12 of the FleetManager without
   dependabot): all 24 gave numbers, in 26 to 93 ms each. Their 24 removed lines,
