@@ -1033,6 +1033,27 @@ three parts for one run: a planted bug per task (A), a detector for tests that s
   modes, with no further git command and no draft PR, Telmo's choice too: the draft PR's
   commit and push would run what was left, and turning `core.hooksPath` off for them would
   not stop a planted filter driver, alias or include. It is auto's third stop (§0b).
+  The change's security review reproduced more ways past it, all closed in the same
+  version: the fingerprint came after the configuration and work-tree checks, so a planted
+  hook beside a broken configuration, 257 hooks, a 1 MiB include or a `core.worktree`
+  answered `bad-config`/`too-large`/`not-a-repo` — which §4a meets with more git; an
+  `fsmonitor` command hidden that way ran on the next `git status` — so the fingerprint is
+  now the first question and not being able to take it is `hooks-changed`; hook managers
+  run untracked files (husky's `.husky/_/pre-commit` runs `.husky/pre-commit`), so every
+  untracked, not-ignored file but the run's own is in it now, Telmo's choice over
+  counting them as dirty (which would undo FR-009) — the auditor's test runs must leave
+  nothing untracked the `.gitignore` does not ignore; the system file and `GIT_CONFIG_*`,
+  which runGit turns off for itself but the user's git reads, are read as normal git
+  reads them (runGit's `realConfig`); a `chmod +x` wakes a hook without a byte changing,
+  so mode bits count; and replace refs, grafts and the global attributes file are in.
+  **Limits named, not closed:** files git ignores or keeps outside the repository and its
+  configuration that a hook manager still reads (`~/.config/husky/init.sh`, an ignored
+  `lefthook-local.yml`); programs outside git (a `~/bin/git` or `~/bin/node` that lands on
+  `PATH`, a background process that plants after the check); a false stop when the
+  machine's shared global configuration changes on its own (`git maintenance register`,
+  `gui.recentrepo`, a hook manager rewriting dated hooks on `npm install`) — the stop
+  names no part, since one hash cannot. The 64 MiB cap on the index copy is no longer
+  reachable by its test: an index git cannot read stops the fingerprint first.
 - **The run's branch, `--branch` (task #13, 2.5.1).** The same harden pass left one
   Low open: an auditor that commits the planted bug on the run's branch and then moves
   `HEAD` to a fresh branch at `<sha>` (`checkout -b`), or detaches it, gets `clean` —

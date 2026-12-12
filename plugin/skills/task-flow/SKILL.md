@@ -1279,10 +1279,19 @@ guard-check T<n>: since <sha> branch <name> prefix <p> hooks <hex>
 
 `<hex>` is what `guard-check.js --fingerprint` prints right before you spawn the auditor
 the line is for — a fresh one for every line (`node "${CLAUDE_PLUGIN_ROOT}/scripts/guard-check.js" --fingerprint`
-prints `guard-check: hooks <hex>`): a hash of git's effective configuration, the
-`info/attributes` file and the hooks folder git would use. A hook or a configuration
-entry the auditor leaves behind runs on the next git command — a `pre-commit` hook can
-write the guard out again into the next build's commit — and the check compares it.
+prints `guard-check: hooks <hex>`): a hash of git's configuration as your own git reads
+it, the attributes, grafts and replace refs git honours, the hooks folder git would use,
+and every untracked, not-ignored file of the work tree but the run's own (below the
+`stateDir`, and the run's pages and logs below the `docsDir`). A hook, a configuration
+entry or an untracked file a hook manager runs, left by the auditor, runs on the next git
+command — a `pre-commit` hook can write the guard out again into the next build's
+commit — and the check compares it first. So the auditor's test runs must leave nothing
+untracked that the project's `.gitignore` does not ignore: a coverage folder or a test
+report that is neither tracked nor ignored changes the fingerprint and stops the run.
+If `--fingerprint` itself answers a code instead (`not-a-repo`, `too-large` — a hook or an
+untracked file past 1 MiB, more than 2000 untracked files —, `timeout`, `git-failed`,
+`internal`), no guard check can run: spawn no auditor for it, and the task is not
+ticked — red tests (§7 item 1), with the code under `## Found`.
 
 `<p>` is what `git rev-parse --show-prefix` prints in the project folder, without its
 final `/`, or `.` when it prints nothing (the project is the top of the work tree). Ask
@@ -1334,8 +1343,9 @@ prints fixed words, counts and SHAs, never a path:
   code — `bad-config`, `not-a-repo`, `wrong-branch`, `not-ancestor`, `timeout`,
   `too-large`, `git-failed`, `internal` —, exit 1: **do not go on**. A code means "I don't
   know", and here that is a no too;
-- `guard-check: hooks-changed`, exit 1 — the code `hooks-changed`: a hook or git's
-  configuration changed while the auditor ran. **Stop, in both modes:** run no other git command in the project — no
+- `guard-check: hooks-changed`, exit 1 — the code `hooks-changed`: a hook, git's
+  configuration or an untracked file changed while the auditor ran, or the check could not
+  take the fingerprint at all. **Stop, in both modes:** run no other git command in the project — no
   revert, no switch, no commit, no push, so no draft PR either (§8c) — since any of them
   could run what was left; set `status: "failed"`, write the incident into the log, and
   tell the user the check found the hooks or git's configuration changed, so they look

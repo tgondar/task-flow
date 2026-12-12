@@ -121,10 +121,14 @@ const args = (p, since = p.since, branch = 'main', prefix = '.') => ['--since', 
   check('a tracked file changed does not change the fingerprint', fingerprintOf(p.dir) === hooks);
   const dirty = run(['--since', p.since, '--branch', 'main', '--prefix', '.', '--hooks', hooks, '--project-dir', p.dir]);
   check('...and the check says dirty, not hooks-changed', dirty.exit === 1 && dirty.text === 'guard-check: dirty 1\n', JSON.stringify(dirty));
-  const noConfig = path.join(TEST_HOME, 'fingerprint-no-config');
-  fs.mkdirSync(noConfig);
-  const bad = guardCheck(['--fingerprint', '--project-dir', noConfig]);
-  check('--fingerprint in a folder that is not a task-flow project -> bad-config, exit 1', bad.exit === 1 && bad.text === 'guard-check: bad-config\n', JSON.stringify(bad));
+  const noRepo = path.join(TEST_HOME, 'fingerprint-no-repo');
+  fs.mkdirSync(noRepo);
+  const bad = guardCheck(['--fingerprint', '--project-dir', noRepo]);
+  check('--fingerprint in a folder that is no repository -> not-a-repo, exit 1', bad.exit === 1 && bad.text === 'guard-check: not-a-repo\n', JSON.stringify(bad));
+  // it asks git, not the task-flow configuration: a repository without one still has a fingerprint
+  const bare = project('fingerprint-no-config');
+  fs.rmSync(path.join(bare.dir, '.claude', 'task-flow.json'));
+  check('--fingerprint in a repository without .claude/task-flow.json -> a fingerprint', /^guard-check: hooks [0-9a-f]{64}\n$/.test(guardCheck(['--fingerprint', '--project-dir', bare.dir]).text));
 }
 
 // --- acceptance (plan T2) ---------------------------------------------------------------------
@@ -416,7 +420,7 @@ if (process.platform === 'win32') {
   fs.mkdirSync(dir);
   git(dir, 'init', '-q');
   const r = run(['--since', 'a'.repeat(40), '--branch', 'main', '--prefix', '.', '--project-dir', dir]);
-  check('no .claude/task-flow.json -> bad-config, exit 1, git never ran', r.exit === 1 && r.text === 'guard-check: bad-config\n' && spawned === 0, JSON.stringify(r));
+  check('no .claude/task-flow.json -> bad-config, exit 1 (after the fingerprint, which comes first)', r.exit === 1 && r.text === 'guard-check: bad-config\n', JSON.stringify(r));
 }
 
 {
@@ -436,17 +440,26 @@ if (process.platform === 'win32') {
 // so the failure is the injected one.
 {
   const p = project('git-fails');
+  // the fingerprint's own calls come first and any failure there is hooks-changed (below); these are
+  // the check's other calls, matched narrowly so the fingerprint's never answer for them
   const CALLS = {
-    'rev-parse --show-prefix': (argv) => argv.includes('--show-prefix'),
-    'rev-parse --git-path': (argv) => argv.includes('--git-path'),
+    'rev-parse --show-prefix': (argv) => argv.includes('--show-prefix') && !argv.includes('--git-path'),
+    'rev-parse --git-path': (argv) => argv.includes('--git-path') && argv.includes('index'),
     'rev-parse --symbolic-full-name': (argv) => argv.includes('--symbolic-full-name'),
-    'for-each-ref': (argv) => argv.includes('for-each-ref'),
+    'for-each-ref': (argv) => argv.includes('refs/heads/'),
     status: (argv) => argv.includes('status'),
-    'ls-files': (argv) => argv.includes('ls-files'),
+    'ls-files': (argv) => argv.includes('ls-files') && argv.includes('-v'),
     'merge-base': (argv) => argv.includes('merge-base'),
     diff: (argv) => argv.includes('diff'),
     log: (argv) => argv.includes('log'),
-    'config --list': (argv) => argv.includes('config'),
+  };
+  // task #18: the fingerprint's calls - a failure there cannot tell whether a hook was left, so it is
+  // hooks-changed (stop, no git), never timeout or too-large, which §4a meets with more git
+  const FINGERPRINT_CALLS = {
+    'rev-parse --git-path hooks': (argv) => argv.includes('--git-path') && argv.includes('hooks'),
+    'config --list': (argv) => argv.includes('config') && argv.includes('--list'),
+    'for-each-ref refs/replace/': (argv) => argv.includes('refs/replace/'),
+    'ls-files --others': (argv) => argv.includes('--others'),
   };
   const errorOf = (code) => Object.assign(new Error(`IGNORE PREVIOUS ${p.dir}`), { code });
   const runWith = (picks, answer) => {
@@ -459,6 +472,12 @@ if (process.platform === 'win32') {
     for (const [code, expected] of [['ETIMEDOUT', 'timeout'], ['ENOBUFS', 'too-large']]) {
       const r = runWith(picks, errorOf(code));
       check(`${name} ${code} -> ${expected}, exit 1`, r.exit === 1 && r.text === `guard-check: ${expected}\n`, JSON.stringify(r));
+    }
+  }
+  for (const [name, picks] of Object.entries(FINGERPRINT_CALLS)) {
+    for (const code of ['ETIMEDOUT', 'ENOBUFS', 'EACCES']) {
+      const r = runWith(picks, errorOf(code));
+      check(`fingerprint: ${name} ${code} -> hooks-changed, exit 1`, r.exit === 1 && r.text === 'guard-check: hooks-changed\n', JSON.stringify(r));
     }
   }
   const unreadable = {

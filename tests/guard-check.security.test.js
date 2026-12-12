@@ -271,7 +271,8 @@ for (const [label, docsDir] of [['..', '..'], ['outside', TEST_HOME], ['the proj
   fs.rmSync(path.join(q.dir, '.git', 'index'));
   fs.mkdirSync(path.join(q.dir, '.git', 'index'));
   const r = run(q);
-  check('a .git/index that is a folder -> git-failed, before any copy', r.text === 'guard-check: git-failed\n', JSON.stringify(r));
+  // git cannot read such an index, so the fingerprint (first, task #18) cannot be taken: hooks-changed, closed, before any copy
+  check('a .git/index that is a folder -> hooks-changed, before any copy', r.text === 'guard-check: hooks-changed\n', JSON.stringify(r));
 }
 
 // --- hostile file names never reach the output ------------------------------------------------
@@ -417,7 +418,7 @@ for (const [label, when] of [['second 0', 0], ['second 0.5', 0.5], ['2^32 s (wra
   fs.truncateSync(path.join(p.dir, '.git', 'index'), 64 * 1024 * 1024 + 1);
   const before = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('task-flow-guard-')).length;
   const r = run(p);
-  check('a .git/index over 64 MiB -> too-large, exit 1, no scratch folder made', r.text === 'guard-check: too-large\n'
+  check('a .git/index over 64 MiB -> hooks-changed (git cannot read it, so no fingerprint: task #18), exit 1, no scratch folder made', r.text === 'guard-check: hooks-changed\n'
     && fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('task-flow-guard-')).length === before, JSON.stringify(r));
 }
 
@@ -604,6 +605,104 @@ for (const [label, repo, projectRel, recorded, gitTo, moved, extra] of MOVES) {
       check(`${label} after the fingerprint -> hooks-changed, exit 1, never clean`, r.exit === 1 && r.text === 'guard-check: hooks-changed\n', JSON.stringify(r));
     } finally { if (after) after(); }
   }
+  // the security review of 2.5.6 (each reproduced before the fix): a planted hook hidden behind another
+  // answer - §4a meets bad-config, too-large or not-a-repo with more git - must still be hooks-changed
+  const HIDDEN = [
+    ['a broken .claude/task-flow.json', (p) => write(p.dir, '.claude/task-flow.json', '{ broken')],
+    ['core.worktree pointed elsewhere', (p) => { const other = path.join(TEST_HOME, `wt-${path.basename(p.dir)}`); fs.mkdirSync(other, { recursive: true }); git(p.dir, 'config', 'core.worktree', other.split(path.sep).join('/')); }],
+    ['an include past runGit\'s 1 MiB buffer', (p) => { const f = path.join(TEST_HOME, `big-${path.basename(p.dir)}.cfg`); fs.writeFileSync(f, `[x]\n\tpad = ${'p'.repeat(1100 * 1024)}\n`); git(p.dir, 'config', 'include.path', f.split(path.sep).join('/')); }],
+    ['257 hooks', (p) => { for (let i = 0; i < 257; i += 1) write(p.dir, `.git/hooks/h${i}`, 'x\n'); }],
+  ];
+  for (const [label, hide] of HIDDEN) {
+    const p = project(`hidden-${label.replace(/\W+/g, '-').slice(0, 30)}`);
+    const recorded = fingerprintOf(p.dir);
+    write(p.dir, '.git/hooks/pre-commit', '#!/bin/sh\nprintf "module.exports = 0;\\n" > plugin/scripts/a.js\n');
+    hide(p);
+    const r = guardCheck(['--since', p.since, '--branch', 'main', '--prefix', '.', '--hooks', recorded, '--project-dir', p.dir]);
+    check(`a planted hook behind ${label} -> hooks-changed, never another code`, r.exit === 1 && r.text === 'guard-check: hooks-changed\n', JSON.stringify(r));
+  }
+
+  // untracked files a hook manager runs: husky's dispatcher in .husky/_ (ignored, as husky makes it)
+  // runs .husky/<hook> when it exists - an untracked .husky/pre-commit read clean before
+  {
+    const p = project('husky');
+    write(p.dir, '.husky/_/.gitignore', '*\n');
+    write(p.dir, '.husky/_/pre-commit', '#!/bin/sh\n[ -f .husky/pre-commit ] && sh .husky/pre-commit\n');
+    git(p.dir, 'config', 'core.hooksPath', '.husky/_');
+    write(p.dir, 'notes.txt', 'an untracked file from before the auditor\n');
+    const recorded = fingerprintOf(p.dir);
+    check('husky set up, nothing changed -> clean', run(p, p.since, 'main', '.', recorded).text === 'guard-check: clean\n');
+    write(p.dir, '.claude/task-flow/run/loop-events.jsonl.lock', 'x');
+    write(p.dir, 'docs/plans/p.plan_log.md', '# log\nguard-check T1: since x\n');
+    check('the orchestrator\'s own untracked files (stateDir, the run\'s .md below docsDir) do not count -> clean', run(p, p.since, 'main', '.', recorded).text === 'guard-check: clean\n');
+    write(p.dir, '.husky/pre-commit', 'printf "module.exports = 0;\\n" > plugin/scripts/a.js; git add plugin/scripts/a.js\n');
+    const r = run(p, p.since, 'main', '.', recorded);
+    check('an untracked .husky/pre-commit the dispatcher would run -> hooks-changed', r.exit === 1 && r.text === 'guard-check: hooks-changed\n', JSON.stringify(r));
+  }
+  {
+    const UNTRACKED = [
+      ['an untracked file changed', (p) => write(p.dir, 'notes.txt', 'changed\n'), (p) => write(p.dir, 'notes.txt', 'before\n')],
+      ['an untracked src/.gitattributes', (p) => write(p.dir, 'plugin/scripts/.gitattributes', '* -diff\n')],
+      ['an untracked script below docsDir (not a run file)', (p) => write(p.dir, 'docs/run.sh', 'echo\n')],
+      ['a replace ref', (p) => git(p.dir, 'replace', git(p.dir, 'rev-parse', 'HEAD:plugin/scripts/a.js'), git(p.dir, 'hash-object', '-w', '--stdin'))],
+      ['info/grafts', (p) => write(p.dir, '.git/info/grafts', `${p.since}\n`)],
+      ['the global attributes file', (p) => write(TEST_HOME, '.config/git/attributes', '* -diff\n'), null, () => fs.rmSync(path.join(TEST_HOME, '.config', 'git', 'attributes'), { force: true })],
+    ];
+    for (const [label, mutate, before, after] of UNTRACKED) {
+      const p = project(`untracked-${label.replace(/\W+/g, '-').slice(0, 30)}`);
+      if (before) before(p);
+      const recorded = fingerprintOf(p.dir);
+      try {
+        mutate(p);
+        const r = run(p, p.since, 'main', '.', recorded);
+        check(`${label} after the fingerprint -> hooks-changed`, r.exit === 1 && r.text === 'guard-check: hooks-changed\n', JSON.stringify(r));
+      } finally { if (after) after(); }
+    }
+  }
+  { // the configuration the user's own git reads: the system file and GIT_CONFIG_* (runGit turns them
+    // off for itself; the fingerprint reads them as normal git does)
+    const ENVS = [
+      ['the system config file (GIT_CONFIG_SYSTEM)', 'GIT_CONFIG_SYSTEM', true],
+      ['a GIT_CONFIG_GLOBAL file', 'GIT_CONFIG_GLOBAL', false],
+    ];
+    for (const [label, variable, system] of ENVS) {
+      const p = project(`env-${variable}`);
+      const file = path.join(TEST_HOME, `${variable}.cfg`);
+      fs.writeFileSync(file, '[user]\n\tname = T\n');
+      const saved = { [variable]: process.env[variable], GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM };
+      process.env[variable] = file;
+      if (system) delete process.env.GIT_CONFIG_NOSYSTEM;
+      try {
+        const recorded = fingerprintOf(p.dir);
+        fs.appendFileSync(file, '[core]\n\thooksPath = elsewhere\n');
+        const r = run(p, p.since, 'main', '.', recorded);
+        check(`${label} gets core.hooksPath after the fingerprint -> hooks-changed`, r.exit === 1 && r.text === 'guard-check: hooks-changed\n', JSON.stringify(r));
+      } finally {
+        for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      }
+    }
+    const p = project('env-count');
+    const recorded = fingerprintOf(p.dir);
+    Object.assign(process.env, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: 'elsewhere' });
+    try {
+      const r = run(p, p.since, 'main', '.', recorded);
+      check('GIT_CONFIG_COUNT/KEY/VALUE setting core.hooksPath -> hooks-changed', r.exit === 1 && r.text === 'guard-check: hooks-changed\n', JSON.stringify(r));
+    } finally { for (const k of ['GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0']) delete process.env[k]; }
+  }
+  if (process.platform !== 'win32') { // a hook made executable: no byte changes, git now runs it
+    const p = project('hooks-exec');
+    write(p.dir, '.git/hooks/pre-commit', '#!/bin/sh\necho planted\n');
+    fs.chmodSync(path.join(p.dir, '.git', 'hooks', 'pre-commit'), 0o644);
+    const recorded = fingerprintOf(p.dir);
+    fs.chmodSync(path.join(p.dir, '.git', 'hooks', 'pre-commit'), 0o755);
+    check('chmod +x on a dormant hook -> hooks-changed', run(p, p.since, 'main', '.', recorded).text === 'guard-check: hooks-changed\n');
+  } else check('POSIX mode bits (skipped on Windows, counted)', true);
+  { // bounded: more untracked files than the fingerprint reads is too-large; the check says hooks-changed
+    const p = project('untracked-many');
+    for (let i = 0; i < 2001; i += 1) write(p.dir, `out/f${i}.txt`, 'x\n');
+    const many = guardCheck(['--fingerprint', '--project-dir', p.dir]);
+    check('2001 untracked files: --fingerprint -> too-large, exit 1', many.exit === 1 && many.text === 'guard-check: too-large\n', JSON.stringify(many));
+  }
   { // a .sample hook made live by renaming it
     const p = project('hooks-sample');
     const sample = path.join(p.dir, '.git', 'hooks', 'pre-commit.sample');
@@ -632,7 +731,8 @@ for (const [label, repo, projectRel, recorded, gitTo, moved, extra] of MOVES) {
     const big = guardCheck(['--fingerprint', '--project-dir', q.dir]);
     check('a hook over 1 MiB: --fingerprint -> too-large, exit 1', big.exit === 1 && big.text === 'guard-check: too-large\n', JSON.stringify(big));
     const checked = run(q, q.since, 'main', '.', 'a'.repeat(64));
-    check('...and the check itself -> too-large, never clean', checked.exit === 1 && checked.text === 'guard-check: too-large\n', JSON.stringify(checked));
+    // the check cannot take its fingerprint: hooks-changed, never too-large, which §4a meets with more git
+    check('...and the check itself -> hooks-changed, never clean', checked.exit === 1 && checked.text === 'guard-check: hooks-changed\n', JSON.stringify(checked));
   }
 }
 
@@ -642,7 +742,7 @@ for (const [label, repo, projectRel, recorded, gitTo, moved, extra] of MOVES) {
   const src = fs.readFileSync(path.join(__dirname, '..', 'plugin', 'scripts', 'guard-check.js'), 'utf8');
   check('source: no child_process, shell, stderr or error text of its own', !/child_process|shell:\s*true|\.stderr\b(?!\.write\(result)|\.message|console\.|catch \(\w/.test(src.replace("(result.exit === 2 ? process.stderr : process.stdout)", '')));
   check('source: every git call goes without replace objects and with the stat options pinned', (src.match(/runGit\(/g) || []).length === 1
-    && src.includes("runGit(projectDir, ['--no-replace-objects', '-c', 'core.checkStat=default', '-c', 'core.trustctime=true', '-c', 'core.ignoreStat=false', ...args], indexFile)"));
+    && src.includes("runGit(projectDir, ['--no-replace-objects', '-c', 'core.checkStat=default', '-c', 'core.trustctime=true', '-c', 'core.ignoreStat=false', ...args], indexFile, undefined, realConfig)"));
   check('source: the --branch value never reaches git (the branch questions have fixed arguments)', src.includes("gitIn(projectDir, ['rev-parse', 'HEAD', '--symbolic-full-name', 'HEAD'])")
     && src.includes("gitIn(projectDir, ['for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads/'])")
     && !/gitIn\([^)]*branch/.test(src));

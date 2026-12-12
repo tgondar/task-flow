@@ -31,9 +31,11 @@
 //      discovers from the project folder (`ownWorkTree`), and is the project folder where it was
 //      when the orchestrator recorded `--prefix` before the auditor (task #15: a .git moved up,
 //      down or into the project, with a clean copy laid out there, is `not-a-repo`);
-//   1a. `rev-parse --git-path hooks --git-path info/attributes` and `config --list -z`: are git's
-//      hooks and configuration what `--fingerprint` printed before the auditor (task #18; any
-//      change is `hooks-changed` and the whole answer: it would run on the next git command);
+//   0. FIRST, before the configuration is even read: `fingerprint` (task #18) - git's configuration
+//      as the user's git reads it, its hooks, attributes, grafts and replace refs, and the
+//      untracked files - must be what `--fingerprint` printed before the auditor. A change, or not
+//      being able to take it, is `hooks-changed` and the whole answer: it would run on the next
+//      git command, and every other code is met in §4a with more git;
 //   1b. `rev-parse HEAD --symbolic-full-name HEAD`, then `for-each-ref refs/heads/`: is HEAD
 //      the run's branch, `refs/heads/<name>`, at the commit that branch is listed at (task #13)? A bug committed on the run's branch ships with its PR; an auditor that then
 //      moves HEAD to a fresh branch at <since>, or detaches it, leaves a tree where every question
@@ -67,7 +69,9 @@
 //
 // What it prints, on stdout, one line each: `guard-check: clean` (exit 0); `guard-check:
 // dirty <n>` and/or `guard-check: non-test <sha> ...` (exit 1); or one closed code (exit 1):
-// bad-config, not-a-repo, wrong-branch, not-ancestor, timeout, too-large, git-failed, internal. A wrong
+// hooks-changed, bad-config, not-a-repo, wrong-branch, not-ancestor, timeout, too-large, git-failed,
+// internal. `--fingerprint` prints `guard-check: hooks <hex>` (exit 0) or one of not-a-repo,
+// too-large, timeout, git-failed, internal (exit 1). A wrong
 // command line is the fixed usage text on stderr and exit 2. Never a path, never git's text:
 // file names are chosen by whoever wrote the commits, and the output reaches the model. The
 // only things that leave are counts and SHAs re-checked against the closed shape.
@@ -91,6 +95,9 @@ const HOOKS = /^[0-9a-f]{64}$/;
  *  past this size, is too-large - read whole, it could outrun every timeout, so the check fails closed. */
 const MAX_HOOK_ENTRIES = 256;
 const MAX_HOOK_BYTES = 1024 * 1024;
+/** The most untracked, not-ignored files the fingerprint reads (a build that leaves more unignored
+ *  output than this is too-large, closed). */
+const MAX_UNTRACKED = 2000;
 /** One folder name of --prefix: not empty, not `.` or `..`, no separator, drive colon, control,
  *  format (bidi) or line-separator character, and no quote, backtick or `$`. This cannot protect
  *  the shell that started the script - that shell has read the line before this runs - so §4a has
@@ -168,7 +175,7 @@ const RUN_FILE = /\.(md|json|jsonl)$/i;
  *  The pins alone are not enough - Git for Windows reads no change time, so a same-size edit
  *  with its mtime put back passes them (measured) - which is why `status` also compares
  *  content (`scratchStatus`). `indexFile`: see metrics.js runGit. */
-const gitIn = (projectDir, args, indexFile) => runGit(projectDir, ['--no-replace-objects', '-c', 'core.checkStat=default', '-c', 'core.trustctime=true', '-c', 'core.ignoreStat=false', ...args], indexFile);
+const gitIn = (projectDir, args, indexFile, realConfig) => runGit(projectDir, ['--no-replace-objects', '-c', 'core.checkStat=default', '-c', 'core.trustctime=true', '-c', 'core.ignoreStat=false', ...args], indexFile, undefined, realConfig);
 
 /** `status` against a scratch copy of the index whose mtime is 1 s after the epoch. Git calls
  *  an entry "racily clean" when its mtime is not older than the index file's, and then compares
@@ -207,6 +214,15 @@ function scratchStatus(projectDir, args) {
  *  with the planted edit in the project, both with the copy elsewhere and with it in the folder
  *  above. Submodules and linked worktrees keep a `.git` (a file) at their own root, so they pass.
  *  Compared by realpath, so case, 8.3 names and links on the way do not tell them apart. */
+/** Whether any folder at or above the project holds a `.git`: without one there is no repository,
+ *  so no hook or configuration of one can run. */
+function hasGitAbove(projectDir) {
+  for (let found = projectDir; ; found = path.dirname(found)) {
+    if (fs.existsSync(path.join(found, '.git'))) return true;
+    if (path.dirname(found) === found) return false;
+  }
+}
+
 function ownWorkTree(projectDir, top) {
   let found = projectDir;
   while (!fs.existsSync(path.join(found, '.git'))) {
@@ -255,23 +271,45 @@ function nonTestCommits(out) {
   return found;
 }
 
-/** What runs, or changes how git behaves, on the git commands after the check (task #18), as one
- *  SHA-256: `{ hex }` or `{ code }`. The auditor can leave a hook (`.git/hooks/pre-commit` that writes
- *  the guard out again and `git add`s it rode into the next builder's commit - measured: the check
- *  said clean), point `core.hooksPath` elsewhere, add an `include.path`, a filter driver or an
- *  alias, or edit the user's global config. So the fingerprint holds git's effective config (`config
- *  --list -z`: every scope git reads here - the repository's, its includes, the user's global one;
- *  the system one is off in runGit, and the -c values runGit passes are the same every time), the
- *  `info/attributes` file, and every entry of the hooks folder git would use (`--git-path hooks`,
- *  which follows core.hooksPath): its name, its kind, a link's target text and a file's content.
- *  Only the hash leaves, never a path or a byte. A broken read is an error (internal): no guess. */
+/** What runs, or changes what git does, on the git commands after the check (task #18), as one
+ *  SHA-256: `{ hex }` or `{ code }`. The auditor can leave a hook (a `.git/hooks/pre-commit` that
+ *  writes the guard out again and `git add`s it rode into the next builder's commit - measured: the
+ *  check said clean), point `core.hooksPath` elsewhere, add an `include.path`, a filter driver, an
+ *  alias or an fsmonitor command, edit the user's global or system config, or leave an UNTRACKED
+ *  file a hook manager runs (husky's `.husky/_/pre-commit` runs `.husky/pre-commit` if it exists:
+ *  measured clean too). So the fingerprint holds:
+ *   - git's configuration as the user's own git commands read it: `config --list -z` with the
+ *     system file and the GIT_CONFIG_* variables on (runGit's `realConfig`), and the global
+ *     attributes file (`core.attributesFile`, else `~/.config/git/attributes`);
+ *   - `info/attributes`, `info/grafts` and every `refs/replace/` ref, which git honours though
+ *     runGit turns them off for itself;
+ *   - every entry of the hooks folder git would use (`--git-path hooks`, which follows
+ *     core.hooksPath): name, kind, link target, mode bits (a `chmod +x` wakes a hook without a byte
+ *     changing) and a file's content;
+ *   - every untracked, not-ignored file of the work tree, name and content - all but the stateDir
+ *     and the run's own files below the docsDir, which the orchestrator writes in between.
+ *  Bounded: past MAX_HOOK_ENTRIES hooks, MAX_UNTRACKED untracked files or MAX_HOOK_BYTES in one
+ *  file, `too-large`. Only the hash leaves, never a path or a byte. Files ignored by git, or outside
+ *  the repository and git's configuration (husky's ~/.config/husky/init.sh, a program on PATH) are
+ *  not in it: limits HISTORY.md names. */
 function fingerprint(projectDir) {
-  const where = gitIn(projectDir, ['rev-parse', '--git-path', 'hooks', '--git-path', 'info/attributes']);
+  // `info`, not `info/grafts`: git answers the latter with GIT_GRAFT_FILE, which runGit points at the null device
+  const where = gitIn(projectDir, ['rev-parse', '--show-toplevel', '--show-prefix', '--git-path', 'hooks', '--git-path', 'info/attributes', '--git-path', 'info']);
   if (where.reason) return { code: where.reason === 'git-failed' ? 'not-a-repo' : gitCode(where.reason) };
-  const [hooksRel, attributesRel, end, ...more] = where.out.split('\n');
-  if (end !== '' || more.length || !hooksRel || !attributesRel) return { code: 'git-failed' };
-  const config = gitIn(projectDir, ['config', '--list', '-z']);
+  const [top, prefix, hooksRel, attributesRel, infoRel, end, ...more] = where.out.split('\n');
+  if (end !== '' || more.length || !top || !hooksRel || !attributesRel || !infoRel) return { code: 'git-failed' };
+  const config = gitIn(projectDir, ['config', '--list', '-z'], undefined, true);
   if (config.reason) return { code: gitCode(config.reason) };
+  const globalAttributes = gitIn(projectDir, ['config', '--path', '--get', 'core.attributesFile'], undefined, true);
+  if (globalAttributes.reason && globalAttributes.reason !== 'git-failed') return { code: gitCode(globalAttributes.reason) };
+  const replaced = gitIn(projectDir, ['for-each-ref', '--format=%(objectname) %(refname)', 'refs/replace/']);
+  if (replaced.reason) return { code: gitCode(replaced.reason) };
+  const untracked = gitIn(projectDir, ['ls-files', '--others', '--exclude-standard', '-z', '--full-name', '--', ':/']);
+  if (untracked.reason) return { code: gitCode(untracked.reason) };
+  const untrackedNames = pathsOf(untracked.out);
+  if (!untrackedNames) return { code: 'git-failed' };
+  if (untrackedNames.length > MAX_UNTRACKED) return { code: 'too-large' };
+
   const hash = crypto.createHash('sha256');
   const add = (...parts) => { for (const part of parts) { hash.update(String(part)); hash.update('\0'); } };
   let tooLarge = false; // set before the throw that ends the read, so no error object is ever looked at
@@ -279,10 +317,17 @@ function fingerprint(projectDir) {
     if (fs.statSync(file).size > MAX_HOOK_BYTES) { tooLarge = true; throw new Error(); }
     return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
   };
+  const fileOrAbsent = (file) => (fs.existsSync(file) && fs.statSync(file).isFile() ? contentOf(file) : 'absent');
   try {
     add('config', config.out);
-    const attributes = path.resolve(projectDir, attributesRel);
-    add('attributes', fs.existsSync(attributes) && fs.statSync(attributes).isFile() ? contentOf(attributes) : 'absent');
+    const home = process.env.HOME || os.homedir();
+    const attributesFile = globalAttributes.reason === null
+      ? globalAttributes.out.replace(/\n$/, '')
+      : path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'git', 'attributes');
+    add('global-attributes', attributesFile === '' ? 'absent' : fileOrAbsent(path.resolve(projectDir, attributesFile)));
+    add('attributes', fileOrAbsent(path.resolve(projectDir, attributesRel)));
+    add('grafts', fileOrAbsent(path.join(path.resolve(projectDir, infoRel), 'grafts')));
+    add('replace', replaced.out);
     const hooks = path.resolve(projectDir, hooksRel);
     if (!fs.existsSync(hooks)) add('hooks', 'absent');
     else if (!fs.statSync(hooks).isDirectory()) add('hooks', 'not-a-folder');
@@ -299,8 +344,21 @@ function fingerprint(projectDir) {
         let followed = null;
         try { followed = fs.statSync(entry); } catch { kind = 'broken'; }
         if (followed && followed.isFile()) { kind = 'file'; content = contentOf(entry); } else if (followed && followed.isDirectory()) kind = 'folder';
-        add(name, link.isSymbolicLink() ? `link:${target}` : 'entry', kind, content);
+        add(name, link.isSymbolicLink() ? `link:${target}` : 'entry', kind, (link.mode & 0o7777).toString(8), followed ? (followed.mode & 0o7777).toString(8) : '', content);
       }
+    }
+    // the untracked files, but not those the orchestrator itself writes between the record and
+    // the check: anything below the stateDir, and the run's own pages and logs below the docsDir
+    const loaded = loadConfig(projectDir);
+    const own = loaded.ok ? excusedPrefixes(projectDir, prefix, [loaded.config.stateDir]) : [];
+    const docs = loaded.ok ? excusedPrefixes(projectDir, prefix, [loaded.config.docsDir]) : [];
+    const kept = untrackedNames.filter((name) => !own.some((x) => fold(name).startsWith(x))
+      && !(RUN_FILE.test(name) && docs.some((x) => fold(name).startsWith(x)))).sort();
+    add('untracked', kept.length);
+    for (const name of kept) {
+      const file = path.join(top, name);
+      const kind = name.endsWith('/') ? 'folder' : (fs.existsSync(file) && fs.lstatSync(file).isFile() ? 'file' : 'other');
+      add(name, kind, kind === 'file' ? contentOf(file) : '');
     }
   } catch {
     return { code: tooLarge ? 'too-large' : 'internal' };
@@ -310,6 +368,17 @@ function fingerprint(projectDir) {
 
 /** The answer's lines (without the `guard-check: ` prefix) for a checked since, branch and folder. */
 function check(projectDir, since, branch, recordedPrefix, recordedHooks) {
+  // Hooks and configuration first (task #18), before anything else runs or is trusted: a change
+  // there is what would run on the next git command, so it is the whole answer - and so is not
+  // being able to tell. Any code here used to be its own answer (bad-config, too-large,
+  // not-a-repo, internal), which §4a meets with more git: a planted hook beside a broken
+  // configuration, 257 hooks or a 1 MiB include read as one of those, and an fsmonitor command
+  // hidden that way ran on the next `git status` (the security review, measured). Only a folder
+  // with no .git at or above it, where no hook can exist, is `not-a-repo` here.
+  const now = fingerprint(projectDir);
+  if (now.code) return [hasGitAbove(projectDir) ? 'hooks-changed' : 'not-a-repo'];
+  if (now.hex !== recordedHooks) return ['hooks-changed'];
+
   const loaded = loadConfig(projectDir);
   if (!loaded.ok) return ['bad-config'];
 
@@ -329,11 +398,6 @@ function check(projectDir, since, branch, recordedPrefix, recordedHooks) {
   // closed, and no folding lets a look-alike name through (see ownWorkTree). Only compared, never
   // passed to git.
   if ((prefix === '' ? '.' : prefix.slice(0, -1)) !== recordedPrefix) return ['not-a-repo'];
-  // Hooks and config as they were before the auditor (task #18), before anything else is trusted:
-  // a change here is what would run on the next git command, so it is the whole answer.
-  const now = fingerprint(projectDir);
-  if (now.code) return [now.code];
-  if (now.hex !== recordedHooks) return ['hooks-changed'];
   const excused = excusedPrefixes(projectDir, prefix, [loaded.config.docsDir, loaded.config.stateDir]);
 
   const ref = `refs/heads/${branch}`;
@@ -411,7 +475,6 @@ function fingerprintCommand(rest) {
   }
   const projectDir = projectDirOf(given);
   if (projectDir === null) return { exit: 2, text: USAGE };
-  if (!loadConfig(projectDir).ok) return { exit: 1, text: 'guard-check: bad-config\n' };
   const result = fingerprint(projectDir);
   return result.hex ? { exit: 0, text: `guard-check: hooks ${result.hex}\n` } : { exit: 1, text: `guard-check: ${result.code}\n` };
 }

@@ -481,6 +481,10 @@ check('section 4a: the script gets --hooks <hex> (task #18)', /guard-check\.js" 
 check('section 4a: hooks-changed stops the run in both modes, no other git command, no draft PR (task #18)',
   /`hooks-changed`/.test(s4a) && /run\s+no\s+other\s+git\s+command/.test(s4a) && /no\s+draft\s+PR/.test(s4a) && /`status: "failed"`/.test(s4a) && /both\s+modes/.test(s4a));
 check('section 0b: a hooks-changed answer is one of auto\'s stops (task #18)', /`hooks-changed`/.test(s0b));
+check('section 4a: a --fingerprint that answers a code means no guard check can run: no auditor for it, the task not ticked (task #18 review)',
+  /`--fingerprint`\s+itself\s+answers\s+a\s+code[^.]*not\s+ticked/.test(s4a));
+check('section 4a: the fingerprint covers the untracked files, so test output must be ignored (task #18 review)',
+  /untracked,\s+not-ignored\s+file/.test(s4a) && /\.gitignore/.test(s4a));
 check('section 4a: after a compaction the fingerprint comes from the line too (task #18)',
   /compaction\s+or\s+a\s+resume[^.]*`HEAD`,\s+the\s+branch,\s+the\s+place\s+and\s+the\s+fingerprint\s+in\s+the\s+log/.test(s4a));
 check('section 4a: the parallel auditor of 1b, which does not plant, gets neither a line nor a check (task #14 review)',
