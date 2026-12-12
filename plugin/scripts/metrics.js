@@ -797,6 +797,16 @@ function cleanEnv() {
   return env;
 }
 
+/** runGit's `realConfig`: the inherited GIT_CONFIG_* variables back, and the system file on unless
+ *  the caller's own environment turns it off (GIT_CONFIG_NOSYSTEM set there). */
+function realConfigEnv() {
+  // undefined overrides runGit's '1' and Node leaves an undefined variable out of the child's
+  // environment: the system file is read unless the caller's own environment turned it off
+  const env = { GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM };
+  for (const [k, v] of Object.entries(process.env)) if (/^GIT_CONFIG_/.test(k)) env[k] = v;
+  return env;
+}
+
 const noCode = (reason) => ({ code: null, reason });
 
 function readCode(options) {
@@ -854,8 +864,12 @@ function readCode(options) {
  *  their environment is cleaned exactly as before. `timeoutMs`, when given, is the caller's time
  *  left (readAssertions' deadline): it can only shorten GIT_TIMEOUT_MS, in whole milliseconds
  *  (child_process refuses a fraction), and with less than 1 ms left git never starts - a timeout
- *  of 0 would mean no timeout at all. */
-function runGit(projectDir, args, indexFile, timeoutMs) {
+ *  of 0 would mean no timeout at all. `realConfig`, when true, is the one other opt-in, for
+ *  guard-check.js's reads of git's configuration only (task #18): the configuration the user's
+ *  own git commands will read - the system file, and the GIT_CONFIG_* variables (GIT_CONFIG_GLOBAL,
+ *  GIT_CONFIG_SYSTEM, GIT_CONFIG_COUNT/KEY_n/VALUE_n) - kept instead of dropped. `config --list`
+ *  runs no hook, fsmonitor or filter, so nothing of that configuration runs here. */
+function runGit(projectDir, args, indexFile, timeoutMs, realConfig) {
   if (typeof projectDir !== 'string' || projectDir === '' || projectDir.includes('\0')) return { out: null, reason: 'bad-input' };
   const timeout = timeoutMs === undefined ? CONSTANTS.GIT_TIMEOUT_MS : Math.min(CONSTANTS.GIT_TIMEOUT_MS, Math.floor(timeoutMs));
   if (!(timeout >= 1)) return { out: null, reason: 'timeout' };
@@ -867,7 +881,8 @@ function runGit(projectDir, args, indexFile, timeoutMs) {
         cwd: projectDir, shell: false, timeout, maxBuffer: CONSTANTS.GIT_MAX_BUFFER,
         stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, encoding: 'utf8',
         env: { ...cleanEnv(), ...(typeof indexFile === 'string' ? { GIT_INDEX_FILE: indexFile } : {}),
-          GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_EXTERNAL_DIFF: '', GIT_PAGER: 'cat', GIT_GRAFT_FILE: os.devNull },
+          GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_EXTERNAL_DIFF: '', GIT_PAGER: 'cat', GIT_GRAFT_FILE: os.devNull,
+          ...(realConfig === true ? realConfigEnv() : {}) },
       },
     );
     return { out, reason: null };

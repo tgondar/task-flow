@@ -1018,6 +1018,52 @@ three parts for one run: a planted bug per task (A), a detector for tests that s
   commits and of `HEAD`'s root tree, not of the subtrees `status`, `diff` and `log`
   read, so rewriting a shared subtree object hides a staged planted file from the
   whole check and from every local diff (reproduced by the review).
+- **Hooks and git's configuration, `--hooks` (task #18, 2.5.6).** The security review of
+  task #13 noted that a hook the auditor leaves runs later: measured, a `pre-commit` hook
+  that writes the guard out again and `git add`s it passed the check as `clean`, then rode
+  into the next build's commit, which no check reads as `non-test`. Telmo chose a
+  fingerprint over turning hooks off for the orchestrator's own commands (that leaves the
+  next build's commit, the case measured, and the project's own hooks off) and over
+  accepting it: `guard-check.js --fingerprint` hashes git's effective configuration
+  (`config --list`: the repository's, its includes and the user's global one), the
+  `info/attributes` file and every entry of the hooks folder git would use; the
+  orchestrator writes it on the line right before each auditor and the check compares it
+  first — `hooks-changed` is the whole answer. Only a hash leaves; a hooks folder past 256
+  entries or a file past 1 MiB is `too-large`. On `hooks-changed` the run stops in both
+  modes, with no further git command and no draft PR, Telmo's choice too: the draft PR's
+  commit and push would run what was left, and turning `core.hooksPath` off for them would
+  not stop a planted filter driver, alias or include. It is auto's third stop (§0b).
+  The change's security review reproduced more ways past it, all closed in the same
+  version: the fingerprint came after the configuration and work-tree checks, so a planted
+  hook beside a broken configuration, 257 hooks, a 1 MiB include or a `core.worktree`
+  answered `bad-config`/`too-large`/`not-a-repo` — which §4a meets with more git; an
+  `fsmonitor` command hidden that way ran on the next `git status` — so the fingerprint is
+  now the first question and not being able to take it is `hooks-changed`; hook managers
+  run untracked files (husky's `.husky/_/pre-commit` runs `.husky/pre-commit`), so every
+  untracked, not-ignored file but the run's own is in it now, Telmo's choice over
+  counting them as dirty (which would undo FR-009) — the auditor's test runs must leave
+  nothing untracked the `.gitignore` does not ignore; the system file and `GIT_CONFIG_*`,
+  which runGit turns off for itself but the user's git reads, are read as normal git
+  reads them (runGit's `realConfig`); a `chmod +x` wakes a hook without a byte changing,
+  so mode bits count; and replace refs, grafts and the global attributes file are in.
+  A re-review and an automated review then hid the planted file behind the ignore rules
+  — a line in `info/exclude` (which Claude Code itself writes), the global excludes file,
+  a new `.gitignore` that ignores itself (pytest's `.pytest_cache` trick) — and behind
+  `.claude/task-flow.json`, whose `stateDir` moved over `.husky/` excused it: the ignore
+  sources, every `.gitignore` git ignores and the configuration file with the exclusions
+  it yields are hashed now, every git call of the fingerprint reads configuration as the
+  user's git does, untracked links count by target, and below the `docsDir` only the run's
+  `.md` is excused (a `.json` there may be a tool's configuration).
+  **Limits named, not closed:** files the project itself ignores, or keeps outside the
+  repository and its configuration, that a hook manager still reads
+  (`~/.config/husky/init.sh`, an ignored `lefthook-local.yml`); programs outside git (a `~/bin/git` or `~/bin/node` that lands on
+  `PATH`, a background process that plants after the check); a false stop when the
+  machine's shared global configuration changes on its own (`git maintenance register`,
+  `gui.recentrepo`, a hook manager rewriting dated hooks on `npm install`), when Claude
+  Code adds a line to `info/exclude` during an auditor, or when an untracked file the
+  project does not ignore changes by itself (an editor's state, a local database) — the
+  stop names no part, since one hash cannot. The 64 MiB cap on the index copy is no longer
+  reachable by its test: an index git cannot read stops the fingerprint first.
 - **The run's branch, `--branch` (task #13, 2.5.1).** The same harden pass left one
   Low open: an auditor that commits the planted bug on the run's branch and then moves
   `HEAD` to a fresh branch at `<sha>` (`checkout -b`), or detaches it, gets `clean` —
