@@ -25,6 +25,10 @@ shows with the top entry to know whether your install is current.
   too: a planted hook used to hide behind `bad-config`, `too-large` or
   `not-a-repo`, which §4a meets with more git. `--fingerprint` no longer needs the
   task-flow configuration. Test runs must leave nothing untracked and unignored.
+  The ignore rules that decide which untracked files are listed (`info/exclude`,
+  the global excludes file, every `.gitignore` git ignores — a new one that ignores
+  itself hid a planted file) and `.claude/task-flow.json` with the exclusions it
+  yields are in the fingerprint too.
 
 ## 2.5.5 — 2026-12-12
 

@@ -287,14 +287,18 @@ function nonTestCommits(out) {
  *     core.hooksPath): name, kind, link target, mode bits (a `chmod +x` wakes a hook without a byte
  *     changing) and a file's content;
  *   - every untracked, not-ignored file of the work tree, name and content - all but the stateDir
- *     and the run's own files below the docsDir, which the orchestrator writes in between.
+ *     and the run's own pages and logs (`.md`) below the docsDir, which the orchestrator writes in
+ *     between -, the ignore rules that decide that list (info/exclude, the global excludes file,
+ *     every .gitignore git itself ignores) and .claude/task-flow.json with the exclusions it yields.
  *  Bounded: past MAX_HOOK_ENTRIES hooks, MAX_UNTRACKED untracked files or MAX_HOOK_BYTES in one
  *  file, `too-large`. Only the hash leaves, never a path or a byte. Files ignored by git, or outside
  *  the repository and git's configuration (husky's ~/.config/husky/init.sh, a program on PATH) are
  *  not in it: limits HISTORY.md names. */
 function fingerprint(projectDir) {
   // `info`, not `info/grafts`: git answers the latter with GIT_GRAFT_FILE, which runGit points at the null device
-  const where = gitIn(projectDir, ['rev-parse', '--show-toplevel', '--show-prefix', '--git-path', 'hooks', '--git-path', 'info/attributes', '--git-path', 'info']);
+  // every call here reads git's configuration as the user's own git does (runGit's realConfig): a
+  // listing that honoured another excludes file than the hashed configuration names would be blind to it
+  const where = gitIn(projectDir, ['rev-parse', '--show-toplevel', '--show-prefix', '--git-path', 'hooks', '--git-path', 'info/attributes', '--git-path', 'info'], undefined, true);
   if (where.reason) return { code: where.reason === 'git-failed' ? 'not-a-repo' : gitCode(where.reason) };
   const [top, prefix, hooksRel, attributesRel, infoRel, end, ...more] = where.out.split('\n');
   if (end !== '' || more.length || !top || !hooksRel || !attributesRel || !infoRel) return { code: 'git-failed' };
@@ -302,12 +306,22 @@ function fingerprint(projectDir) {
   if (config.reason) return { code: gitCode(config.reason) };
   const globalAttributes = gitIn(projectDir, ['config', '--path', '--get', 'core.attributesFile'], undefined, true);
   if (globalAttributes.reason && globalAttributes.reason !== 'git-failed') return { code: gitCode(globalAttributes.reason) };
-  const replaced = gitIn(projectDir, ['for-each-ref', '--format=%(objectname) %(refname)', 'refs/replace/']);
+  const globalExcludes = gitIn(projectDir, ['config', '--path', '--get', 'core.excludesFile'], undefined, true);
+  if (globalExcludes.reason && globalExcludes.reason !== 'git-failed') return { code: gitCode(globalExcludes.reason) };
+  const replaced = gitIn(projectDir, ['for-each-ref', '--format=%(objectname) %(refname)', 'refs/replace/'], undefined, true);
   if (replaced.reason) return { code: gitCode(replaced.reason) };
-  const untracked = gitIn(projectDir, ['ls-files', '--others', '--exclude-standard', '-z', '--full-name', '--', ':/']);
+  const untracked = gitIn(projectDir, ['ls-files', '--others', '--exclude-standard', '-z', '--full-name', '--', ':/'], undefined, true);
   if (untracked.reason) return { code: gitCode(untracked.reason) };
   const untrackedNames = pathsOf(untracked.out);
   if (!untrackedNames) return { code: 'git-failed' };
+  // the ignored entries, a folder git ignores whole folded into one (`node_modules/`): only to find
+  // the .gitignore files among them - a new .gitignore that ignores itself and the file it hides is
+  // an ignore rule the auditor wrote (re-review of 2.5.6, measured clean). Their names alone are not
+  // hashed: test runs make new ignored output all the time.
+  const ignored = gitIn(projectDir, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z', '--full-name', '--', ':/'], undefined, true);
+  if (ignored.reason) return { code: gitCode(ignored.reason) };
+  const ignoredNames = ignored.out === '' ? [] : pathsOf(ignored.out);
+  if (!ignoredNames) return { code: 'git-failed' };
   if (untrackedNames.length > MAX_UNTRACKED) return { code: 'too-large' };
 
   const hash = crypto.createHash('sha256');
@@ -320,13 +334,22 @@ function fingerprint(projectDir) {
   const fileOrAbsent = (file) => (fs.existsSync(file) && fs.statSync(file).isFile() ? contentOf(file) : 'absent');
   try {
     add('config', config.out);
+    // a configured file, else git's default under XDG_CONFIG_HOME or ~/.config
     const home = process.env.HOME || os.homedir();
-    const attributesFile = globalAttributes.reason === null
-      ? globalAttributes.out.replace(/\n$/, '')
-      : path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'git', 'attributes');
+    const globalFile = (answer, name) => (answer.reason === null
+      ? answer.out.replace(/\n$/, '')
+      : path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'git', name));
+    const attributesFile = globalFile(globalAttributes, 'attributes');
     add('global-attributes', attributesFile === '' ? 'absent' : fileOrAbsent(path.resolve(projectDir, attributesFile)));
     add('attributes', fileOrAbsent(path.resolve(projectDir, attributesRel)));
-    add('grafts', fileOrAbsent(path.join(path.resolve(projectDir, infoRel), 'grafts')));
+    const info = path.resolve(projectDir, infoRel);
+    add('grafts', fileOrAbsent(path.join(info, 'grafts')));
+    // the ignore rules decide which untracked files are listed below: a new line in info/exclude or
+    // in the global excludes file would hide a planted one (automated review of 2.5.6); a .gitignore
+    // that ignores itself is hashed below, with the ignored entries
+    add('exclude', fileOrAbsent(path.join(info, 'exclude')));
+    const excludesFile = globalFile(globalExcludes, 'ignore');
+    add('global-excludes', excludesFile === '' ? 'absent' : fileOrAbsent(path.resolve(projectDir, excludesFile)));
     add('replace', replaced.out);
     const hooks = path.resolve(projectDir, hooksRel);
     if (!fs.existsSync(hooks)) add('hooks', 'absent');
@@ -349,16 +372,36 @@ function fingerprint(projectDir) {
     }
     // the untracked files, but not those the orchestrator itself writes between the record and
     // the check: anything below the stateDir, and the run's own pages and logs below the docsDir
+    // ...which come from .claude/task-flow.json, a file the auditor can edit and the project may
+    // ignore: the file itself and the exclusions it yields are in the hash, so moving the stateDir
+    // over .husky/ to hide an untracked .husky/pre-commit changes it (automated review of 2.5.6)
     const loaded = loadConfig(projectDir);
     const own = loaded.ok ? excusedPrefixes(projectDir, prefix, [loaded.config.stateDir]) : [];
     const docs = loaded.ok ? excusedPrefixes(projectDir, prefix, [loaded.config.docsDir]) : [];
+    add('task-flow-config', fileOrAbsent(path.join(projectDir, '.claude', 'task-flow.json')), loaded.ok, own.join('|'), docs.join('|'));
+    // below the docsDir the run writes pages and logs only, `.md` (its .json and .jsonl live in the
+    // stateDir): a `.json` there could be a tool's configuration (lint-staged's), so it counts
     const kept = untrackedNames.filter((name) => !own.some((x) => fold(name).startsWith(x))
-      && !(RUN_FILE.test(name) && docs.some((x) => fold(name).startsWith(x)))).sort();
+      && !(/\.md$/i.test(name) && docs.some((x) => fold(name).startsWith(x)))).sort();
+    // git lists a folder it folds and, below it, some of its files too: one name, once
+    const gitignores = new Set();
+    for (const name of ignoredNames) {
+      if (name.endsWith('/')) { if (fs.existsSync(path.join(top, name, '.gitignore'))) gitignores.add(`${name}.gitignore`); } else if (path.posix.basename(name) === '.gitignore') gitignores.add(name);
+    }
+    if (gitignores.size > MAX_UNTRACKED) return { code: 'too-large' };
+    add('ignored-gitignores', gitignores.size);
+    for (const name of [...gitignores].sort()) add(name, fileOrAbsent(path.join(top, name)));
     add('untracked', kept.length);
     for (const name of kept) {
       const file = path.join(top, name);
-      const kind = name.endsWith('/') ? 'folder' : (fs.existsSync(file) && fs.lstatSync(file).isFile() ? 'file' : 'other');
-      add(name, kind, kind === 'file' ? contentOf(file) : '');
+      if (name.endsWith('/')) { add(name, 'folder'); continue; }
+      // a link counts by its target text and, when that is a file, by the target's content (a link
+      // retargeted at another script changes nothing else); a link git lists but nobody can read is
+      // an error, closed
+      const link = fs.lstatSync(file);
+      const followed = link.isSymbolicLink() ? (() => { try { return fs.statSync(file); } catch { return null; } })() : link;
+      add(name, link.isSymbolicLink() ? `link:${fs.readlinkSync(file)}` : 'entry',
+        followed && followed.isFile() ? contentOf(file) : followed && followed.isDirectory() ? 'folder' : 'other');
     }
   } catch {
     return { code: tooLarge ? 'too-large' : 'internal' };

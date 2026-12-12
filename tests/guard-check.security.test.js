@@ -647,6 +647,8 @@ for (const [label, repo, projectRel, recorded, gitTo, moved, extra] of MOVES) {
       ['a replace ref', (p) => git(p.dir, 'replace', git(p.dir, 'rev-parse', 'HEAD:plugin/scripts/a.js'), git(p.dir, 'hash-object', '-w', '--stdin'))],
       ['info/grafts', (p) => write(p.dir, '.git/info/grafts', `${p.since}\n`)],
       ['the global attributes file', (p) => write(TEST_HOME, '.config/git/attributes', '* -diff\n'), null, () => fs.rmSync(path.join(TEST_HOME, '.config', 'git', 'attributes'), { force: true })],
+      ['a new line in info/exclude hiding a planted untracked file', (p) => { write(p.dir, '.git/info/exclude', 'hidden.sh\n'); write(p.dir, 'hidden.sh', 'planted\n'); }],
+      ['the global excludes file hiding a planted untracked file', (p) => { write(TEST_HOME, '.config/git/ignore', 'hidden2.sh\n'); write(p.dir, 'hidden2.sh', 'planted\n'); }, null, () => fs.rmSync(path.join(TEST_HOME, '.config', 'git', 'ignore'), { force: true })],
     ];
     for (const [label, mutate, before, after] of UNTRACKED) {
       const p = project(`untracked-${label.replace(/\W+/g, '-').slice(0, 30)}`);
@@ -658,6 +660,53 @@ for (const [label, repo, projectRel, recorded, gitTo, moved, extra] of MOVES) {
         check(`${label} after the fingerprint -> hooks-changed`, r.exit === 1 && r.text === 'guard-check: hooks-changed\n', JSON.stringify(r));
       } finally { if (after) after(); }
     }
+  }
+  { // a .gitignore that ignores itself and what it hides: the auditor writes the ignore rule too (pytest's
+    // .pytest_cache/.gitignore is the same trick) - measured clean, both in a folder git folds whole
+    // into one ignored entry and in one it lists file by file (re-review of 2.5.6)
+    const folded = project('self-ignore-folded');
+    write(folded.dir, '.husky/_/.gitignore', '*\n');
+    write(folded.dir, '.husky/_/pre-commit', '#!/bin/sh\n[ -f .husky/pre-commit ] && sh .husky/pre-commit\n');
+    git(folded.dir, 'config', 'core.hooksPath', '.husky/_');
+    const f0 = fingerprintOf(folded.dir);
+    write(folded.dir, '.husky/.gitignore', '*\n');
+    write(folded.dir, '.husky/pre-commit', 'printf "module.exports = 0;\\n" > plugin/scripts/a.js\n');
+    check('a self-ignoring .husky/.gitignore hiding .husky/pre-commit (folder folded) -> hooks-changed', run(folded, folded.since, 'main', '.', f0).text === 'guard-check: hooks-changed\n');
+    const listed = project('self-ignore-listed');
+    const l0 = fingerprintOf(listed.dir);
+    write(listed.dir, 'plugin/scripts/.gitignore', '.gitignore\nrun.sh\n');
+    write(listed.dir, 'plugin/scripts/run.sh', 'planted\n');
+    check('a self-ignoring .gitignore beside tracked files (listed one by one) -> hooks-changed', run(listed, listed.since, 'main', '.', l0).text === 'guard-check: hooks-changed\n');
+    // ...and one that was there before the auditor, edited to hide one more file: only its content changes
+    const l1 = fingerprintOf(listed.dir);
+    write(listed.dir, 'plugin/scripts/.gitignore', '.gitignore\nrun.sh\nevil.sh\n');
+    write(listed.dir, 'plugin/scripts/evil.sh', 'planted\n');
+    check('an existing self-ignoring .gitignore edited to hide a new file -> hooks-changed', run(listed, listed.since, 'main', '.', l1).text === 'guard-check: hooks-changed\n');
+    const stable = project('self-ignore-stable');
+    write(stable.dir, '.pytest_cache/.gitignore', '# Created by pytest automatically.\n*\n');
+    write(stable.dir, '.pytest_cache/v/cache/nodeids', '[]\n');
+    const s0 = fingerprintOf(stable.dir);
+    write(stable.dir, '.pytest_cache/v/cache/nodeids', '["t"]\n');
+    check('a self-ignoring folder from before the auditor, its ignored contents changing -> clean', run(stable, stable.since, 'main', '.', s0).text === 'guard-check: clean\n');
+  }
+  { // below the docsDir only the run's own .md is excused: an untracked docs/.lintstagedrc.json is not
+    const p = project('docs-json');
+    const recorded = fingerprintOf(p.dir);
+    write(p.dir, 'docs/.lintstagedrc.json', '{"*.md": "sh planted.sh"}\n');
+    check('an untracked .json below the docsDir -> hooks-changed', run(p, p.since, 'main', '.', recorded).text === 'guard-check: hooks-changed\n');
+  }
+  { // an untracked link retargeted at another script: its target text and the target's content count
+    const p = project('untracked-link');
+    write(p.dir, 'scripts/one.sh', 'echo one\n');
+    write(p.dir, 'scripts/two.sh', 'echo two\n');
+    let linked = true;
+    try { fs.symlinkSync('one.sh', path.join(p.dir, 'scripts', 'run.sh')); } catch { linked = false; }
+    if (linked) {
+      const recorded = fingerprintOf(p.dir);
+      fs.rmSync(path.join(p.dir, 'scripts', 'run.sh'));
+      fs.symlinkSync('two.sh', path.join(p.dir, 'scripts', 'run.sh'));
+      check('an untracked link retargeted -> hooks-changed', run(p, p.since, 'main', '.', recorded).text === 'guard-check: hooks-changed\n');
+    } else check('untracked link: skipped, this system refuses to make links (counted)', true);
   }
   { // the configuration the user's own git reads: the system file and GIT_CONFIG_* (runGit turns them
     // off for itself; the fingerprint reads them as normal git does)
@@ -702,6 +751,22 @@ for (const [label, repo, projectRel, recorded, gitTo, moved, extra] of MOVES) {
     for (let i = 0; i < 2001; i += 1) write(p.dir, `out/f${i}.txt`, 'x\n');
     const many = guardCheck(['--fingerprint', '--project-dir', p.dir]);
     check('2001 untracked files: --fingerprint -> too-large, exit 1', many.exit === 1 && many.text === 'guard-check: too-large\n', JSON.stringify(many));
+  }
+  { // the exclusions come from .claude/task-flow.json, which the auditor can edit - and, ignored by
+    // git, an edit there is no tracked change: stateDir pointed at .husky hid an untracked
+    // .husky/pre-commit from the fingerprint (automated review of 2.5.6). The values that decide the
+    // exclusions, and the configuration file itself, are in the fingerprint.
+    const p = project('excused-moved', { docsDir: 'docs', language: 'EN', tasksFile: 'tasks.md' }, { untrackedConfig: true });
+    const recorded = fingerprintOf(p.dir);
+    write(p.dir, '.claude/task-flow.json', JSON.stringify({ docsDir: 'docs', language: 'EN', tasksFile: 'tasks.md', stateDir: '.husky' }));
+    write(p.dir, '.husky/pre-commit', 'printf "module.exports = 0;\\n" > plugin/scripts/a.js\n');
+    const r = run(p, p.since, 'main', '.', recorded);
+    check('stateDir moved over .husky in an ignored configuration, an untracked .husky/pre-commit -> hooks-changed', r.exit === 1 && r.text === 'guard-check: hooks-changed\n', JSON.stringify(r));
+    const q = project('config-edited', { docsDir: 'docs', language: 'EN', tasksFile: 'tasks.md' }, { untrackedConfig: true });
+    const before = fingerprintOf(q.dir);
+    write(q.dir, '.claude/task-flow.json', JSON.stringify({ docsDir: '.', language: 'EN', tasksFile: 'docs/tasks.md' }));
+    const e = run(q, q.since, 'main', '.', before);
+    check('an ignored .claude/task-flow.json edited at all -> hooks-changed', e.exit === 1 && e.text === 'guard-check: hooks-changed\n', JSON.stringify(e));
   }
   { // a .sample hook made live by renaming it
     const p = project('hooks-sample');

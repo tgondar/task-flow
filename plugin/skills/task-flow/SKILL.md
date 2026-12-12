@@ -1281,13 +1281,16 @@ guard-check T<n>: since <sha> branch <name> prefix <p> hooks <hex>
 the line is for — a fresh one for every line (`node "${CLAUDE_PLUGIN_ROOT}/scripts/guard-check.js" --fingerprint`
 prints `guard-check: hooks <hex>`): a hash of git's configuration as your own git reads
 it, the attributes, grafts and replace refs git honours, the hooks folder git would use,
-and every untracked, not-ignored file of the work tree but the run's own (below the
-`stateDir`, and the run's pages and logs below the `docsDir`). A hook, a configuration
+every untracked, not-ignored file of the work tree but the run's own (below the
+`stateDir`, and the run's `.md` pages and logs below the `docsDir`), and the ignore rules
+that decide that list. A hook, a configuration
 entry or an untracked file a hook manager runs, left by the auditor, runs on the next git
 command — a `pre-commit` hook can write the guard out again into the next build's
-commit — and the check compares it first. So the auditor's test runs must leave nothing
-untracked that the project's `.gitignore` does not ignore: a coverage folder or a test
-report that is neither tracked nor ignored changes the fingerprint and stops the run.
+commit — and the check compares it first. So the auditor's work must leave nothing
+untracked that the project's `.gitignore` does not ignore: a coverage folder, a test
+report, an editor's state folder or a local database a test writes, neither tracked nor
+ignored, changes the fingerprint and stops the run; and one such file past 1 MiB keeps
+`--fingerprint` from answering at all.
 If `--fingerprint` itself answers a code instead (`not-a-repo`, `too-large` — a hook or an
 untracked file past 1 MiB, more than 2000 untracked files —, `timeout`, `git-failed`,
 `internal`), no guard check can run: spawn no auditor for it, and the task is not

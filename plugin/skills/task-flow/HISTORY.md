@@ -1046,13 +1046,23 @@ three parts for one run: a planted bug per task (A), a detector for tests that s
   which runGit turns off for itself but the user's git reads, are read as normal git
   reads them (runGit's `realConfig`); a `chmod +x` wakes a hook without a byte changing,
   so mode bits count; and replace refs, grafts and the global attributes file are in.
-  **Limits named, not closed:** files git ignores or keeps outside the repository and its
-  configuration that a hook manager still reads (`~/.config/husky/init.sh`, an ignored
-  `lefthook-local.yml`); programs outside git (a `~/bin/git` or `~/bin/node` that lands on
+  A re-review and an automated review then hid the planted file behind the ignore rules
+  — a line in `info/exclude` (which Claude Code itself writes), the global excludes file,
+  a new `.gitignore` that ignores itself (pytest's `.pytest_cache` trick) — and behind
+  `.claude/task-flow.json`, whose `stateDir` moved over `.husky/` excused it: the ignore
+  sources, every `.gitignore` git ignores and the configuration file with the exclusions
+  it yields are hashed now, every git call of the fingerprint reads configuration as the
+  user's git does, untracked links count by target, and below the `docsDir` only the run's
+  `.md` is excused (a `.json` there may be a tool's configuration).
+  **Limits named, not closed:** files the project itself ignores, or keeps outside the
+  repository and its configuration, that a hook manager still reads
+  (`~/.config/husky/init.sh`, an ignored `lefthook-local.yml`); programs outside git (a `~/bin/git` or `~/bin/node` that lands on
   `PATH`, a background process that plants after the check); a false stop when the
   machine's shared global configuration changes on its own (`git maintenance register`,
-  `gui.recentrepo`, a hook manager rewriting dated hooks on `npm install`) — the stop
-  names no part, since one hash cannot. The 64 MiB cap on the index copy is no longer
+  `gui.recentrepo`, a hook manager rewriting dated hooks on `npm install`), when Claude
+  Code adds a line to `info/exclude` during an auditor, or when an untracked file the
+  project does not ignore changes by itself (an editor's state, a local database) — the
+  stop names no part, since one hash cannot. The 64 MiB cap on the index copy is no longer
   reachable by its test: an index git cannot read stops the fingerprint first.
 - **The run's branch, `--branch` (task #13, 2.5.1).** The same harden pass left one
   Low open: an auditor that commits the planted bug on the run's branch and then moves
