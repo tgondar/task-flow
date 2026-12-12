@@ -1183,10 +1183,13 @@ PR carries the numbers under `## Found`, and the close records them in the row.
   on a branch that took two assertions out: `"branch": "main"` in `state.json`, the
   local `main` moved to the branch's tip, and — a way the harden had not named — a
   tag `feat` at the base (git looks up `refs/tags/` before `refs/heads/`) each gave
-  `removed 0`. Telmo chose a SHA over a name: at the build's start, before any build
-  subagent, the orchestrator writes `assertions base <sha>` — `git merge-base
-  <branches.from> HEAD` — and runs `assertions --branch <name> --base <sha>` from its
-  own context; the command reads the branch as `refs/heads/<name>`, needs the base
+  `removed 0`. Telmo chose a SHA over a name, and — after the review below showed a
+  spec or plan subagent could move `main` or tag it before a build-start record — to
+  take it at the run's start: before any subagent, the orchestrator resolves
+  `branches.from` by its full ref name (`refs/heads/<from>`, `refs/remotes/<from>`,
+  never the bare name git looks up through tags first), creates the run's branch
+  from that SHA, so it forks there by construction, writes `assertions base <sha>`,
+  and runs `assertions --branch <name> --base <sha>` from its own context; the command reads the branch as `refs/heads/<name>`, needs the base
   to be its ancestor (`not-ancestor` otherwise), and no longer opens `state.json`.
   Passing only `--branch` was the cheaper option, but the base would still have
   been a name an agent can move. The close's row on the run's page still measures

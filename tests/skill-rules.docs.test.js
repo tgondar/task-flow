@@ -602,14 +602,18 @@ check('section 8b: step 2 runs metrics.js assertions right before the PR, after 
 // command no longer reads state.json's branch or the configuration's branches.from, which agents
 // write (pointing either at the base, moving the local base ref, or a tag named like the branch all
 // gave `removed 0`). Drop the record, or let the values come from those files again, and it reopens.
-check('section 4a: at the build\'s start, the fork SHA is recorded as `assertions base <sha>` (task #17)',
-  /`assertions base <sha>`/.test(s4a) && /`git merge-base <base> HEAD`/.test(s4a) && /before\s+any\s+build\s+subagent/.test(s4a));
+check('section 2: at a new run\'s start, before any subagent, the base is resolved by full ref name, the branch made from that SHA, and `assertions base <sha>` written (task #17 review)',
+  /before\s+its\s+first\s+subagent/.test(s2) && /`refs\/heads\/<from>`/.test(s2) && /`refs\/remotes\/<from>`/.test(s2)
+  && /[Cc]reate\s+the\s+run's\s+branch\s+from\s+that\s+SHA/.test(s2) && /`assertions base <sha>`/.test(s2));
+check('section 6: the branch is made at the run\'s start from the recorded SHA (task #17 review)',
+  /\*\*Branch\*\*\s+at\s+the\s+run's\s+start\s+\(§2\),\s+from\s+the\s+SHA/.test(s6));
+check('section 4a: the build no longer computes the base (task #17 review)', !/`git merge-base <base> HEAD`/.test(s4a));
 check('section 8b: the assertion count gets the branch and the recorded base from your own context, never state.json or branches.from (task #17)',
   /your\s+own\s+context[^.]*never\s+`state\.json`'s\s+`branch`\s+or\s+the\s+configuration's\s+`branches\.from`/.test(s8b)
   && /`assertions base <sha>`\s+line/.test(s8b));
-check('section 4a: only the first `assertions base` line counts, and a run without one is not measured, never a base asked of git at the PR (task #17 review)',
-  /only\s+the\s+first\s+`assertions base`\s+line\s+counts/.test(s4a)
-  && /run\s+started\s+before\s+this\s+version\s+has\s+no\s+such\s+line[^.]*not\s+measured/.test(s4a));
+check('section 2: only the first `assertions base` line counts, and a run without one is not measured, never a base asked of git at the PR (task #17 review)',
+  /only\s+the\s+first\s+`assertions base`\s+line\s+counts/.test(s2)
+  && /run\s+started\s+before\s+this\s+version\s+has\s+no\s+such\s+line[^.]*not\s+measured/.test(s2));
 check('section 8b: wrong-branch and merged are named beside not-ancestor (task #17 review)',
   /`metrics: not-ancestor assertions`/.test(s8b) && /`wrong-branch`/.test(s8b) && /`merged`/.test(s8b));
 check('section 8b: the assertion count is the code\'s, never an agent\'s', /counted\s+by\s+code,\s+never\s+by\s+an\s+agent/.test(s8b));

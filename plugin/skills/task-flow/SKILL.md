@@ -705,6 +705,21 @@ Then set **`status: "running"`** and start. That field is what the Stop hook rea
 resume, **take in the viewer's answers first** (§3, *Answers from the viewer*): the
 user may have answered while no session was open.
 
+**On a new run, fix where it starts from before its first subagent.** Resolve the
+configuration's `branches.from` by its full ref name — the first of
+`refs/heads/<from>` and `refs/remotes/<from>` that names a commit
+(`git rev-parse --verify --quiet <full name>^{commit}`), else
+`refs/remotes/origin/HEAD` — never by the bare name, which git looks up through tags
+first. Create the run's branch from that SHA (§6), and write `assertions base <sha>`
+on a line of its own into the run's first `_log.md` (the spec's; make it if it is not
+there yet). §8b's assertion count measures from it. No subagent has run yet, so none
+could have moved a ref, made a tag or edited `branches.from` first; and the branch,
+made from that SHA, forks there by construction. Write it once: only the first
+`assertions base` line counts. With no base at all, write none: the count is then not
+measured. A run started before this version has no such line either — its count is
+not measured, and `## Found` says so; a base asked of git when the PR opens would come
+from refs every agent of the run could have moved.
+
 Then, before the first phase — on a new run and on a resume alike — **read the
 project's standing answers** with the one reader:
 
@@ -1274,15 +1289,6 @@ comes only after your shell has read the line. Write no `guard-check prefix` lin
 hard check cannot run, so no task is ticked — red tests (§7 item 1), with the reason
 under `## Found`.
 
-At the same moment, before any build subagent, write `assertions base <sha>` on a line
-of its own: the commit the run's branch came from, the full SHA
-`git merge-base <base> HEAD` prints, `<base>` the configuration's `branches.from`, else
-`refs/remotes/origin/HEAD`. The assertion count of §8b measures from it; a SHA does not
-move, where a ref name an agent can point elsewhere does. Write it once: only the first
-`assertions base` line counts. A run started before this version has no such line, and
-its assertion count is not measured — say so under `## Found`; a base asked of git when
-the PR opens would come from refs every agent of the run could have moved.
-
 Only you write those lines; the auditor's own goes in as `HEAD after`. The log holds a
 `HEAD` of each, and the auditor's, taken as `--since`, puts a bug it committed by
 mistake before the range the script reads. A new `guard-check` line follows only a
@@ -1673,8 +1679,8 @@ depend on it: `background_tasks` comes from Claude Code, not from the measuremen
   like a minor or major, that is a blocker (§7 item 2). Calendar versioning stays
   outside the policy: a calendar project keeps `defaultBump: "calendar"`, and
   `config.js check` refuses a `bumpPolicy` next to it.
-- **Branch** from `branches.from` with the `branches.prefix` before the first
-  commit. **Never merge** into anything in `branches.neverMerge` — that is the
+- **Branch** at the run's start (§2), from the SHA `branches.from` names then, with
+  the `branches.prefix` — before any subagent, so the fork is that SHA. **Never merge** into anything in `branches.neverMerge` — that is the
   user's.
 - **Database migrations are immutable**: never delete or rewrite an existing one.
 - **Positive and negative, on everything.** Every changed behaviour ships at
@@ -1961,7 +1967,7 @@ Closing the run, after the review's Critical and Required findings are fixed:
    `node "${CLAUDE_PLUGIN_ROOT}/scripts/metrics.js" assertions --branch <name> --base <sha>`, run
    right before too, after the branch's last commit (it reads committed work only,
    `<base>...refs/heads/<branch>`), with the run's branch and the SHA of the
-   `assertions base <sha>` line (§4a) — from your own context, as for the guard check;
+   `assertions base <sha>` line (§2) — from your own context, as for the guard check;
    never `state.json`'s `branch` or the configuration's `branches.from`, which agents
    can write. A base that is not the branch's ancestor is
    `metrics: not-ancestor assertions`, a branch git does not list exactly once at the
