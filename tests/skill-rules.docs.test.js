@@ -471,6 +471,18 @@ check('section 4a: the line moves only after a clean answer against it or after 
 check('section 4a: the script runs whatever the auditor reports, a build sent back and a failed loop included (task #14 review)',
   /whatever\s+it\s+reports\s+—\s+a\s+build\s+sent\s+back\s+and\s+a\s+loop\s+that\s+failed\s+included/.test(s4a)
   && /before\s+you\s+spawn\s+anything\s+else\s+for\s+that\s+task/.test(s4a));
+// Task #18: a hook or git config entry the auditor leaves runs on the next git command - a
+// pre-commit hook rode the guard out again into the next builder's commit while the check said
+// clean. The fingerprint before the auditor, compared at the check, and a stop with no more git.
+check('section 4a: the line carries the fingerprint, hooks <hex>, from guard-check.js --fingerprint right before that auditor (task #18)',
+  s4a.includes('guard-check T<n>: since <sha> branch <name> prefix <p> hooks <hex>')
+  && /`<hex>`\s+is\s+what\s+`guard-check\.js --fingerprint`\s+prints\s+right\s+before\s+you\s+spawn\s+the\s+auditor\s+the\s+line\s+is\s+for/.test(s4a));
+check('section 4a: the script gets --hooks <hex> (task #18)', /guard-check\.js" --since <sha> --branch <name> --prefix '<p>' --hooks <hex>/.test(s4a));
+check('section 4a: hooks-changed stops the run in both modes, no other git command, no draft PR (task #18)',
+  /`hooks-changed`/.test(s4a) && /run\s+no\s+other\s+git\s+command/.test(s4a) && /no\s+draft\s+PR/.test(s4a) && /`status: "failed"`/.test(s4a) && /both\s+modes/.test(s4a));
+check('section 0b: a hooks-changed answer is one of auto\'s stops (task #18)', /`hooks-changed`/.test(s0b));
+check('section 4a: after a compaction the fingerprint comes from the line too (task #18)',
+  /compaction\s+or\s+a\s+resume[^.]*`HEAD`,\s+the\s+branch,\s+the\s+place\s+and\s+the\s+fingerprint\s+in\s+the\s+log/.test(s4a));
 check('section 4a: the parallel auditor of 1b, which does not plant, gets neither a line nor a check (task #14 review)',
   /auditor\s+in\s+parallel,\s+which\s+does\s+not\s+plant,\s+gets\s+neither\s+a\s+line\s+nor\s+a\s+check/.test(s4a));
 // Task #15 (and its security review, reproduced): an auditor that moves the repository's .git up,
@@ -491,7 +503,7 @@ check('section 4a: a place holding a quote, backtick, $, backslash or control ch
   && /script's\s+own\s+refusal\s+comes\s+only\s+after\s+your\s+shell\s+has\s+read\s+the\s+line/.test(s4a)
   && /no\s+task\s+is\s+ticked\s+—\s+red\s+tests\s+\(§7\s+item\s+1\)/.test(s4a));
 check('section 4a: the script gets --prefix \'<p>\', quoted (task #15 review)',
-  /guard-check\.js" --since <sha> --branch <name> --prefix '<p>'/.test(s4a) && /in\s+single\s+quotes\s+—\s+a\s+folder\s+name\s+may\s+hold\s+a\s+space/.test(s4a));
+  /guard-check\.js" --since <sha> --branch <name> --prefix '<p>' --hooks <hex>/.test(s4a) && /in\s+single\s+quotes\s+—\s+a\s+folder\s+name\s+may\s+hold\s+a\s+space/.test(s4a));
 check('section 4a: the exit-2 re-run uses the SHA and branch you passed, the log only after a compaction (task #14 review)',
   /exit\s+2[^]*?run\s+it\s+again\s+with\s+the\s+SHA,\s+the\s+branch\s+and\s+the\s+place\s+you\s+passed\s+—\s+after\s+a\s+compaction/.test(s4a));
 check('section 4a: recovery reverts with a new commit and never rewrites history',
@@ -500,7 +512,7 @@ check('section 4a: the failed auditor is a retry, and health.taskRetries does no
   /loop-result --outcome retry/.test(s4a) && /`health\.taskRetries`\s+does\s+not\s+change/.test(s4a));
 check('section 4a: the recovery holds in both modes, the draft PR of 8c included', /both\s+modes[^.]*§8c/.test(s4a));
 check('section 4a: after a compaction or a resume the script runs against the HEAD and the branch in the log, never git\'s current branch',
-  /compaction\s+or\s+a\s+resume[^.]*`HEAD`,\s+the\s+branch\s+and\s+the\s+place\s+in\s+the\s+log[^.]*never\s+git's\s+current\s+branch/.test(s4a));
+  /compaction\s+or\s+a\s+resume[^.]*`HEAD`,\s+the\s+branch,\s+the\s+place\s+and\s+the\s+fingerprint\s+in\s+the\s+log[^.]*never\s+git's\s+current\s+branch/.test(s4a));
 check('section 4a: the script gets --branch, from the orchestrator\'s own context, never from git or state.json (task #13)',
   /guard-check\.js" --since <sha> --branch <name>/.test(s4a) && /own\s+context[^.]*never\s+from\s+`git branch --show-current`,\s+a\s+new\s+`--show-prefix`\s+or\s+`state\.json`/.test(s4a)
   && /prints\)\s+and\s+the\s+run's\s+branch\s+\(§6\)\s+into\s+the\s+plan's\s+`_log\.md`/.test(s4a));

@@ -5,6 +5,18 @@ Every change to `plugin/` raises the `version` in
 (`scripts/check-version.js` checks both in CI). Compare the version `/plugin`
 shows with the top entry to know whether your install is current.
 
+## 2.5.6 — 2026-12-12
+
+- **`guard-check.js` compares git's hooks and configuration before and after the
+  auditor** (§4a, task #18). `guard-check.js --fingerprint` prints a hash of git's
+  effective configuration, `info/attributes` and the hooks folder git would use;
+  the orchestrator writes it on the `guard-check` line (`… hooks <hex>`) right
+  before each auditor and passes it as the new required `--hooks <hex>`. Any change
+  is the new closed code `hooks-changed`, exit 1. Before, a `pre-commit` hook the
+  auditor left passed the check as `clean` and wrote the guard out again into the
+  next build's commit. On `hooks-changed` the run stops in both modes, with no
+  further git command and no draft PR — auto's third stop (§0b).
+
 ## 2.5.5 — 2026-12-12
 
 - **The PR's assertion count takes its range from the orchestrator** (§2, §6,

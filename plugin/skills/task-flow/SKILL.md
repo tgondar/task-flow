@@ -237,8 +237,10 @@ the user comes back, which is the one thing this mode exists to prevent.
   number that was not measured.
 
 Auto mode therefore stops only before any work exists (no configuration, no idea
-artifact), or when a question the loop of §3 could not settle leaves every
-remaining task waiting on it.
+artifact), when a question the loop of §3 could not settle leaves every remaining
+task waiting on it, or when the guard check answers `hooks-changed` (§4a): a hook or
+git's configuration changed under the auditor, and any further git command — the
+draft PR's commit and push included — could run what was left.
 
 ### Auto is not a licence to decide less carefully
 
@@ -650,7 +652,7 @@ independent and waiting for it in series is pure wall-clock:
    doubt, run them in series. The auditor in parallel also **does not plant**: no
    guard is removed from a tree another agent works in. Once N and N+1 are committed,
    and before the next build, write N's `guard-check T<n>:` line into the log (§4a,
-   with the `HEAD` of then) and spawn a new
+   with the `HEAD` and the fingerprint of then) and spawn a new
    `task-flow:security-auditor` only for N's guard check (§4a, from its step 2), with
    `guard-check.js` at the end, recorded with `--task` N. N is ticked only after
    that check passes.
@@ -1267,13 +1269,20 @@ path of this file and "§4a, the guard check".
 
 **Your hard check, after the auditor — in code, and it fails closed.** Before you
 spawn the auditor, write `HEAD` (the full SHA `git rev-parse HEAD` prints) and the
-run's branch (§6) into the plan's `_log.md`, with the project's place in the work tree,
-as one line of exactly this shape — `T<n>` the task's id as the plan writes it, a `D<n>`
-too:
+run's branch (§6) into the plan's `_log.md`, with the project's place in the work tree
+and the fingerprint of git's hooks and configuration, as one line of exactly this shape —
+`T<n>` the task's id as the plan writes it, a `D<n>` too:
 
 ```text
-guard-check T<n>: since <sha> branch <name> prefix <p>
+guard-check T<n>: since <sha> branch <name> prefix <p> hooks <hex>
 ```
+
+`<hex>` is what `guard-check.js --fingerprint` prints right before you spawn the auditor
+the line is for — a fresh one for every line (`node "${CLAUDE_PLUGIN_ROOT}/scripts/guard-check.js" --fingerprint`
+prints `guard-check: hooks <hex>`): a hash of git's effective configuration, the
+`info/attributes` file and the hooks folder git would use. A hook or a configuration
+entry the auditor leaves behind runs on the next git command — a `pre-commit` hook can
+write the guard out again into the next build's commit — and the check compares it.
 
 `<p>` is what `git rev-parse --show-prefix` prints in the project folder, without its
 final `/`, or `.` when it prints nothing (the project is the top of the work tree). Ask
@@ -1302,7 +1311,7 @@ you tick the task or move `buildCursor`**, and before you spawn anything else fo
 task:
 
 ```sh
-node "${CLAUDE_PLUGIN_ROOT}/scripts/guard-check.js" --since <sha> --branch <name> --prefix '<p>'
+node "${CLAUDE_PLUGIN_ROOT}/scripts/guard-check.js" --since <sha> --branch <name> --prefix '<p>' --hooks <hex>
 ```
 
 with the `HEAD` you recorded as `<sha>`, the run's branch (§6) as `<name>`, the
@@ -1325,9 +1334,16 @@ prints fixed words, counts and SHAs, never a path:
   code — `bad-config`, `not-a-repo`, `wrong-branch`, `not-ancestor`, `timeout`,
   `too-large`, `git-failed`, `internal` —, exit 1: **do not go on**. A code means "I don't
   know", and here that is a no too;
+- `guard-check: hooks-changed`, exit 1 — the code `hooks-changed`: a hook or git's
+  configuration changed while the auditor ran. **Stop, in both modes:** run no other git command in the project — no
+  revert, no switch, no commit, no push, so no draft PR either (§8c) — since any of them
+  could run what was left; set `status: "failed"`, write the incident into the log, and
+  tell the user the check found the hooks or git's configuration changed, so they look
+  at `.git/hooks` and the configuration themselves. Never repair it yourself;
 - the usage text on stderr, exit 2 — `--since` missing or not a full SHA, `--branch`
   missing or not a plain branch name, `--prefix` missing or not a place (`.`, or folder
-  names joined by `/`), or `--project-dir` not a folder —: not `clean` either, so the
+  names joined by `/`), `--hooks` missing or not 64 lower-case hex, or `--project-dir`
+  not a folder —: not `clean` either, so the
   task does not go on; run it again with the SHA, the branch and the place you passed —
   after a compaction, those of that task's last `guard-check` line.
 
@@ -1358,7 +1374,7 @@ revert, a `dirty` the restore does not clear, a revert that conflicts — leaves
 task unticked: it is red tests (§7 item 1).
 
 After a compaction or a resume in the middle of a guard check, run the script against
-the `HEAD`, the branch and the place in the log — the last `guard-check T<n>:` line of that task,
+the `HEAD`, the branch, the place and the fingerprint in the log — the last `guard-check T<n>:` line of that task,
 never a `HEAD` written under other words (the auditor's `HEAD after`, a build's) — before
 anything else, never git's current branch. With no `guard-check T<n>:` line of that task
 in the log — it was not written before the auditor was spawned —

@@ -1018,6 +1018,21 @@ three parts for one run: a planted bug per task (A), a detector for tests that s
   commits and of `HEAD`'s root tree, not of the subtrees `status`, `diff` and `log`
   read, so rewriting a shared subtree object hides a staged planted file from the
   whole check and from every local diff (reproduced by the review).
+- **Hooks and git's configuration, `--hooks` (task #18, 2.5.6).** The security review of
+  task #13 noted that a hook the auditor leaves runs later: measured, a `pre-commit` hook
+  that writes the guard out again and `git add`s it passed the check as `clean`, then rode
+  into the next build's commit, which no check reads as `non-test`. Telmo chose a
+  fingerprint over turning hooks off for the orchestrator's own commands (that leaves the
+  next build's commit, the case measured, and the project's own hooks off) and over
+  accepting it: `guard-check.js --fingerprint` hashes git's effective configuration
+  (`config --list`: the repository's, its includes and the user's global one), the
+  `info/attributes` file and every entry of the hooks folder git would use; the
+  orchestrator writes it on the line right before each auditor and the check compares it
+  first — `hooks-changed` is the whole answer. Only a hash leaves; a hooks folder past 256
+  entries or a file past 1 MiB is `too-large`. On `hooks-changed` the run stops in both
+  modes, with no further git command and no draft PR, Telmo's choice too: the draft PR's
+  commit and push would run what was left, and turning `core.hooksPath` off for them would
+  not stop a planted filter driver, alias or include. It is auto's third stop (§0b).
 - **The run's branch, `--branch` (task #13, 2.5.1).** The same harden pass left one
   Low open: an auditor that commits the planted bug on the run's branch and then moves
   `HEAD` to a fresh branch at `<sha>` (`checkout -b`), or detaches it, gets `clean` —

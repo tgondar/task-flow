@@ -2,7 +2,8 @@
 // The orchestrator's hard check after a security auditor's guard check (spec 261206 FR-009,
 // FR-010; SKILL.md §4a):
 //
-//   node plugin/scripts/guard-check.js --since <sha> --branch <name> --prefix <path|.> [--project-dir <dir>]
+//   node plugin/scripts/guard-check.js --since <sha> --branch <name> --prefix <path|.> --hooks <hex> [--project-dir <dir>]
+//   node plugin/scripts/guard-check.js --fingerprint [--project-dir <dir>]
 //
 // Why it exists. The guard check removes a guard from the code on purpose - a planted bug -
 // to see whether a test fails. If the auditor puts it back by hand, or forgets one, or
@@ -30,6 +31,9 @@
 //      discovers from the project folder (`ownWorkTree`), and is the project folder where it was
 //      when the orchestrator recorded `--prefix` before the auditor (task #15: a .git moved up,
 //      down or into the project, with a clean copy laid out there, is `not-a-repo`);
+//   1a. `rev-parse --git-path hooks --git-path info/attributes` and `config --list -z`: are git's
+//      hooks and configuration what `--fingerprint` printed before the auditor (task #18; any
+//      change is `hooks-changed` and the whole answer: it would run on the next git command);
 //   1b. `rev-parse HEAD --symbolic-full-name HEAD`, then `for-each-ref refs/heads/`: is HEAD
 //      the run's branch, `refs/heads/<name>`, at the commit that branch is listed at (task #13)? A bug committed on the run's branch ships with its PR; an auditor that then
 //      moves HEAD to a fresh branch at <since>, or detaches it, leaves a tree where every question
@@ -68,18 +72,25 @@
 // file names are chosen by whoever wrote the commits, and the output reaches the model. The
 // only things that leave are counts and SHAs re-checked against the closed shape.
 
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { loadConfig } = require('./config.js');
 const { runGit, isTestPath, isSafeRef } = require('./metrics.js');
 
-const USAGE = 'usage: guard-check.js --since <sha> --branch <name> --prefix <path|.> [--project-dir <dir>]\n';
+const USAGE = 'usage: guard-check.js --since <sha> --branch <name> --prefix <path|.> --hooks <hex> [--project-dir <dir>]\n       guard-check.js --fingerprint [--project-dir <dir>]\n';
 /** A full object name, SHA-1 or SHA-256, lower case: the only shape --since takes, checked
  *  before any git runs, so `-x`, `HEAD~1` or a short name never reach git; and the only
  *  shape a SHA read back from git may have to be printed. */
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const FLAGS = new Set(['--since', '--branch', '--prefix', '--project-dir']);
+const FLAGS = new Set(['--since', '--branch', '--prefix', '--hooks', '--project-dir']);
+/** --hooks: what `--fingerprint` printed before the auditor started, a SHA-256 in lower-case hex. */
+const HOOKS = /^[0-9a-f]{64}$/;
+/** The fingerprint's bounds: a hooks folder past this many entries, or a hook or attributes file
+ *  past this size, is too-large - read whole, it could outrun every timeout, so the check fails closed. */
+const MAX_HOOK_ENTRIES = 256;
+const MAX_HOOK_BYTES = 1024 * 1024;
 /** One folder name of --prefix: not empty, not `.` or `..`, no separator, drive colon, control,
  *  format (bidi) or line-separator character, and no quote, backtick or `$`. This cannot protect
  *  the shell that started the script - that shell has read the line before this runs - so §4a has
@@ -110,7 +121,8 @@ function parseArgs(argv) {
     if (!FLAGS.has(flag) || given.has(flag) || typeof value !== 'string') return null;
     given.set(flag, value);
   }
-  return given.has('--since') && SHA.test(given.get('--since')) && isSafeRef(given.get('--branch')) && isPlace(given.get('--prefix')) ? given : null;
+  return given.has('--since') && SHA.test(given.get('--since')) && isSafeRef(given.get('--branch')) && isPlace(given.get('--prefix'))
+    && HOOKS.test(given.get('--hooks') || '') ? given : null;
 }
 
 /** As metrics.js's CLI: --project-dir, else CLAUDE_PROJECT_DIR, else the cwd; an explicit
@@ -243,8 +255,61 @@ function nonTestCommits(out) {
   return found;
 }
 
+/** What runs, or changes how git behaves, on the git commands after the check (task #18), as one
+ *  SHA-256: `{ hex }` or `{ code }`. The auditor can leave a hook (`.git/hooks/pre-commit` that writes
+ *  the guard out again and `git add`s it rode into the next builder's commit - measured: the check
+ *  said clean), point `core.hooksPath` elsewhere, add an `include.path`, a filter driver or an
+ *  alias, or edit the user's global config. So the fingerprint holds git's effective config (`config
+ *  --list -z`: every scope git reads here - the repository's, its includes, the user's global one;
+ *  the system one is off in runGit, and the -c values runGit passes are the same every time), the
+ *  `info/attributes` file, and every entry of the hooks folder git would use (`--git-path hooks`,
+ *  which follows core.hooksPath): its name, its kind, a link's target text and a file's content.
+ *  Only the hash leaves, never a path or a byte. A broken read is an error (internal): no guess. */
+function fingerprint(projectDir) {
+  const where = gitIn(projectDir, ['rev-parse', '--git-path', 'hooks', '--git-path', 'info/attributes']);
+  if (where.reason) return { code: where.reason === 'git-failed' ? 'not-a-repo' : gitCode(where.reason) };
+  const [hooksRel, attributesRel, end, ...more] = where.out.split('\n');
+  if (end !== '' || more.length || !hooksRel || !attributesRel) return { code: 'git-failed' };
+  const config = gitIn(projectDir, ['config', '--list', '-z']);
+  if (config.reason) return { code: gitCode(config.reason) };
+  const hash = crypto.createHash('sha256');
+  const add = (...parts) => { for (const part of parts) { hash.update(String(part)); hash.update('\0'); } };
+  let tooLarge = false; // set before the throw that ends the read, so no error object is ever looked at
+  const contentOf = (file) => {
+    if (fs.statSync(file).size > MAX_HOOK_BYTES) { tooLarge = true; throw new Error(); }
+    return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  };
+  try {
+    add('config', config.out);
+    const attributes = path.resolve(projectDir, attributesRel);
+    add('attributes', fs.existsSync(attributes) && fs.statSync(attributes).isFile() ? contentOf(attributes) : 'absent');
+    const hooks = path.resolve(projectDir, hooksRel);
+    if (!fs.existsSync(hooks)) add('hooks', 'absent');
+    else if (!fs.statSync(hooks).isDirectory()) add('hooks', 'not-a-folder');
+    else {
+      const names = fs.readdirSync(hooks).sort();
+      if (names.length > MAX_HOOK_ENTRIES) return { code: 'too-large' };
+      add('hooks', names.length);
+      for (const name of names) {
+        const entry = path.join(hooks, name);
+        const link = fs.lstatSync(entry);
+        const target = link.isSymbolicLink() ? fs.readlinkSync(entry) : '';
+        let kind = 'other';
+        let content = '';
+        let followed = null;
+        try { followed = fs.statSync(entry); } catch { kind = 'broken'; }
+        if (followed && followed.isFile()) { kind = 'file'; content = contentOf(entry); } else if (followed && followed.isDirectory()) kind = 'folder';
+        add(name, link.isSymbolicLink() ? `link:${target}` : 'entry', kind, content);
+      }
+    }
+  } catch {
+    return { code: tooLarge ? 'too-large' : 'internal' };
+  }
+  return { hex: hash.digest('hex') };
+}
+
 /** The answer's lines (without the `guard-check: ` prefix) for a checked since, branch and folder. */
-function check(projectDir, since, branch, recordedPrefix) {
+function check(projectDir, since, branch, recordedPrefix, recordedHooks) {
   const loaded = loadConfig(projectDir);
   if (!loaded.ok) return ['bad-config'];
 
@@ -264,6 +329,11 @@ function check(projectDir, since, branch, recordedPrefix) {
   // closed, and no folding lets a look-alike name through (see ownWorkTree). Only compared, never
   // passed to git.
   if ((prefix === '' ? '.' : prefix.slice(0, -1)) !== recordedPrefix) return ['not-a-repo'];
+  // Hooks and config as they were before the auditor (task #18), before anything else is trusted:
+  // a change here is what would run on the next git command, so it is the whole answer.
+  const now = fingerprint(projectDir);
+  if (now.code) return [now.code];
+  if (now.hex !== recordedHooks) return ['hooks-changed'];
   const excused = excusedPrefixes(projectDir, prefix, [loaded.config.docsDir, loaded.config.stateDir]);
 
   const ref = `refs/heads/${branch}`;
@@ -331,14 +401,30 @@ function check(projectDir, since, branch, recordedPrefix) {
   return lines.length ? lines : ['clean'];
 }
 
+/** `--fingerprint [--project-dir <dir>]`: the line `guard-check: hooks <hex>`, exit 0, for the
+ *  orchestrator to record before it spawns an auditor; a closed code, exit 1; else the usage. */
+function fingerprintCommand(rest) {
+  const given = new Map();
+  for (let i = 0; i < rest.length; i += 2) {
+    if (rest[i] !== '--project-dir' || given.has(rest[i]) || typeof rest[i + 1] !== 'string') return { exit: 2, text: USAGE };
+    given.set(rest[i], rest[i + 1]);
+  }
+  const projectDir = projectDirOf(given);
+  if (projectDir === null) return { exit: 2, text: USAGE };
+  if (!loadConfig(projectDir).ok) return { exit: 1, text: 'guard-check: bad-config\n' };
+  const result = fingerprint(projectDir);
+  return result.hex ? { exit: 0, text: `guard-check: hooks ${result.hex}\n` } : { exit: 1, text: `guard-check: ${result.code}\n` };
+}
+
 /** The whole command: `{ exit, text }`, exit 2 meaning `text` is the usage for stderr. Never
  *  throws; any failure is `internal` and exit 1. */
 function guardCheck(argv) {
   try {
     const given = Array.isArray(argv) ? parseArgs(argv) : null;
     const projectDir = given ? projectDirOf(given) : null;
+    if (Array.isArray(argv) && argv[0] === '--fingerprint') return fingerprintCommand(argv.slice(1));
     if (!given || projectDir === null) return { exit: 2, text: USAGE };
-    const lines = check(projectDir, given.get('--since'), given.get('--branch'), given.get('--prefix'));
+    const lines = check(projectDir, given.get('--since'), given.get('--branch'), given.get('--prefix'), given.get('--hooks'));
     return { exit: lines[0] === 'clean' ? 0 : 1, text: lines.map((l) => `guard-check: ${l}\n`).join('') };
   } catch {
     return { exit: 1, text: 'guard-check: internal\n' };
