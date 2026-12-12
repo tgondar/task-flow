@@ -5,6 +5,17 @@ Every change to `plugin/` raises the `version` in
 (`scripts/check-version.js` checks both in CI). Compare the version `/plugin`
 shows with the top entry to know whether your install is current.
 
+## 2.5.4 — 2026-12-11
+
+- **`isTestPath`: a folder ending in `Tests` counts only with a dot before its
+  word** (task #16). A test folder is `test`, `tests`, `Tests`, `__tests__` or a
+  .NET test project's `<name>.<Word>Tests` (`Foo.Tests`, `Foo.UnitTests`).
+  Before, any folder ending in `Tests` counted, so production code in a folder
+  like `ABTests/` read as tests: a commit there passed `guard-check.js`, and its
+  assertion lines were counted. All 18 such folders in the configured projects
+  still match. A bare `UnitTests/` or `IntegrationTests/` is code now, which the
+  guard check refuses — the safe side.
+
 ## 2.5.3 — 2026-12-11
 
 - **`guard-check.js` pins the project's place in the work tree** (§4a, task #15).

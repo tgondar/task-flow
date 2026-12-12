@@ -61,11 +61,13 @@ const plant = (p) => write(p.dir, 'plugin/scripts/a.js', 'module.exports = 0; //
 
 // --- test-path classification: names that look like tests and are not ------------------------
 
-for (const name of ['plugin/scripts/Test/a.js', 'plugin/scripts/contests/a.js', 'plugin/scripts/latest.py', 'plugin/scripts/a.test', 'plugin/TESTS/a.js', 'plugin/scripts/tests.js', 'plugin/scripts/a.js.test']) {
+for (const name of ['plugin/scripts/Test/a.js', 'plugin/scripts/contests/a.js', 'plugin/scripts/latest.py', 'plugin/scripts/a.test', 'plugin/TESTS/a.js', 'plugin/scripts/tests.js', 'plugin/scripts/a.js.test', 'plugin/scripts/ABTests/a.js', 'plugin/UnitTests/a.js']) {
   const p = project(`name-${failures.length + passed}`);
   write(p.dir, name, 'x\n');
   commitAll(p.dir, 'c');
-  check(`a commit adding ${name} counts as non-test`, fails(run(p)));
+  // the reason pinned, not just "some failure": a fixture that broke into git-failed would pass `fails`
+  const r = run(p);
+  check(`a commit adding ${name} counts as non-test`, r.exit === 1 && r.text.startsWith('guard-check: non-test '), JSON.stringify(r));
 }
 
 // --- history: amend, rewritten, merges, root ------------------------------------------------

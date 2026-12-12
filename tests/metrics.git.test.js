@@ -112,10 +112,21 @@ const TEST_PATHS = [
   'tests/a.test.js', 'test/x.js', 'lib/__tests__/c.js', 'lib/b.spec.ts', 'src/a.test.js',
   'Solarc.Automation.Tests/A.cs', 'poc/host-probe/HostProbe.Tests/B.cs', 'Foo.UnitTests/C.cs', 'src/Foo.IntegrationTests/D.cs', 'Tests/E.cs',
   'src/test_x.py', 'test_y.py', 'x_test.py', 'pkg/x_test.go',
+  // task #16: every folder ending in `Tests` measured in the configured projects (FleetManager,
+  // motivo360, omi, serviceRent, solarc2026) - 17 `Name.XxxTests` and one bare `Tests`
+  'Application.FunctionalTests/A.cs', 'Application.UnitTests/A.cs', 'Domain.UnitTests/A.cs',
+  'Infrastructure.IntegrationTests/A.cs', 'Web.AcceptanceTests/A.cs', 'poc/HostProbe.Tests/A.cs',
+  'Motivo360.Agent.Tests/A.cs', 'Motivo360.Api.IntegrationTests/A.cs', 'Motivo360.Api.Tests/A.cs',
+  'Motivo360.Domain.Tests/A.cs', 'Motivo360.KbIngestion.Tests/A.cs', 'Prumo.Api.Tests/A.cs',
+  'ServiceRent.Core.Tests/A.cs', 'Solarc.Data.Tests/A.cs', 'Solarc.Web.Tests/A.cs', 'SolarcLogic.Tests/A.cs',
 ];
 const CODE_PATHS = [
   'src/a.js', 'src/Testsuite/a.js', 'src/contest_x.py', 'src/attest.go', 'src/latest.py',
   'src/FooTests.cs', 'src/contests/a.js', 'src/testing/a.js', 'src/x_test.js', 'src/test_x.go', 'src/a.test',
+  // task #16: a folder ending in `Tests` with no dot before the word is production code
+  'src/ABTests/a.js', 'src/features/SpeedTests/b.ts', 'UnitTests/c.cs', 'IntegrationTests/d.cs', 'src/.Tests/e.js',
+  // only ASCII letters and digits between the dot and `Tests`, and the segment's own end (no `m` flag)
+  'src/Foo.A_BTests/a.cs', 'src/Foo.A-BTests/a.cs', 'src/x.Tests\ny/a.cs',
 ];
 check('isTestPath: every test path is a test', TEST_PATHS.every(isTestPath), TEST_PATHS.filter((f) => !isTestPath(f)).join(', '));
 check('isTestPath: no code path is a test', !CODE_PATHS.some(isTestPath), CODE_PATHS.filter(isTestPath).join(', '));

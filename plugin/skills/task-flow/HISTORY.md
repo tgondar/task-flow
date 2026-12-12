@@ -1130,6 +1130,24 @@ PR carries the numbers under `## Found`, and the close records them in the row.
   `*_test.go`) now count. A second classifier for B would have given "is this a test
   file" two answers; `guard-check.js` asks the same one. Python and Go are their
   languages' conventions, not measured in any configured project.
+- **The `Tests` suffix needs a dot before its word (task #16, 2.5.4).** The harden pass
+  noted that "ends in `Tests`" also takes production code: a feature folder like
+  `ABTests/` or `SpeedTests/` read as tests, so a planted commit there passed
+  `guard-check.js` and its assertions were counted. All 18 such folders in the
+  configured projects (FleetManager, motivo360, omi, serviceRent, solarc2026) are
+  `Name.XxxTests` or a bare `Tests`, so Telmo chose `test`/`tests`/`Tests`/`__tests__`
+  or `<name>.<Word>Tests`. A bare `UnitTests/` or `IntegrationTests/` is code now: the
+  guard check refuses commits there (closed) and the assertion count leaves them out.
+  The alternative, a project file required in the folder, would have made the one
+  classifier read the tree instead of the path, and its security review showed it
+  would not help: a NEW `Evil.Tests/` folder an agent adds inside a production .NET
+  project ships in production (the SDK compiles every `.cs` under the project folder),
+  with or without a project file of its own, while every path rule calls it a test —
+  reproduced, older than this change. A path alone cannot tell; the fix belongs in
+  `guard-check.js` (a test folder that did not exist at `<since>` is not one). Also
+  left: a production folder named like `Foo.ABTests` still counts, and bare
+  `UnitTests/`, Xcode's `MyAppTests/`, `Foo_Tests/` or `Foo-Tests/` are code now (none
+  in the configured projects; add an exact name if one appears, never `Tests$` again).
 - **Fixed patterns, comments out, raw counts.** `ASSERTION_PATTERNS` is a named
   constant at the top of `metrics.js` — the idea's list plus `Expect` and `Verify(`,
   measured in the FleetManager (Playwright for .NET, Moq) — and a project cannot
