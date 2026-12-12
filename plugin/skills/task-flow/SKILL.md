@@ -1267,7 +1267,13 @@ auditor has run, §1b's in parallel included — and write it into the plan's `_
 a line of its own, `guard-check prefix <p>`; every `guard-check T<n>:` line copies it
 from there, never asked again — an auditor that moved the repository's `.git` would by
 then have changed git's answer, and the copy is what catches it. A run started before
-this version asks git once, for its next `guard-check` line, and copies that. A `<p>`
+this version asks git once, for its next `guard-check` line, and copies that. At the
+same moment, before any build subagent, write `assertions base <sha>` on a line of its
+own: the commit the run's branch came from, the full SHA `git merge-base <base> HEAD`
+prints, `<base>` the configuration's `branches.from`, else `refs/remotes/origin/HEAD`.
+The assertion count of §8b measures from it; a SHA does not move, where a ref name an
+agent can point elsewhere does. A run started before this version asks git for it once,
+right before that count. A `<p>`
 holding a quote (`'` or `"`), a backtick, a `$`, a `\` or a control character never
 goes into a command: folder names are the repository's, and the script's own refusal
 comes only after your shell has read the line. Write no `guard-check prefix` line; the
@@ -1863,13 +1869,13 @@ confident wrong page rather than an error.
   The assertion count is not one of these facts: the code measures it (§8b), and
   a `health.assertions` is ignored.
 - **`branch`** — the run's branch (§6), written with the other fields of a phase
-  boundary once the branch exists (§8b). The measurement needs it: the close's
-  `code` block and the assertion count (`metrics.js assertions`, §8b) both read
-  `<base>...<branch>` from git, the base being `branches.from` when the
-  configuration has it, else the clone's local `origin/HEAD`
-  (`refs/remotes/origin/HEAD`, read without the network). Without a `branch`, both
-  are `null` and the command prints `metrics: no-branch assertions`.
-  The field is untrusted (a cloned repository writes its own `state.json`): a value
+  boundary once the branch exists (§8b). The close's measurement needs it: its
+  `code` and `assertions` blocks read `<base>...<branch>` from git, the base being
+  `branches.from` when the configuration has it, else the clone's local
+  `origin/HEAD` (`refs/remotes/origin/HEAD`, read without the network). Without a
+  `branch`, both are `null`. Those blocks are information on the run's page; the
+  PR's assertion count (`metrics.js assertions`, §8b) never reads this field, since
+  agents can write it. The field is untrusted (a cloned repository writes its own `state.json`): a value
   outside a plain ref's shape is `bad-ref`, refused before git runs, and nothing
   of it is ever printed.
 - **`paperclipIssueId`** — the paperclip issue a paperclip run was handed to, written
@@ -1949,9 +1955,13 @@ Closing the run, after the review's Critical and Required findings are fixed:
    before: it writes nothing and prints the block for `## Changed` — tokens and
    duration per phase, the orchestrator's own tokens, the total and the review
    rounds, never money. Its assertion count comes from
-   `node "${CLAUDE_PLUGIN_ROOT}/scripts/metrics.js" assertions --slug <run>`, run
+   `node "${CLAUDE_PLUGIN_ROOT}/scripts/metrics.js" assertions --branch <name> --base <sha>`, run
    right before too, after the branch's last commit (it reads committed work only,
-   `<base>...<branch>`, §8): it writes nothing and prints
+   `<base>...refs/heads/<branch>`), with the run's branch and the SHA of the
+   `assertions base <sha>` line (§4a) — from your own context, as for the guard check;
+   never `state.json`'s `branch` or the configuration's `branches.from`, which agents
+   can write, and a base that is not the branch's ancestor is
+   `metrics: not-ancestor assertions`: it writes nothing and prints
    `assertions: removed <n>, added <n>, files <n>` — the assertion lines the branch
    took out of, and put into, test files that already existed on its base, counted
    by code, never by an agent — or one `metrics: <code> assertions` line when it

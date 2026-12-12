@@ -5,6 +5,20 @@ Every change to `plugin/` raises the `version` in
 (`scripts/check-version.js` checks both in CI). Compare the version `/plugin`
 shows with the top entry to know whether your install is current.
 
+## 2.5.5 — 2026-12-12
+
+- **The PR's assertion count takes its range from the orchestrator** (§4a, §8b,
+  task #17). `metrics.js assertions --branch <name> --base <sha>` replaces
+  `--slug <run>`. The orchestrator records the fork SHA as `assertions base <sha>`
+  in the plan's `_log.md` at the build's start (`git merge-base <branches.from>
+  HEAD`), and passes it and the run's branch from its own context. The command
+  reads the branch as `refs/heads/<name>`, needs the base to be its ancestor (else
+  `metrics: not-ancestor assertions`), and no longer reads `state.json` or
+  `branches.from`. Before, an agent writing `"branch": "main"` into `state.json`,
+  moving the local base ref to the branch's tip, or adding a tag named like the
+  branch at the base got `removed 0` over a branch that took assertions out. The
+  close's own row on the run's page is unchanged.
+
 ## 2.5.4 — 2026-12-11
 
 - **`isTestPath`: a folder ending in `Tests` counts only with a dot before its

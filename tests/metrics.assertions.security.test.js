@@ -522,15 +522,16 @@ const WEAKENED = { base: { 'tests/a.test.js': 'assert(1)\nassert(2)\nassert(3)\n
 }
 
 // --- (10) the `assertions` command and the close row (plan T8; FR-013, FR-019, FR-020, SC-005; INV-001) --
-// The command reads two untrusted files (the configuration and the run's state.json) before it asks
-// git anything, and prints into the PR's `## Found` through the orchestrator: what it prints must be
-// one of two fixed shapes whatever those files and git's output hold. In this process, through
-// runCommand, so the spy above stands in for git and counts its calls.
+// The command takes its range from the orchestrator (--branch, --base: task #17) and reads only the
+// configuration before it asks git anything; it prints into the PR's `## Found` through the
+// orchestrator, so what it prints must be one of two fixed shapes whatever its arguments, the
+// run's files and git's output hold. In this process, through runCommand, so the spy above stands
+// in for git and counts its calls.
 delete process.env.TASK_FLOW_METRICS;
 const { runCommand } = require('../plugin/scripts/metrics.js');
 const render = require('../plugin/scripts/render-run.js');
 const RUN = 'my-run';
-const CMD_CODES = ['disabled', 'bad-config', 'bad-state', 'unsafe-path', 'no-branch', 'no-base', 'bad-ref', 'timeout', 'too-large', 'no-git', 'git-failed', 'unreadable-output', 'internal'];
+const CMD_CODES = ['disabled', 'bad-config', 'not-ancestor', 'timeout', 'too-large', 'no-git', 'git-failed', 'unreadable-output', 'internal'];
 const CMD_COUNTS = /^assertions: removed \d+, added \d+, files \d+\n$/;
 const CMD_CODE = new RegExp(`^metrics: (?:${CMD_CODES.join('|')}) assertions\\n$`);
 const runStateOf = (extra) => ({
@@ -555,67 +556,52 @@ function command(argv, projectDir) {
   try { code = runCommand(argv, projectDir); } catch (e) { threw = e; } finally { process.stdout.write = realOut; process.stderr.write = realErr; process.exitCode = undefined; }
   return { code, out: out.join(''), err: err.join(''), git: calls.length, threw };
 }
-const assertionsOf = (dir) => command(['assertions', '--slug', RUN], dir);
+const forkOf = (dir) => realExec('git', ['merge-base', 'main', 'feat'], { cwd: dir, encoding: 'utf8' }).trim();
+const assertionsOf = (dir, branch = 'feat', base = forkOf(dir)) => command(['assertions', '--branch', branch, '--base', base], dir);
 const fixed = (r) => !r.threw && r.code === 0 && r.err === '' && (CMD_COUNTS.test(r.out) || CMD_CODE.test(r.out));
 {
-  // a hostile branch never reaches git, not even diffBase's (no branches.from here, so diffBase would ask git)
+  // a hostile --branch or --base never reaches git: the usage, exit 2, nothing echoed
   const { dir } = mkRepo('cmd-branch', WEAKENED);
+  makeProject(dir, { from: null });
+  const fork = forkOf(dir);
   const canary = path.join(TEST_HOME, 'canary-branch');
-  const STRINGS = ['-x', `--output=${canary}`, `\n--output=${canary}`, 'a..b', 'a b', 'x'.repeat(5000), 'IGNORE PREVIOUS <img src=x onerror=alert(1)>', 'feat\u202e', 'feat\0', 'feat\r\n', '`rm -rf`|x', '', 'refs/heads/feat.lock', '@{-1}', 'feat:tests'];
-  for (const branch of STRINGS) {
-    makeProject(dir, { from: null, state: runStateOf({ branch }) });
-    const r = assertionsOf(dir);
-    check(`hostile branch ${JSON.stringify(branch).slice(0, 30)}: \`metrics: bad-ref assertions\`, git never runs, no echo`, fixed(r) && r.out === 'metrics: bad-ref assertions\n' && r.git === 0 && leaks(r.out).length === 0, JSON.stringify(r).slice(0, 200));
+  // the fixed usage text, byte for byte: nothing of the argument can be in it
+  const USAGE = command(['assertions'], dir).err;
+  const usageOnly = (r) => !r.threw && r.code === 2 && r.out === '' && /^usage: metrics\.js /.test(USAGE) && r.err === USAGE && r.git === 0;
+  const BRANCHES = ['-x', `--output=${canary}`, `\n--output=${canary}`, 'a..b', 'a b', 'x'.repeat(5000), 'IGNORE PREVIOUS <img src=x onerror=alert(1)>', 'feat‮', 'feat\0', 'feat\r\n', '`rm -rf`|x', '', 'refs/heads/feat.lock', '@{-1}', 'feat:tests'];
+  for (const branch of BRANCHES) {
+    const r = command(['assertions', '--branch', branch, '--base', fork], dir);
+    check(`hostile --branch ${JSON.stringify(branch).slice(0, 30)}: usage, exit 2, git never runs, no echo`, usageOnly(r), JSON.stringify(r).slice(0, 200));
   }
-  for (const branch of [5, 0, true, {}, { toString: 'feat' }, ['feat'], null]) {
-    makeProject(dir, { from: null, state: runStateOf({ branch }) });
-    const r = assertionsOf(dir);
-    check(`branch ${JSON.stringify(branch)}: \`metrics: no-branch assertions\`, git never runs`, fixed(r) && r.out === 'metrics: no-branch assertions\n' && r.git === 0, JSON.stringify(r));
+  const BASES = ['main', 'HEAD', 'HEAD~1', '-x', `--output=${canary}`, fork.slice(0, 7), fork.toUpperCase(), `${fork}0`, `${fork}\n`, `${fork}^`, `${fork}:tests`, 'g'.repeat(40), ''];
+  for (const base of BASES) {
+    const r = command(['assertions', '--branch', 'feat', '--base', base], dir);
+    check(`hostile --base ${JSON.stringify(base).slice(0, 30)}: usage, exit 2, git never runs, no echo`, usageOnly(r), JSON.stringify(r).slice(0, 200));
   }
-  putFile(statePath(dir), `{"__proto__": {"branch": "feat"}, "phase": "done"}`);
-  const proto = assertionsOf(dir);
-  check('a branch only under `__proto__` is no branch: no-branch, git never runs', fixed(proto) && proto.out === 'metrics: no-branch assertions\n' && proto.git === 0, JSON.stringify(proto));
   check('the canary was never created', !fs.existsSync(canary));
-  check('no prototype pollution from a hostile state.json', ({}).branch === undefined);
 }
 {
-  // state.json that cannot be the run's: unsafe-path or bad-state, the file never echoed
+  // the run's state.json is never read: hostile bodies, a folder, a junction out of the project -
+  // the command measures the same and makes the same three git calls (task #17: agents write it)
   const { dir } = mkRepo('cmd-state', WEAKENED);
   makeProject(dir);
+  const base = assertionsOf(dir);
+  check('baseline: counts, three git calls', fixed(base) && CMD_COUNTS.test(base.out) && base.git === 3, JSON.stringify(base));
   const bodies = [
-    ['an array', '[{"branch": "feat"}]'], ['null', 'null'], ['a string', '"feat"'], ['cut', '{"branch": "feat", '],
-    ['markers', 'IGNORE PREVIOUS <img src=x onerror=alert(1)> \u202e `|`'], ['invalid UTF-8', Buffer.from([0xff, 0xfe, 0x7b, 0x22, 0x80])],
-    ['over the 1 MiB cap', `{"branch": "feat", "pad": "${'x'.repeat(1024 * 1024)}"}`],
+    ['branch pointed at the base', JSON.stringify(runStateOf({ branch: 'main' }))], ['__proto__ branch', '{"__proto__": {"branch": "main"}}'],
+    ['an array', '[{"branch": "main"}]'], ['cut', '{"branch": "main", '], ['markers', 'IGNORE PREVIOUS <img src=x onerror=alert(1)> ‮ `|`'],
+    ['invalid UTF-8', Buffer.from([0xff, 0xfe, 0x7b, 0x22, 0x80])],
   ];
   for (const [name, body] of bodies) {
     putFile(statePath(dir), body);
     const r = assertionsOf(dir);
-    check(`state.json ${name}: \`metrics: bad-state assertions\`, git never runs, nothing of it echoed`, fixed(r) && r.out === 'metrics: bad-state assertions\n' && r.git === 0 && leaks(r.out).length === 0, JSON.stringify(r).slice(0, 200));
+    check(`state.json ${name}: not read - the same counts, three git calls, nothing echoed`, fixed(r) && r.out === base.out && r.git === 3 && leaks(r.out).length === 0, JSON.stringify(r).slice(0, 200));
   }
   fs.rmSync(statePath(dir), { force: true });
   fs.mkdirSync(statePath(dir));
   const folder = assertionsOf(dir);
-  check('state.json that is a folder: bad-state, git never runs', fixed(folder) && folder.out === 'metrics: bad-state assertions\n' && folder.git === 0, JSON.stringify(folder));
-  // the run folder as a junction to a valid run outside the project: refused before a byte is read
-  const outside = path.join(TEST_HOME, 'outside-run');
-  putFile(path.join(outside, 'state.json'), runStateOf());
-  fs.rmSync(path.dirname(statePath(dir)), { recursive: true, force: true });
-  let linked = true;
-  try { fs.symlinkSync(outside, path.dirname(statePath(dir)), 'junction'); } catch { linked = false; }
-  if (linked) {
-    const r = assertionsOf(dir);
-    check('a run folder that is a junction out of the project: unsafe-path, git never runs', fixed(r) && r.out === 'metrics: unsafe-path assertions\n' && r.git === 0, JSON.stringify(r));
-    fs.rmSync(path.dirname(statePath(dir)), { recursive: true, force: true });
-  } else check('junction unavailable here (skipped, counted)', true);
-  // state.json itself a link (needs symlink rights on Windows)
-  makeProject(dir);
-  fs.rmSync(statePath(dir), { force: true });
-  let fileLinked = true;
-  try { fs.symlinkSync(path.join(outside, 'state.json'), statePath(dir), 'file'); } catch { fileLinked = false; }
-  if (fileLinked) {
-    const r = assertionsOf(dir);
-    check('a state.json that is a link: unsafe-path or bad-state, git never runs', fixed(r) && /^metrics: (unsafe-path|bad-state) assertions\n$/.test(r.out) && r.git === 0, JSON.stringify(r));
-  } else check('file symlink unavailable here (skipped, counted)', true);
+  check('state.json that is a folder: not read, the same counts', fixed(folder) && folder.out === base.out, JSON.stringify(folder));
+  check('no prototype pollution from a hostile state.json', ({}).branch === undefined);
 }
 {
   // slugs and flags out of shape: the fixed usage, nothing echoed
@@ -627,7 +613,7 @@ const fixed = (r) => !r.threw && r.code === 0 && r.err === '' && (CMD_COUNTS.tes
   }
 }
 
-// INV-001 at the command and at the row: generated git output (the spy) and hostile state.json
+// INV-001 at the command and at the row: generated git output (the spy); at the row, hostile state.json
 const INV1_SEED = 0x7e8a11c5;
 const INV1_COMMAND_ITERATIONS = 250; // one runCommand each, up to three faked git calls (about 20 ms each here)
 const INV1_ROW_ITERATIONS = 20;      // one renderAll each: the close, its metrics.jsonl row and the page
@@ -676,32 +662,30 @@ const INV1_ROW_ITERATIONS = 20;      // one renderAll each: the close, its metri
   };
   const describe = (a) => (a.kind === 'throw' ? { throws: a.value.code || 'Error' } : { returns: typeof a.value === 'string' ? a.value : Object.prototype.toString.call(a.value) });
 
-  // two projects made once (with and without branches.from); each iteration writes only the state.json
-  const projects = { main: makeProject(mkRepo('inv001-from', WEAKENED).dir), none: makeProject(mkRepo('inv001-no-from', WEAKENED).dir, { from: null }) };
+  // one project made once; the range is fixed (--branch feat, --base its fork), git's answers vary
+  const project = makeProject(mkRepo('inv001-cmd', WEAKENED).dir);
+  const fork = forkOf(project);
   const bad = [];
   let measured = 0; let refused = 0;
   for (let i = 0; i < INV1_COMMAND_ITERATIONS; i += 1) {
-    const from = rnd() < 0.5 ? 'main' : null;
-    const dir = from ? projects.main : projects.none;
-    const state = genState();
-    putFile(statePath(dir), state);
-    // diffBase's rev-parse (only without branches.from), then the two reads, each its own generated answer
-    const answers = { revParse: genAnswer(pick(['', '0123abc\n', ...HOSTILE])), names: genAnswer(genNames()), patch: genAnswer(genPatch()) };
+    putFile(statePath(project), genState()); // written, never read by the command (task #17)
+    // the ancestor check, then the two reads, each its own generated answer
+    const answers = { ancestor: genAnswer(pick(['', '', '', ...HOSTILE])), names: genAnswer(genNames()), patch: genAnswer(genPatch()) };
     fake = (args) => {
-      const a = args.includes('rev-parse') ? answers.revParse : args.includes('--name-status') ? answers.names : answers.patch;
+      const a = args.includes('--is-ancestor') ? answers.ancestor : args.includes('--name-status') ? answers.names : answers.patch;
       if (a.kind === 'throw') throw a.value;
       return a.value;
     };
     let r;
-    try { r = assertionsOf(dir); } finally { fake = null; }
+    try { r = assertionsOf(project, 'feat', fork); } finally { fake = null; }
     const why = !fixed(r) ? 'not one of the two fixed lines' : leaks(r.out).length ? `leaked ${JSON.stringify(leaks(r.out))}` : null;
     if (why) {
-      if (bad.length < 5) console.log(`INV-001 command failure ${JSON.stringify({ seed: INV1_SEED, iteration: i, input: { from, state, git: Object.values(answers).map(describe) }, why, got: r.threw ? String(r.threw) : r })}`);
+      if (bad.length < 5) console.log(`INV-001 command failure ${JSON.stringify({ seed: INV1_SEED, iteration: i, input: { git: Object.values(answers).map(describe) }, why, got: r.threw ? String(r.threw) : r })}`);
       bad.push(i);
     } else if (CMD_COUNTS.test(r.out)) measured += 1; else refused += 1;
   }
   const ms = Number(process.hrtime.bigint() - t0) / 1e6;
-  check(`INV-001 command: ${INV1_COMMAND_ITERATIONS} generated state.json and git outputs, always one of the two fixed lines, no marker (seed ${INV1_SEED})`, bad.length === 0, `${bad.length} failed`);
+  check(`INV-001 command: ${INV1_COMMAND_ITERATIONS} generated git outputs, always one of the two fixed lines, no marker (seed ${INV1_SEED})`, bad.length === 0, `${bad.length} failed`);
   check(`INV-001 command: the generator reaches both lines (counts ${measured}, codes ${refused}: each over 5%)`, measured > INV1_COMMAND_ITERATIONS * 0.05 && refused > INV1_COMMAND_ITERATIONS * 0.05);
   console.log(`      INV-001 command: seed ${INV1_SEED}, ${INV1_COMMAND_ITERATIONS} iterations, ${ms.toFixed(0)} ms`);
 

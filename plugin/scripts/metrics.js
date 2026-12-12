@@ -2494,7 +2494,7 @@ const CLI_USAGE = [
   '       metrics.js summary --slug <run> [--project-dir <dir>]',
   '       metrics.js paperclip --issue <n> [--paperclip-issue <id>] [--project-dir <dir>]',
   '       metrics.js backfill [--project-dir <dir>]',
-  '       metrics.js assertions --slug <run> [--project-dir <dir>]',
+  '       metrics.js assertions --branch <name> --base <sha> [--project-dir <dir>]',
   '',
 ].join('\n');
 
@@ -3514,7 +3514,7 @@ Object.assign(module.exports, { backfillLoops });
 // --- metrics.js assertions: the assertion lines a branch took out of its tests, before the PR ------
 // (run verificacao-formal-invariantes, spec 261206 FR-013, FR-014, FR-019..FR-021; plan T8)
 //
-//   node plugin/scripts/metrics.js assertions --slug <run> [--project-dir <dir>]
+//   node plugin/scripts/metrics.js assertions --branch <name> --base <sha> [--project-dir <dir>]
 //   -> assertions: removed <n>, added <n>, files <n>      or      metrics: <code> assertions
 //
 // WHY a command and not only the close: the close measures after `phase: "done"`, when the PR is
@@ -3523,46 +3523,56 @@ Object.assign(module.exports, { backfillLoops });
 // the three numbers - or the code - in the `## Found` section (FR-021, SKILL.md section 8b). The
 // close then records the same reader's removed/added in the metrics.jsonl row (collect, above).
 //
-// The run's branch is state.json's `branch` and the base is diffBase's (FR-014): the code block's
-// own answers, so the two blocks never measure different diffs. It runs on a run still going.
+// The range is the orchestrator's, never a file's (task #17): --branch is the run's branch from its
+// own context, read as `refs/heads/<name>`, and --base the commit the branch came from, the SHA it
+// wrote into the plan's _log.md as `assertions base <sha>` when the build started (SKILL.md §4a,
+// §8b). This command used to take the branch from state.json and the base from the configuration's
+// branches.from (else the local origin/HEAD), and an agent can write all three: `"branch": "main"`
+// in state.json, branches.from pointed at the run's own branch, the local base ref moved to the
+// branch's tip, or a tag named like the branch at the base (git looks up refs/tags/ before
+// refs/heads/) - each measured `removed 0` over a branch that took two assertions out. A SHA does
+// not move; a full ref name has no tag in front of it. The close's own row (closeRun) still reads
+// state.json and diffBase: it is information on the run's page, not the PR's number.
 //
-// Trust: the configuration and the state.json are the repository's files, and git's output is the
-// branch author's text. So: TASK_FLOW_METRICS=off first, nothing read; the arguments all or nothing
-// (time's two flags), else the usage and exit 2; the state.json through runState (contained, no
-// link, a plain capped file), of which only an own `branch` is read - not a string is `no-branch`,
-// out of isSafeRef's shape is `bad-ref` BEFORE diffBase, so a hostile branch never gets git to run
-// at all; then readAssertions with its own BUDGET_MS. It prints one of two fixed lines: three
-// integers, or a code of the closed set the readers answer with (bad-config, bad-state,
-// unsafe-path, no-branch, no-base, bad-ref, timeout, too-large, no-git, git-failed,
-// unreadable-output, internal) - never a path, a ref or a byte of the diff (FR-019, INV-001).
-// Exit 0 either way (FR-020: information, never a gate). It writes nothing.
+// Trust: TASK_FLOW_METRICS=off first, nothing read; the arguments all or nothing, the branch in
+// isSafeRef's shape and the base a full lower-case SHA, else the usage and exit 2 - so neither ever
+// reaches git out of shape; the configuration must load (only a task-flow project answers); then
+// `merge-base --is-ancestor <base> refs/heads/<branch>` (a base that is not the branch's ancestor,
+// or a branch or base the repository does not have, is `not-ancestor` - never a number measured
+// from somewhere else), then readAssertions with its own BUDGET_MS. It prints one of two fixed
+// lines: three integers, or a code of the closed set (bad-config, not-ancestor, timeout,
+// too-large, no-git, git-failed, unreadable-output, internal) - never a path, a ref or a byte of
+// the diff (FR-019, INV-001). Exit 0 either way (FR-020: information, never a gate). It writes
+// nothing.
 
-/** The three counts of run `slug` as `{ counts }`, or `{ code }`. Reads only; never throws. */
-function assertionsOf(projectDir, slug) {
+const FULL_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const ASSERTIONS_FLAGS = new Map([
+  ['--branch', isSafeRef],
+  ['--base', (v) => FULL_SHA.test(v)],
+  ['--project-dir', () => true], // resolved and checked by the CLI block, as for close
+]);
+
+/** The three counts of `<base>...refs/heads/<branch>` as `{ counts }`, or `{ code }`. Reads only; never throws. */
+function assertionsOf(projectDir, branch, base) {
   try {
-    const config = stateConfig(projectDir);
-    if (!config) return { code: 'bad-config' };
-    const read = runState(projectDir, config.stateDir, slug);
-    if (read.code) return { code: read.code };
-    const branch = ownValue(read.state, 'branch');
-    if (typeof branch !== 'string') return { code: 'no-branch' };
-    if (!isSafeRef(branch)) return { code: 'bad-ref' };
-    const resolved = diffBase(projectDir, config);
-    if (resolved.base === null) return { code: resolved.reason };
-    const measured = readAssertions({ projectDir, branch, base: resolved.base });
+    if (!stateConfig(projectDir)) return { code: 'bad-config' };
+    const head = `refs/heads/${branch}`;
+    const ancestor = runGit(projectDir, ['merge-base', '--is-ancestor', base, head]);
+    if (ancestor.reason) return { code: ancestor.reason === 'git-failed' ? 'not-ancestor' : ancestor.reason === 'bad-input' ? 'internal' : ancestor.reason };
+    const measured = readAssertions({ projectDir, branch: head, base });
     return measured.assertions ? { counts: measured.assertions } : { code: measured.reason };
   } catch {
     return { code: 'internal' };
   }
 }
 
-/** runCommand's `assertions`, the shape of timeCommand: the switch first (metricsOff: nothing read),
- *  then the arguments (all or nothing: the usage and 2), then one of the two lines, exit 0. */
+/** runCommand's `assertions`: the switch first (metricsOff: nothing read), then the arguments (all
+ *  or nothing: the usage and 2), then one of the two lines, exit 0. */
 function assertionsCommand(args, projectDir, exit) {
   if (metricsOff(process.env)) return exit(0, process.stdout, 'metrics: disabled assertions\n');
-  const given = parseFlags(args, TIME_FLAGS); // the same two flags as time
-  if (!given || !given.has('--slug') || typeof projectDir !== 'string' || !path.isAbsolute(projectDir)) return exit(2, process.stderr, CLI_USAGE);
-  const { counts: n, code } = assertionsOf(projectDir, given.get('--slug'));
+  const given = parseFlags(args, ASSERTIONS_FLAGS);
+  if (!given || !given.has('--branch') || !given.has('--base') || typeof projectDir !== 'string' || !path.isAbsolute(projectDir)) return exit(2, process.stderr, CLI_USAGE);
+  const { counts: n, code } = assertionsOf(projectDir, given.get('--branch'), given.get('--base'));
   return exit(0, process.stdout, n ? `assertions: removed ${n.removed}, added ${n.added}, files ${n.files}\n` : `metrics: ${code} assertions\n`);
 }
 

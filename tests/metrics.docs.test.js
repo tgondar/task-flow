@@ -146,7 +146,7 @@ check('section 8: assertions is not a health field, a health.assertions is ignor
 check('section 8b: the closing row\'s assertions block is the same count', /`assertions`\s+block/.test(s8b));
 check('section 8b: with TASK_FLOW_METRICS=off, assertions prints metrics: disabled too', /`assertions`\s+then\s+print\s+one\s+`metrics: disabled/.test(s8b));
 const claudeMetrics = (claudeMd.match(/\n- `plugin\/scripts\/metrics\.js`[^\n]*/) || [''])[0];
-for (const term of ['`readAssertions`', '`diffBase`', '`isTestPath`', '`ASSERTION_PATTERNS`', '`assertions --slug <run>`', '`v: 2`', '`guards`', '`invariants`', '`guardCatchRate`', '`assertionsRemovedPerTask`', '`invariantsTestedRate`', '`refs/remotes/origin/HEAD`']) {
+for (const term of ['`readAssertions`', '`diffBase`', '`isTestPath`', '`ASSERTION_PATTERNS`', '`assertions --branch <name> --base <sha>`', '`v: 2`', '`guards`', '`invariants`', '`guardCatchRate`', '`assertionsRemovedPerTask`', '`invariantsTestedRate`', '`refs/remotes/origin/HEAD`']) {
   check(`CLAUDE.md's metrics.js entry names ${term}`, claudeMetrics.includes(term));
 }
 check('CLAUDE.md describes guard-check.js', claudeMd.includes('\n- `plugin/scripts/guard-check.js`'));

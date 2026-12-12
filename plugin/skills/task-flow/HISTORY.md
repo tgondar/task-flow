@@ -1177,6 +1177,21 @@ PR carries the numbers under `## Found`, and the close records them in the row.
 - **Committed work only.** It reads `<base>...<branch>`, so §8b runs it after the
   branch's last commit; run earlier, whatever was still uncommitted would be left
   out.
+- **The range is the orchestrator's (task #17, 2.5.5).** The harden pass left open
+  that the command took the branch from `state.json` and the base from the
+  configuration's `branches.from`, both written by agents. Measured before the fix,
+  on a branch that took two assertions out: `"branch": "main"` in `state.json`, the
+  local `main` moved to the branch's tip, and — a way the harden had not named — a
+  tag `feat` at the base (git looks up `refs/tags/` before `refs/heads/`) each gave
+  `removed 0`. Telmo chose a SHA over a name: at the build's start, before any build
+  subagent, the orchestrator writes `assertions base <sha>` — `git merge-base
+  <branches.from> HEAD` — and runs `assertions --branch <name> --base <sha>` from its
+  own context; the command reads the branch as `refs/heads/<name>`, needs the base
+  to be its ancestor (`not-ancestor` otherwise), and no longer opens `state.json`.
+  Passing only `--branch` was the cheaper option, but the base would still have
+  been a name an agent can move. The close's row on the run's page still measures
+  from `state.json` and `diffBase`: information, not the PR's number. After a
+  compaction the SHA comes from the log, with the same limit as task #14's lines.
 - **Measured before it was trusted (SC-004, plan T7).** The reader ran over the 24
   merged PRs the spec had measured (12 of task-flow, 12 of the FleetManager without
   dependabot): all 24 gave numbers, in 26 to 93 ms each. Their 24 removed lines,
