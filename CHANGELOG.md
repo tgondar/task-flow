@@ -5,6 +5,31 @@ Every change to `plugin/` raises the `version` in
 (`scripts/check-version.js` checks both in CI). Compare the version `/plugin`
 shows with the top entry to know whether your install is current.
 
+## 2.5.6 — 2026-12-12
+
+- **`guard-check.js` compares git's hooks and configuration before and after the
+  auditor** (§4a, task #18). `guard-check.js --fingerprint` prints a hash of git's
+  effective configuration, `info/attributes` and the hooks folder git would use;
+  the orchestrator writes it on the `guard-check` line (`… hooks <hex>`) right
+  before each auditor and passes it as the new required `--hooks <hex>`. Any change
+  is the new closed code `hooks-changed`, exit 1. Before, a `pre-commit` hook the
+  auditor left passed the check as `clean` and wrote the guard out again into the
+  next build's commit. On `hooks-changed` the run stops in both modes, with no
+  further git command and no draft PR — auto's third stop (§0b).
+- **What the fingerprint holds, after its security review.** Git's configuration
+  as the user's git reads it (the system file and `GIT_CONFIG_*` too), the global
+  attributes file, `info/attributes`, `info/grafts`, replace refs, the hooks folder
+  with mode bits (a `chmod +x` wakes a hook), and every untracked, not-ignored file
+  but the run's own (husky's dispatcher runs an untracked `.husky/pre-commit`). It
+  is the check's first question, and not being able to take it is `hooks-changed`
+  too: a planted hook used to hide behind `bad-config`, `too-large` or
+  `not-a-repo`, which §4a meets with more git. `--fingerprint` no longer needs the
+  task-flow configuration. Test runs must leave nothing untracked and unignored.
+  The ignore rules that decide which untracked files are listed (`info/exclude`,
+  the global excludes file, every `.gitignore` git ignores — a new one that ignores
+  itself hid a planted file) and `.claude/task-flow.json` with the exclusions it
+  yields are in the fingerprint too.
+
 ## 2.5.5 — 2026-12-12
 
 - **The PR's assertion count takes its range from the orchestrator** (§2, §6,

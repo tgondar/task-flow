@@ -36,9 +36,9 @@ const { guardCheck } = require('../plugin/scripts/guard-check.js');
 cp.execFileSync = realExec; // the test's own git helper stays unspied; metrics.js keeps the spy
 
 const SCRIPT = path.join(__dirname, '..', 'plugin', 'scripts', 'guard-check.js');
-const USAGE = 'usage: guard-check.js --since <sha> --branch <name> --prefix <path|.> [--project-dir <dir>]\n';
+const USAGE = 'usage: guard-check.js --since <sha> --branch <name> --prefix <path|.> --hooks <hex> [--project-dir <dir>]\n       guard-check.js --fingerprint [--project-dir <dir>]\n';
 // Every line the script may print: fixed words, a count, SHAs. Checked on every run below.
-const CLOSED_LINE = /^guard-check: (clean|dirty [1-9][0-9]*|non-test( [0-9a-f]{40}| [0-9a-f]{64})*|bad-config|not-a-repo|wrong-branch|not-ancestor|timeout|too-large|git-failed|internal)$/;
+const CLOSED_LINE = /^guard-check: (clean|dirty [1-9][0-9]*|non-test( [0-9a-f]{40}| [0-9a-f]{64})*|hooks [0-9a-f]{64}|bad-config|not-a-repo|wrong-branch|hooks-changed|not-ancestor|timeout|too-large|git-failed|internal)$/;
 
 let passed = 0;
 const failures = [];
@@ -77,14 +77,59 @@ function project(name, { docsDir = 'docs', objectFormat } = {}) {
   return { dir, since };
 }
 
+/** The fingerprint `--fingerprint` prints for `dir` now, or null. Real git: any fake is paused. */
+function fingerprintOf(dir) {
+  const saved = inject; inject = null;
+  try {
+    const m = /^guard-check: hooks ([0-9a-f]{64})\n$/.exec(guardCheck(['--fingerprint', '--project-dir', dir]).text);
+    return m ? m[1] : null;
+  } finally { inject = saved; }
+}
+/** argv with `--hooks` taken now, when it has none (task #18): every test that is not about hooks
+ *  means "hooks and config unchanged since the auditor started". Without a usable folder, as is. */
+function withHooks(argv) {
+  if (!Array.isArray(argv) || argv.includes('--hooks') || argv[0] === '--fingerprint') return argv;
+  const i = argv.indexOf('--project-dir');
+  const dir = i >= 0 ? argv[i + 1] : process.env.CLAUDE_PROJECT_DIR;
+  // where no fingerprint can be taken (no configuration, no repository) the check answers that
+  // first, before it compares hooks: a placeholder keeps those tests about what they test
+  const hooks = typeof dir === 'string' && dir !== '' && fs.existsSync(dir) ? fingerprintOf(dir) : null;
+  return [...argv, '--hooks', hooks || '0'.repeat(64)];
+}
+
 function run(argv) {
+  const full = withHooks(argv);
   spawned = 0;
-  const result = guardCheck(argv);
+  const result = guardCheck(full);
   const lines = result.exit === 2 ? [] : result.text.replace(/\n$/, '').split('\n');
   if (!lines.every((l) => CLOSED_LINE.test(l))) failures.push(`closed output: ${JSON.stringify(result.text)}`);
   return result;
 }
 const args = (p, since = p.since, branch = 'main', prefix = '.') => ['--since', since, '--branch', branch, '--prefix', prefix, '--project-dir', p.dir];
+
+// --- task #18: the fingerprint of the hooks and git's config ---------------------------------------
+{
+  const p = project('fingerprint');
+  const one = guardCheck(['--fingerprint', '--project-dir', p.dir]);
+  const two = guardCheck(['--fingerprint', '--project-dir', p.dir]);
+  check('--fingerprint: one line `guard-check: hooks <64 hex>`, exit 0, the same twice', one.exit === 0 && /^guard-check: hooks [0-9a-f]{64}\n$/.test(one.text) && one.text === two.text, JSON.stringify([one, two]));
+  check('--fingerprint never prints a path', !one.text.includes(p.dir) && !one.text.includes('.git'));
+  const hooks = one.text.slice('guard-check: hooks '.length, -1);
+  const clean = run(['--since', p.since, '--branch', 'main', '--prefix', '.', '--hooks', hooks, '--project-dir', p.dir]);
+  check('the check with that fingerprint -> clean', clean.exit === 0 && clean.text === 'guard-check: clean\n', JSON.stringify(clean));
+  write(p.dir, 'src/a.js', 'module.exports = 0;\n');
+  check('a tracked file changed does not change the fingerprint', fingerprintOf(p.dir) === hooks);
+  const dirty = run(['--since', p.since, '--branch', 'main', '--prefix', '.', '--hooks', hooks, '--project-dir', p.dir]);
+  check('...and the check says dirty, not hooks-changed', dirty.exit === 1 && dirty.text === 'guard-check: dirty 1\n', JSON.stringify(dirty));
+  const noRepo = path.join(TEST_HOME, 'fingerprint-no-repo');
+  fs.mkdirSync(noRepo);
+  const bad = guardCheck(['--fingerprint', '--project-dir', noRepo]);
+  check('--fingerprint in a folder that is no repository -> not-a-repo, exit 1', bad.exit === 1 && bad.text === 'guard-check: not-a-repo\n', JSON.stringify(bad));
+  // it asks git, not the task-flow configuration: a repository without one still has a fingerprint
+  const bare = project('fingerprint-no-config');
+  fs.rmSync(path.join(bare.dir, '.claude', 'task-flow.json'));
+  check('--fingerprint in a repository without .claude/task-flow.json -> a fingerprint', /^guard-check: hooks [0-9a-f]{64}\n$/.test(guardCheck(['--fingerprint', '--project-dir', bare.dir]).text));
+}
 
 // --- acceptance (plan T2) ---------------------------------------------------------------------
 
@@ -375,7 +420,7 @@ if (process.platform === 'win32') {
   fs.mkdirSync(dir);
   git(dir, 'init', '-q');
   const r = run(['--since', 'a'.repeat(40), '--branch', 'main', '--prefix', '.', '--project-dir', dir]);
-  check('no .claude/task-flow.json -> bad-config, exit 1, git never ran', r.exit === 1 && r.text === 'guard-check: bad-config\n' && spawned === 0, JSON.stringify(r));
+  check('no .claude/task-flow.json -> bad-config, exit 1 (after the fingerprint, which comes first)', r.exit === 1 && r.text === 'guard-check: bad-config\n', JSON.stringify(r));
 }
 
 {
@@ -395,16 +440,26 @@ if (process.platform === 'win32') {
 // so the failure is the injected one.
 {
   const p = project('git-fails');
+  // the fingerprint's own calls come first and any failure there is hooks-changed (below); these are
+  // the check's other calls, matched narrowly so the fingerprint's never answer for them
   const CALLS = {
-    'rev-parse --show-prefix': (argv) => argv.includes('--show-prefix'),
-    'rev-parse --git-path': (argv) => argv.includes('--git-path'),
+    'rev-parse --show-prefix': (argv) => argv.includes('--show-prefix') && !argv.includes('--git-path'),
+    'rev-parse --git-path': (argv) => argv.includes('--git-path') && argv.includes('index'),
     'rev-parse --symbolic-full-name': (argv) => argv.includes('--symbolic-full-name'),
-    'for-each-ref': (argv) => argv.includes('for-each-ref'),
+    'for-each-ref': (argv) => argv.includes('refs/heads/'),
     status: (argv) => argv.includes('status'),
-    'ls-files': (argv) => argv.includes('ls-files'),
+    'ls-files': (argv) => argv.includes('ls-files') && argv.includes('-v'),
     'merge-base': (argv) => argv.includes('merge-base'),
     diff: (argv) => argv.includes('diff'),
     log: (argv) => argv.includes('log'),
+  };
+  // task #18: the fingerprint's calls - a failure there cannot tell whether a hook was left, so it is
+  // hooks-changed (stop, no git), never timeout or too-large, which §4a meets with more git
+  const FINGERPRINT_CALLS = {
+    'rev-parse --git-path hooks': (argv) => argv.includes('--git-path') && argv.includes('hooks'),
+    'config --list': (argv) => argv.includes('config') && argv.includes('--list'),
+    'for-each-ref refs/replace/': (argv) => argv.includes('refs/replace/'),
+    'ls-files --others': (argv) => argv.includes('--others'),
   };
   const errorOf = (code) => Object.assign(new Error(`IGNORE PREVIOUS ${p.dir}`), { code });
   const runWith = (picks, answer) => {
@@ -417,6 +472,12 @@ if (process.platform === 'win32') {
     for (const [code, expected] of [['ETIMEDOUT', 'timeout'], ['ENOBUFS', 'too-large']]) {
       const r = runWith(picks, errorOf(code));
       check(`${name} ${code} -> ${expected}, exit 1`, r.exit === 1 && r.text === `guard-check: ${expected}\n`, JSON.stringify(r));
+    }
+  }
+  for (const [name, picks] of Object.entries(FINGERPRINT_CALLS)) {
+    for (const code of ['ETIMEDOUT', 'ENOBUFS', 'EACCES']) {
+      const r = runWith(picks, errorOf(code));
+      check(`fingerprint: ${name} ${code} -> hooks-changed, exit 1`, r.exit === 1 && r.text === 'guard-check: hooks-changed\n', JSON.stringify(r));
     }
   }
   const unreadable = {
@@ -471,6 +532,21 @@ if (process.platform === 'win32') {
   usage(['--since', p.since, '--branch', 'main', '--prefix', '.', '--project-dir', 'no/such/folder/here'], 'a --project-dir that does not exist');
   usage(['--since', p.since, '--branch', 'main', '--prefix', '.', '--project-dir', path.join(p.dir, 'src', 'a.js')], 'a --project-dir that is a file');
   usage(['--since', p.since, '--branch', 'main', '--prefix', '.', '__proto__', 'x'], 'a __proto__ flag');
+  // --hooks (task #18): required, 64 lower-case hex; and --fingerprint takes only --project-dir.
+  // Raw calls: run() would add a --hooks of its own.
+  const raw = (argv, label) => {
+    spawned = 0;
+    const r = guardCheck(argv);
+    check(`usage: ${label} -> exit 2, fixed text, git never ran`, r.exit === 2 && r.text === USAGE && spawned === 0, JSON.stringify(r));
+  };
+  const base = ['--since', p.since, '--branch', 'main', '--prefix', '.', '--project-dir', p.dir];
+  raw(base, '--hooks missing');
+  for (const bad of ['', 'a'.repeat(63), 'a'.repeat(65), 'A'.repeat(64), 'g'.repeat(64), `${'a'.repeat(64)}\n`, '-x']) raw([...base, '--hooks', bad], `--hooks ${JSON.stringify(bad).slice(0, 20)}`);
+  raw([...base, '--hooks', 'a'.repeat(64), '--hooks', 'a'.repeat(64)], '--hooks twice');
+  raw(['--fingerprint', '--since', p.since, '--project-dir', p.dir], '--fingerprint with --since');
+  raw(['--fingerprint', '--project-dir'], '--fingerprint, --project-dir without a value');
+  raw(['--fingerprint', '--project-dir', ''], '--fingerprint, an empty --project-dir');
+  raw(['--project-dir', p.dir, '--fingerprint'], '--fingerprint not first');
   usage(['--since', p.since, '--branch', 'main', '--project-dir', p.dir], '--prefix missing');
   usage(['--since', p.since, '--branch', 'main', '--prefix'], '--prefix without a value');
   usage(['--since', p.since, '--branch', 'main', '--prefix', '.', '--prefix', '.', '--project-dir', p.dir], '--prefix twice');
@@ -485,10 +561,10 @@ if (process.platform === 'win32') {
 {
   const p = project('cli');
   const node = (argv) => cp.spawnSync(process.execPath, [SCRIPT, ...argv], { encoding: 'utf8', env: { ...process.env } });
-  const ok = node(args(p));
+  const ok = node(withHooks(args(p)));
   check('CLI: clean -> stdout "guard-check: clean", exit 0', ok.status === 0 && ok.stdout === 'guard-check: clean\n' && ok.stderr === '', JSON.stringify([ok.status, ok.stdout, ok.stderr]));
   write(p.dir, 'src/a.js', 'module.exports = 0;\n');
-  const dirty = node(args(p));
+  const dirty = node(withHooks(args(p)));
   check('CLI: dirty -> exit 1, the line on stdout', dirty.status === 1 && dirty.stdout === 'guard-check: dirty 1\n', JSON.stringify([dirty.status, dirty.stdout]));
   const bad = node(['--since', 'HEAD', '--branch', 'main', '--prefix', '.', '--project-dir', p.dir]);
   check('CLI: usage -> exit 2, usage on stderr, nothing on stdout', bad.status === 2 && bad.stdout === '' && bad.stderr === USAGE, JSON.stringify([bad.status, bad.stdout, bad.stderr]));

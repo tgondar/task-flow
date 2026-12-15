@@ -2,7 +2,8 @@
 // The orchestrator's hard check after a security auditor's guard check (spec 261206 FR-009,
 // FR-010; SKILL.md §4a):
 //
-//   node plugin/scripts/guard-check.js --since <sha> --branch <name> --prefix <path|.> [--project-dir <dir>]
+//   node plugin/scripts/guard-check.js --since <sha> --branch <name> --prefix <path|.> --hooks <hex> [--project-dir <dir>]
+//   node plugin/scripts/guard-check.js --fingerprint [--project-dir <dir>]
 //
 // Why it exists. The guard check removes a guard from the code on purpose - a planted bug -
 // to see whether a test fails. If the auditor puts it back by hand, or forgets one, or
@@ -30,6 +31,11 @@
 //      discovers from the project folder (`ownWorkTree`), and is the project folder where it was
 //      when the orchestrator recorded `--prefix` before the auditor (task #15: a .git moved up,
 //      down or into the project, with a clean copy laid out there, is `not-a-repo`);
+//   0. FIRST, before the configuration is even read: `fingerprint` (task #18) - git's configuration
+//      as the user's git reads it, its hooks, attributes, grafts and replace refs, and the
+//      untracked files - must be what `--fingerprint` printed before the auditor. A change, or not
+//      being able to take it, is `hooks-changed` and the whole answer: it would run on the next
+//      git command, and every other code is met in §4a with more git;
 //   1b. `rev-parse HEAD --symbolic-full-name HEAD`, then `for-each-ref refs/heads/`: is HEAD
 //      the run's branch, `refs/heads/<name>`, at the commit that branch is listed at (task #13)? A bug committed on the run's branch ships with its PR; an auditor that then
 //      moves HEAD to a fresh branch at <since>, or detaches it, leaves a tree where every question
@@ -63,23 +69,35 @@
 //
 // What it prints, on stdout, one line each: `guard-check: clean` (exit 0); `guard-check:
 // dirty <n>` and/or `guard-check: non-test <sha> ...` (exit 1); or one closed code (exit 1):
-// bad-config, not-a-repo, wrong-branch, not-ancestor, timeout, too-large, git-failed, internal. A wrong
+// hooks-changed, bad-config, not-a-repo, wrong-branch, not-ancestor, timeout, too-large, git-failed,
+// internal. `--fingerprint` prints `guard-check: hooks <hex>` (exit 0) or one of not-a-repo,
+// too-large, timeout, git-failed, internal (exit 1). A wrong
 // command line is the fixed usage text on stderr and exit 2. Never a path, never git's text:
 // file names are chosen by whoever wrote the commits, and the output reaches the model. The
 // only things that leave are counts and SHAs re-checked against the closed shape.
 
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { loadConfig } = require('./config.js');
 const { runGit, isTestPath, isSafeRef } = require('./metrics.js');
 
-const USAGE = 'usage: guard-check.js --since <sha> --branch <name> --prefix <path|.> [--project-dir <dir>]\n';
+const USAGE = 'usage: guard-check.js --since <sha> --branch <name> --prefix <path|.> --hooks <hex> [--project-dir <dir>]\n       guard-check.js --fingerprint [--project-dir <dir>]\n';
 /** A full object name, SHA-1 or SHA-256, lower case: the only shape --since takes, checked
  *  before any git runs, so `-x`, `HEAD~1` or a short name never reach git; and the only
  *  shape a SHA read back from git may have to be printed. */
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const FLAGS = new Set(['--since', '--branch', '--prefix', '--project-dir']);
+const FLAGS = new Set(['--since', '--branch', '--prefix', '--hooks', '--project-dir']);
+/** --hooks: what `--fingerprint` printed before the auditor started, a SHA-256 in lower-case hex. */
+const HOOKS = /^[0-9a-f]{64}$/;
+/** The fingerprint's bounds: a hooks folder past this many entries, or a hook or attributes file
+ *  past this size, is too-large - read whole, it could outrun every timeout, so the check fails closed. */
+const MAX_HOOK_ENTRIES = 256;
+const MAX_HOOK_BYTES = 1024 * 1024;
+/** The most untracked, not-ignored files the fingerprint reads (a build that leaves more unignored
+ *  output than this is too-large, closed). */
+const MAX_UNTRACKED = 2000;
 /** One folder name of --prefix: not empty, not `.` or `..`, no separator, drive colon, control,
  *  format (bidi) or line-separator character, and no quote, backtick or `$`. This cannot protect
  *  the shell that started the script - that shell has read the line before this runs - so §4a has
@@ -110,7 +128,8 @@ function parseArgs(argv) {
     if (!FLAGS.has(flag) || given.has(flag) || typeof value !== 'string') return null;
     given.set(flag, value);
   }
-  return given.has('--since') && SHA.test(given.get('--since')) && isSafeRef(given.get('--branch')) && isPlace(given.get('--prefix')) ? given : null;
+  return given.has('--since') && SHA.test(given.get('--since')) && isSafeRef(given.get('--branch')) && isPlace(given.get('--prefix'))
+    && HOOKS.test(given.get('--hooks') || '') ? given : null;
 }
 
 /** As metrics.js's CLI: --project-dir, else CLAUDE_PROJECT_DIR, else the cwd; an explicit
@@ -156,7 +175,7 @@ const RUN_FILE = /\.(md|json|jsonl)$/i;
  *  The pins alone are not enough - Git for Windows reads no change time, so a same-size edit
  *  with its mtime put back passes them (measured) - which is why `status` also compares
  *  content (`scratchStatus`). `indexFile`: see metrics.js runGit. */
-const gitIn = (projectDir, args, indexFile) => runGit(projectDir, ['--no-replace-objects', '-c', 'core.checkStat=default', '-c', 'core.trustctime=true', '-c', 'core.ignoreStat=false', ...args], indexFile);
+const gitIn = (projectDir, args, indexFile, realConfig) => runGit(projectDir, ['--no-replace-objects', '-c', 'core.checkStat=default', '-c', 'core.trustctime=true', '-c', 'core.ignoreStat=false', ...args], indexFile, undefined, realConfig);
 
 /** `status` against a scratch copy of the index whose mtime is 1 s after the epoch. Git calls
  *  an entry "racily clean" when its mtime is not older than the index file's, and then compares
@@ -195,6 +214,15 @@ function scratchStatus(projectDir, args) {
  *  with the planted edit in the project, both with the copy elsewhere and with it in the folder
  *  above. Submodules and linked worktrees keep a `.git` (a file) at their own root, so they pass.
  *  Compared by realpath, so case, 8.3 names and links on the way do not tell them apart. */
+/** Whether any folder at or above the project holds a `.git`: without one there is no repository,
+ *  so no hook or configuration of one can run. */
+function hasGitAbove(projectDir) {
+  for (let found = projectDir; ; found = path.dirname(found)) {
+    if (fs.existsSync(path.join(found, '.git'))) return true;
+    if (path.dirname(found) === found) return false;
+  }
+}
+
 function ownWorkTree(projectDir, top) {
   let found = projectDir;
   while (!fs.existsSync(path.join(found, '.git'))) {
@@ -243,8 +271,157 @@ function nonTestCommits(out) {
   return found;
 }
 
+/** What runs, or changes what git does, on the git commands after the check (task #18), as one
+ *  SHA-256: `{ hex }` or `{ code }`. The auditor can leave a hook (a `.git/hooks/pre-commit` that
+ *  writes the guard out again and `git add`s it rode into the next builder's commit - measured: the
+ *  check said clean), point `core.hooksPath` elsewhere, add an `include.path`, a filter driver, an
+ *  alias or an fsmonitor command, edit the user's global or system config, or leave an UNTRACKED
+ *  file a hook manager runs (husky's `.husky/_/pre-commit` runs `.husky/pre-commit` if it exists:
+ *  measured clean too). So the fingerprint holds:
+ *   - git's configuration as the user's own git commands read it: `config --list -z` with the
+ *     system file and the GIT_CONFIG_* variables on (runGit's `realConfig`), and the global
+ *     attributes file (`core.attributesFile`, else `~/.config/git/attributes`);
+ *   - `info/attributes`, `info/grafts` and every `refs/replace/` ref, which git honours though
+ *     runGit turns them off for itself;
+ *   - every entry of the hooks folder git would use (`--git-path hooks`, which follows
+ *     core.hooksPath): name, kind, link target, mode bits (a `chmod +x` wakes a hook without a byte
+ *     changing) and a file's content;
+ *   - every untracked, not-ignored file of the work tree, name and content - all but the stateDir
+ *     and the run's own pages and logs (`.md`) below the docsDir, which the orchestrator writes in
+ *     between -, the ignore rules that decide that list (info/exclude, the global excludes file,
+ *     every .gitignore git itself ignores) and .claude/task-flow.json with the exclusions it yields.
+ *  Bounded: past MAX_HOOK_ENTRIES hooks, MAX_UNTRACKED untracked files or MAX_HOOK_BYTES in one
+ *  file, `too-large`. Only the hash leaves, never a path or a byte. Files ignored by git, or outside
+ *  the repository and git's configuration (husky's ~/.config/husky/init.sh, a program on PATH) are
+ *  not in it: limits HISTORY.md names. */
+function fingerprint(projectDir) {
+  // `info`, not `info/grafts`: git answers the latter with GIT_GRAFT_FILE, which runGit points at the null device
+  // every call here reads git's configuration as the user's own git does (runGit's realConfig): a
+  // listing that honoured another excludes file than the hashed configuration names would be blind to it
+  const where = gitIn(projectDir, ['rev-parse', '--show-toplevel', '--show-prefix', '--git-path', 'hooks', '--git-path', 'info/attributes', '--git-path', 'info'], undefined, true);
+  if (where.reason) return { code: where.reason === 'git-failed' ? 'not-a-repo' : gitCode(where.reason) };
+  const [top, prefix, hooksRel, attributesRel, infoRel, end, ...more] = where.out.split('\n');
+  if (end !== '' || more.length || !top || !hooksRel || !attributesRel || !infoRel) return { code: 'git-failed' };
+  const config = gitIn(projectDir, ['config', '--list', '-z'], undefined, true);
+  if (config.reason) return { code: gitCode(config.reason) };
+  const globalAttributes = gitIn(projectDir, ['config', '--path', '--get', 'core.attributesFile'], undefined, true);
+  if (globalAttributes.reason && globalAttributes.reason !== 'git-failed') return { code: gitCode(globalAttributes.reason) };
+  const globalExcludes = gitIn(projectDir, ['config', '--path', '--get', 'core.excludesFile'], undefined, true);
+  if (globalExcludes.reason && globalExcludes.reason !== 'git-failed') return { code: gitCode(globalExcludes.reason) };
+  const replaced = gitIn(projectDir, ['for-each-ref', '--format=%(objectname) %(refname)', 'refs/replace/'], undefined, true);
+  if (replaced.reason) return { code: gitCode(replaced.reason) };
+  const untracked = gitIn(projectDir, ['ls-files', '--others', '--exclude-standard', '-z', '--full-name', '--', ':/'], undefined, true);
+  if (untracked.reason) return { code: gitCode(untracked.reason) };
+  const untrackedNames = pathsOf(untracked.out);
+  if (!untrackedNames) return { code: 'git-failed' };
+  // the ignored entries, a folder git ignores whole folded into one (`node_modules/`): only to find
+  // the .gitignore files among them - a new .gitignore that ignores itself and the file it hides is
+  // an ignore rule the auditor wrote (re-review of 2.5.6, measured clean). Their names alone are not
+  // hashed: test runs make new ignored output all the time.
+  const ignored = gitIn(projectDir, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z', '--full-name', '--', ':/'], undefined, true);
+  if (ignored.reason) return { code: gitCode(ignored.reason) };
+  const ignoredNames = ignored.out === '' ? [] : pathsOf(ignored.out);
+  if (!ignoredNames) return { code: 'git-failed' };
+  if (untrackedNames.length > MAX_UNTRACKED) return { code: 'too-large' };
+
+  const hash = crypto.createHash('sha256');
+  const add = (...parts) => { for (const part of parts) { hash.update(String(part)); hash.update('\0'); } };
+  let tooLarge = false; // set before the throw that ends the read, so no error object is ever looked at
+  const contentOf = (file) => {
+    if (fs.statSync(file).size > MAX_HOOK_BYTES) { tooLarge = true; throw new Error(); }
+    return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  };
+  const fileOrAbsent = (file) => (fs.existsSync(file) && fs.statSync(file).isFile() ? contentOf(file) : 'absent');
+  try {
+    add('config', config.out);
+    // a configured file, else git's default under XDG_CONFIG_HOME or ~/.config
+    const home = process.env.HOME || os.homedir();
+    const globalFile = (answer, name) => (answer.reason === null
+      ? answer.out.replace(/\n$/, '')
+      : path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'git', name));
+    const attributesFile = globalFile(globalAttributes, 'attributes');
+    add('global-attributes', attributesFile === '' ? 'absent' : fileOrAbsent(path.resolve(projectDir, attributesFile)));
+    add('attributes', fileOrAbsent(path.resolve(projectDir, attributesRel)));
+    const info = path.resolve(projectDir, infoRel);
+    add('grafts', fileOrAbsent(path.join(info, 'grafts')));
+    // the ignore rules decide which untracked files are listed below: a new line in info/exclude or
+    // in the global excludes file would hide a planted one (automated review of 2.5.6); a .gitignore
+    // that ignores itself is hashed below, with the ignored entries
+    add('exclude', fileOrAbsent(path.join(info, 'exclude')));
+    const excludesFile = globalFile(globalExcludes, 'ignore');
+    add('global-excludes', excludesFile === '' ? 'absent' : fileOrAbsent(path.resolve(projectDir, excludesFile)));
+    add('replace', replaced.out);
+    const hooks = path.resolve(projectDir, hooksRel);
+    if (!fs.existsSync(hooks)) add('hooks', 'absent');
+    else if (!fs.statSync(hooks).isDirectory()) add('hooks', 'not-a-folder');
+    else {
+      const names = fs.readdirSync(hooks).sort();
+      if (names.length > MAX_HOOK_ENTRIES) return { code: 'too-large' };
+      add('hooks', names.length);
+      for (const name of names) {
+        const entry = path.join(hooks, name);
+        const link = fs.lstatSync(entry);
+        const target = link.isSymbolicLink() ? fs.readlinkSync(entry) : '';
+        let kind = 'other';
+        let content = '';
+        let followed = null;
+        try { followed = fs.statSync(entry); } catch { kind = 'broken'; }
+        if (followed && followed.isFile()) { kind = 'file'; content = contentOf(entry); } else if (followed && followed.isDirectory()) kind = 'folder';
+        add(name, link.isSymbolicLink() ? `link:${target}` : 'entry', kind, (link.mode & 0o7777).toString(8), followed ? (followed.mode & 0o7777).toString(8) : '', content);
+      }
+    }
+    // the untracked files, but not those the orchestrator itself writes between the record and
+    // the check: anything below the stateDir, and the run's own pages and logs below the docsDir
+    // ...which come from .claude/task-flow.json, a file the auditor can edit and the project may
+    // ignore: the file itself and the exclusions it yields are in the hash, so moving the stateDir
+    // over .husky/ to hide an untracked .husky/pre-commit changes it (automated review of 2.5.6)
+    const loaded = loadConfig(projectDir);
+    const own = loaded.ok ? excusedPrefixes(projectDir, prefix, [loaded.config.stateDir]) : [];
+    const docs = loaded.ok ? excusedPrefixes(projectDir, prefix, [loaded.config.docsDir]) : [];
+    add('task-flow-config', fileOrAbsent(path.join(projectDir, '.claude', 'task-flow.json')), loaded.ok, own.join('|'), docs.join('|'));
+    // below the docsDir the run writes pages and logs only, `.md` (its .json and .jsonl live in the
+    // stateDir): a `.json` there could be a tool's configuration (lint-staged's), so it counts
+    const kept = untrackedNames.filter((name) => !own.some((x) => fold(name).startsWith(x))
+      && !(/\.md$/i.test(name) && docs.some((x) => fold(name).startsWith(x)))).sort();
+    // git lists a folder it folds and, below it, some of its files too: one name, once
+    const gitignores = new Set();
+    for (const name of ignoredNames) {
+      if (name.endsWith('/')) { if (fs.existsSync(path.join(top, name, '.gitignore'))) gitignores.add(`${name}.gitignore`); } else if (path.posix.basename(name) === '.gitignore') gitignores.add(name);
+    }
+    if (gitignores.size > MAX_UNTRACKED) return { code: 'too-large' };
+    add('ignored-gitignores', gitignores.size);
+    for (const name of [...gitignores].sort()) add(name, fileOrAbsent(path.join(top, name)));
+    add('untracked', kept.length);
+    for (const name of kept) {
+      const file = path.join(top, name);
+      if (name.endsWith('/')) { add(name, 'folder'); continue; }
+      // a link counts by its target text and, when that is a file, by the target's content (a link
+      // retargeted at another script changes nothing else); a link git lists but nobody can read is
+      // an error, closed
+      const link = fs.lstatSync(file);
+      const followed = link.isSymbolicLink() ? (() => { try { return fs.statSync(file); } catch { return null; } })() : link;
+      add(name, link.isSymbolicLink() ? `link:${fs.readlinkSync(file)}` : 'entry',
+        followed && followed.isFile() ? contentOf(file) : followed && followed.isDirectory() ? 'folder' : 'other');
+    }
+  } catch {
+    return { code: tooLarge ? 'too-large' : 'internal' };
+  }
+  return { hex: hash.digest('hex') };
+}
+
 /** The answer's lines (without the `guard-check: ` prefix) for a checked since, branch and folder. */
-function check(projectDir, since, branch, recordedPrefix) {
+function check(projectDir, since, branch, recordedPrefix, recordedHooks) {
+  // Hooks and configuration first (task #18), before anything else runs or is trusted: a change
+  // there is what would run on the next git command, so it is the whole answer - and so is not
+  // being able to tell. Any code here used to be its own answer (bad-config, too-large,
+  // not-a-repo, internal), which §4a meets with more git: a planted hook beside a broken
+  // configuration, 257 hooks or a 1 MiB include read as one of those, and an fsmonitor command
+  // hidden that way ran on the next `git status` (the security review, measured). Only a folder
+  // with no .git at or above it, where no hook can exist, is `not-a-repo` here.
+  const now = fingerprint(projectDir);
+  if (now.code) return [hasGitAbove(projectDir) ? 'hooks-changed' : 'not-a-repo'];
+  if (now.hex !== recordedHooks) return ['hooks-changed'];
+
   const loaded = loadConfig(projectDir);
   if (!loaded.ok) return ['bad-config'];
 
@@ -331,14 +508,29 @@ function check(projectDir, since, branch, recordedPrefix) {
   return lines.length ? lines : ['clean'];
 }
 
+/** `--fingerprint [--project-dir <dir>]`: the line `guard-check: hooks <hex>`, exit 0, for the
+ *  orchestrator to record before it spawns an auditor; a closed code, exit 1; else the usage. */
+function fingerprintCommand(rest) {
+  const given = new Map();
+  for (let i = 0; i < rest.length; i += 2) {
+    if (rest[i] !== '--project-dir' || given.has(rest[i]) || typeof rest[i + 1] !== 'string') return { exit: 2, text: USAGE };
+    given.set(rest[i], rest[i + 1]);
+  }
+  const projectDir = projectDirOf(given);
+  if (projectDir === null) return { exit: 2, text: USAGE };
+  const result = fingerprint(projectDir);
+  return result.hex ? { exit: 0, text: `guard-check: hooks ${result.hex}\n` } : { exit: 1, text: `guard-check: ${result.code}\n` };
+}
+
 /** The whole command: `{ exit, text }`, exit 2 meaning `text` is the usage for stderr. Never
  *  throws; any failure is `internal` and exit 1. */
 function guardCheck(argv) {
   try {
     const given = Array.isArray(argv) ? parseArgs(argv) : null;
     const projectDir = given ? projectDirOf(given) : null;
+    if (Array.isArray(argv) && argv[0] === '--fingerprint') return fingerprintCommand(argv.slice(1));
     if (!given || projectDir === null) return { exit: 2, text: USAGE };
-    const lines = check(projectDir, given.get('--since'), given.get('--branch'), given.get('--prefix'));
+    const lines = check(projectDir, given.get('--since'), given.get('--branch'), given.get('--prefix'), given.get('--hooks'));
     return { exit: lines[0] === 'clean' ? 0 : 1, text: lines.map((l) => `guard-check: ${l}\n`).join('') };
   } catch {
     return { exit: 1, text: 'guard-check: internal\n' };
